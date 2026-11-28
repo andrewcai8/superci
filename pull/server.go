@@ -300,13 +300,14 @@ type Status struct {
 }
 
 // Admin is for the operator, on localhost only: the status, health, and a set's pool floor and cap to change at run
-// time (the config file is the lasting way).
+// time (the config file is the lasting way), and whether a set with a hibernated pool resumes from it (draw=off|on:
+// off, every deficit is a cold launch; the burst revert's switch). Like a pin, draw off lasts until the listener restarts.
 //
 // A lane that registers runners outside the listener leases registrations from the budget first (lease.go):
 // POST /lease?n=40&ttl=120 answers {"id", "granted", "expires"}, and POST /lease/settle?id=<id>&made=<k> ends it. A
 // lane that GitHub refused a registration for the cap adds refused=1 (and failed=<f> for its other failures), which
 // holds the budget back as the listener's own refusal does.
-func Admin(status func() Status, healthy func() error, override func(set string, pool, max int), budget *Budget, routes ...func(*http.ServeMux)) http.Handler {
+func Admin(status func() Status, healthy func() error, override func(set string, pool, max int, draw *bool), budget *Budget, routes ...func(*http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /state", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -328,8 +329,18 @@ func Admin(status func() Status, healthy func() error, override func(set string,
 			}
 			return n
 		}
-		override(q.Get("set"), num("pool"), num("max"))
-		slog.Info("admin override", "set", q.Get("set"), "pool", q.Get("pool"), "max", q.Get("max"))
+		var draw *bool
+		switch q.Get("draw") {
+		case "":
+		case "on", "off":
+			on := q.Get("draw") == "on"
+			draw = &on
+		default:
+			http.Error(w, "draw is on or off", http.StatusBadRequest)
+			return
+		}
+		override(q.Get("set"), num("pool"), num("max"), draw)
+		slog.Info("admin override", "set", q.Get("set"), "pool", q.Get("pool"), "max", q.Get("max"), "draw", q.Get("draw"))
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /lease", func(w http.ResponseWriter, r *http.Request) {

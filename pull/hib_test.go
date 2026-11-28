@@ -256,6 +256,7 @@ func hibFleet(t *testing.T, z *zones) *SetFleet {
 			offers = append(offers, ec2types.InstanceTypeOffering{InstanceType: ec2types.InstanceType(typ), Location: aws.String(az)})
 		}
 	}
+	sf.fleet.regions[0].subnets = subnets
 	sf.regions["us-east-1"] = &setRegion{template: "lt", version: "7", pools: rankedPools(offers, subnets, spec.Types),
 		hib: map[string]hibTemplate{"m8azn.3xlarge": {template: "lt-hib-m8azn", version: "3", rootGB: 128}, "m8a.2xlarge": {template: "lt-hib-m8a", version: "2", rootGB: 112}}}
 	return sf
@@ -488,7 +489,7 @@ func TestAResumeThatFailsFallsBackToAColdLaunchAtOnce(t *testing.T) {
 	st := hibDispatchSet(1, "i-0h1")
 	p, shim, resume := waitingJob(t, st, now)
 	pw := newPower(10, 10)
-	pw.refuse["i-0h1"] = "InsufficientInstanceCapacity"
+	pw.refuse["i-0h1"] = "IncorrectInstanceState" // a refusal of the machine itself (a capacity refusal keeps the sleeper: hibice.go)
 	st.resumeAll(context.Background(), powerFleet(pw), resume)
 	_, round, n := st.Plan(now)
 	coldServes(t, p, round, n, shim)

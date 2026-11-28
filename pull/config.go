@@ -100,6 +100,10 @@ type SizeConfig struct {
 	// 1,000 and 3,000 below it (gp3's 0.25 MiB/s for each IOPS). With autoscale, the size's jobs on a resumed machine
 	// run on this root, so a size that sets disk_mbps for its jobs (superci-4cpu) keeps it.
 	HibernatedMBps int `json:"hibernated_mbps"`
+	// HibernatedTypes, when set, spreads the hibernated pool over these of the size's types and over the zones
+	// (LaunchBackSpread), so one zone's or one type's lack of capacity costs a share of it, not all of it. Unset, the pool
+	// is launched as the running machines are, the size's types in order (in practice its first type alone).
+	HibernatedTypes []string `json:"hibernated_types"`
 }
 
 // PoolConfig bounds one size's hot pool by the hour of the day (UTC): never fewer idle runners than floor, never more
@@ -305,6 +309,11 @@ func (c Config) validate() error {
 		if s.HibernatedMBps != 0 && (s.HibernatedMBps < 125 || s.HibernatedMBps > 1000) {
 			return fmt.Errorf("config: size %s: hibernated_mbps %d: gp3 takes 125 to 1,000 (0 is 1,000)", label, s.HibernatedMBps)
 		}
+		for _, t := range s.HibernatedTypes {
+			if s.Hibernated == 0 || !slices.Contains(s.Types, t) {
+				return fmt.Errorf("config: size %s: hibernated_types names %s: it takes the size's own types, for a size that keeps machines hibernated", label, t)
+			}
+		}
 	}
 	for label, p := range c.Pools {
 		if _, ok := c.Sizes[label]; !ok {
@@ -370,6 +379,8 @@ type SetSpec struct {
 	Dispatch      bool
 	Hibernated    int // SizeConfig's: the machines the set keeps hibernated behind its running pool
 	HibMBps       int // SizeConfig's hibernated_mbps (0 for 1,000): hibVolume says what a hibernated machine's root gets
+	// HibernatedTypes is SizeConfig's: the types the pool is spread over (none: launched as the running machines are).
+	HibernatedTypes []string
 }
 
 // The root volume's defaults, and the range the config takes: 125 to 1,000 MiB/s, 3,000 to 16,000 IOPS, within gp3's ratios (0.25 MiB/s for each IOPS, 500 IOPS for each GiB).
@@ -425,7 +436,7 @@ func (c Config) Sets() []SetSpec {
 				name = l + "-" + strconv.Itoa(k+1)
 			}
 			out = append(out, SetSpec{Name: name, Label: l, Index: k, Split: s.Split, CPU: s.CPU,
-				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Dispatch: s.Dispatch, Hibernated: s.Hibernated, HibMBps: s.HibernatedMBps})
+				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Dispatch: s.Dispatch, Hibernated: s.Hibernated, HibMBps: s.HibernatedMBps, HibernatedTypes: s.HibernatedTypes})
 		}
 	}
 	return out

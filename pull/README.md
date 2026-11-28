@@ -580,10 +580,27 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   backoff, so none is dropped. The agent sees that it slept (`CLOCK_BOOTTIME` past `CLOCK_MONOTONIC`) and asks
   `/work` at once, which puts the machine in the idle queue. A resume EC2 refuses, or one that has not asked `/work`
   within 30 s, is ended and launched cold for. The pool's own deficit is refilled in the background.
+- **No capacity** (`hibice.go`). A stopped machine starts only in its own zone and on its own type, so EC2's
+  `InsufficientInstanceCapacity` (or `InsufficientCapacity`, `Unsupported`) for a resume keeps the sleeper asleep. Its pool
+  (region, zone, type) cools for 10 minutes and `Draw` skips it, and the job is owed a cold launch. A start that succeeds in
+  the pool, or a machine CreateFleet places there, ends the cooling at once. The sleeper's age still bounds it. Counted as
+  `ResumeICE`, not as a fallback. `Draw` takes the size's first type's sleepers before its others. With autoscale, where a
+  resume is drawn only for a waiting job, that job is still waiting after the ICE, so it stays owed and launches cold.
+- **Draw switch.** `POST /override?set=<set>&draw=off` (on the admin port, logged as `pool` and `max` are) stops a set's
+  resumes: every deficit is then a cold launch, which may take any zone and type, while the pool sleeps on (its age and
+  release still end machines) and its refill goes on. `draw=on` resumes again. It is the burst revert's switch: it keeps
+  the pins (raising them forced a mass resume into a type with no capacity, Nov 28 17:23Z). `/state` shows `draw: false`
+  while off, and `HibernatedDrawOff` is 1. Like a pin it lives in memory: a listener restart turns draws on again. A set
+  that keeps no pool ignores it.
+- **Spread** (`sizes.<label>.hibernated_types`). Unset, the pool is launched as the running machines are, the size's types in
+  order: in practice its first type alone. Set to some of the size's types, each refill puts each machine in the (type,
+  zone) pool holding the fewest of the pool's machines, skips cooling pools, and cools a pool CreateFleet starts fewer in
+  than asked, so one zone's or one type's shortage costs a share of the pool, not all of it. Each type launches from its
+  own hibernated template, at the size's `hibernated_mbps`.
 - **Cost.** A hibernated machine costs its root only (about $0.069/h for 128 GiB at 1,000 MiB/s); the spend counts it so.
 - **Metrics** (only for a set that keeps a pool): `HibernatedTarget`, `HibernatedMachines`, `HibernatingMachines`,
   `HibernatedBooting`, `ResumingMachines`, and each minute's `Hibernations`, `HibernationFailures`, `Resumes`,
-  `ResumeFailures`, `ResumeLate`, `ResumeFallbacks` and the `ResumeLatency` histogram.
+  `ResumeFailures`, `ResumeLate`, `ResumeICE`, `ResumeFallbacks` (failed and late, not ICE) and the `ResumeLatency` histogram.
 - **Off.** Every listing asks for stopped machines too. When a set keeps no pool (`hibernated` 0, or past the hard stop),
   each stopped pool machine is ended on that tick ("its set keeps no hibernated pool"). A stopped machine without the
   `superci-pull-hib` tag is left alone and named in the log.
@@ -591,8 +608,11 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'
   `BlockDeviceMappings`), which a stop and a start do not move, so it is the first launch's whether this process launched
   the machine or adopted it after a restart. Each machine's limit is its own, from a hash of its instance id, in an hour that
-  ends 15 m 30 s under `max_age_hours` (the resume's 30 s and the agent's 900 s wait window: a machine resumed within its limit
-  is not ended idle by `Reconcile`'s `waited past its age` before it has waited that long), and no later than 8 h. With
+  ends 15 m 30 s under `max_age_hours`, and no later than 8 h. The margin is the resume's 30 s and 15 minutes of grace: a
+  machine resumed within its limit has at least that long to take a job before `Reconcile`'s `waited past its age` can end it.
+  It is not how long an idle machine waits: the agent's 900 s `wait_window` bounds only the time without a connection, and a
+  connected machine (pinged every 20 s) waits until surplus or `Reconcile` ends it. A `max_age_hours` under 31 minutes leaves
+  half of it as the grace instead. With
   `max_age_hours` 8 that is [6 h 44 m 30 s, 7 h 44 m 30 s), so a pool filled at once does not end at once. At most H/30
   machines of a set end a minute (at least 1), and none in a set's first minute (the window is in memory).
   Only a machine asleep ends this way, never one awake or going to sleep, and `Draw` never resumes one past its age. A

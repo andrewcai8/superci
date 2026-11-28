@@ -1325,7 +1325,14 @@ func (l *Listener) watchConfig() {
 	slog.Info("config reloaded", "path", l.path)
 }
 
-func (l *Listener) override(set string, pool, maxN int) {
+func (l *Listener) override(set string, pool, maxN int, draw *bool) {
+	if draw != nil {
+		for _, d := range l.dsets {
+			if set == "" || d.spec.Name == set {
+				d.SetDraw(*draw)
+			}
+		}
+	}
 	setMax := map[string]func(int){}
 	for _, s := range l.sets {
 		setMax[s.spec.Name] = s.state.SetMax
@@ -1333,17 +1340,22 @@ func (l *Listener) override(set string, pool, maxN int) {
 	for _, d := range l.dsets {
 		setMax[d.spec.Name] = d.SetMax
 	}
+	// A call that switches draws and names no pool leaves the pin: the revert keeps the pins and turns draws off. A call
+	// that names neither a pool nor draws clears the pin, as it always has.
+	touchPin := pool >= 0 || draw == nil
 	for name, setMaxOf := range setMax {
 		if set != "" && name != set {
 			continue
 		}
-		l.mu.Lock()
-		if pool >= 0 {
-			l.pins[name] = pool
-		} else {
-			delete(l.pins, name)
+		if touchPin {
+			l.mu.Lock()
+			if pool >= 0 {
+				l.pins[name] = pool
+			} else {
+				delete(l.pins, name)
+			}
+			l.mu.Unlock()
 		}
-		l.mu.Unlock()
 		if maxN >= 0 {
 			setMaxOf(maxN)
 		}

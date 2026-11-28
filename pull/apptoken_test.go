@@ -91,7 +91,7 @@ func toolTokens(t *testing.T, f *fakeInstallation) *AppTokens {
 }
 
 func adminWith(a *AppTokens) http.Handler {
-	return Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int) {}, spare(), a.Routes)
+	return Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int, *bool) {}, spare(), a.Routes)
 }
 
 func TestTheToolTokenIsReadOnlyAndNarrowedToTheConfiguredRepositories(t *testing.T) {

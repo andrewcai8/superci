@@ -120,9 +120,10 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 				d("HibernatedBooting", float64(s.BackBooting), cwtypes.StandardUnitCount, set), d("ResumingMachines", float64(s.Resuming), cwtypes.StandardUnitCount, set),
 				d("Hibernations", float64(c.Parked), cwtypes.StandardUnitCount, set), d("HibernationFailures", float64(c.ParkFailed), cwtypes.StandardUnitCount, set),
 				d("Resumes", float64(c.Resumed), cwtypes.StandardUnitCount, set), d("ResumeFailures", float64(c.ResumeFailed), cwtypes.StandardUnitCount, set),
-				d("ResumeLate", float64(c.ResumeLate), cwtypes.StandardUnitCount, set),
+				d("ResumeLate", float64(c.ResumeLate), cwtypes.StandardUnitCount, set), d("ResumeICE", float64(c.ResumeICE), cwtypes.StandardUnitCount, set),
 				d("ResumeFallbacks", float64(c.ResumeFailed+c.ResumeLate), cwtypes.StandardUnitCount, set),
 				d("HibernationBreakerOpen", b2f(s.HibBreakerOpen), cwtypes.StandardUnitCount, set),
+				d("HibernatedDrawOff", b2f(s.Draw != nil), cwtypes.StandardUnitCount, set),
 				d("HibernatedExpired", float64(c.ExpiredAge+c.ExpiredImage), cwtypes.StandardUnitCount, set),
 				d("HibernatedExpiredAge", float64(c.ExpiredAge), cwtypes.StandardUnitCount, set),
 				d("HibernatedExpiredImage", float64(c.ExpiredImage), cwtypes.StandardUnitCount, set))

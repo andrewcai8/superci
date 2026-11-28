@@ -30,13 +30,16 @@ const (
 	// Spread over this hour, the endings come at about H/60 a minute.
 	hibMaxAge = 8 * time.Hour
 	hibSpread = time.Hour
-	// hibIdleWait is the longest a resumed machine waits idle in the running pool: the agent's wait window (agent.py,
-	// Config.wait_window, 900 s), after which a machine with no job quits.
+	// hibIdleWait is the grace a resumed machine is given before Reconcile's age bound can end it idle. It is not how
+	// long an idle machine waits: the agent's wait window (agent.py, Config.wait_window, 900 s) bounds the time without a
+	// connection (its outage clock restarts on every frame, and the dispatcher pings a connected machine every 20 s), so a
+	// connected idle machine waits until surplus or Reconcile ends it. 15 minutes is a resumed machine's time to take a job.
 	hibIdleWait = 15 * time.Minute
 	// hibResumeMargin is how far under max_age_hours a limit ends. Reconcile ends an idle machine "waited past its age" once
-	// its age passes max_age_hours, and a sleeper's age is its time since launch, so a machine resumed at its limit must
-	// still be inside max_age_hours after the resume (resumeLate: it asks /work within that or is ended) and its idle wait
-	// (hibIdleWait). At 8 h that is 7 h 44 m 30 s.
+	// its age passes max_age_hours, and a sleeper's age is its time since launch, so a machine resumed at its limit is still
+	// inside max_age_hours for its resume (resumeLate: it asks /work within that or is ended) and then hibIdleWait more: it
+	// has at least that long to take a job before the bound can end it. At 8 h the limit ends at 7 h 44 m 30 s. A ceiling
+	// under 31 minutes (twice the margin) leaves ceiling/2 of grace instead (hibLimitBounds ends the window at its half).
 	hibResumeMargin = resumeLate + hibIdleWait
 	// hibStartHold is how long a set that has just started ends no sleeper for its age or a release: the cap's window is in
 	// memory, so a restart would otherwise begin a fresh one, and a crash loop would end a cap's worth at each start.
@@ -197,6 +200,7 @@ func (st *DispatchSet) staleRelease(m *dmachine) string {
 type hibCand struct {
 	m     *dmachine
 	state hibState
+	rank  int // its type's place in the size's types: the first type's sleepers are drawn first (hibice.go)
 }
 
 // drawOrder is the order Draw resumes machines in: one on the release the set launches now before an old one, then the
@@ -204,7 +208,7 @@ type hibCand struct {
 // release, so it serves a job when no fresh one is asleep; the cap ends it soon enough, and ordering it last keeps a
 // release from emptying the pool the jobs draw on.
 func drawOrder(a, b hibCand) int {
-	return cmp.Or(cmp.Compare(a.state, b.state), a.m.born().Compare(b.m.born()), strings.Compare(a.m.ID, b.m.ID))
+	return cmp.Or(cmp.Compare(a.state, b.state), cmp.Compare(a.rank, b.rank), a.m.born().Compare(b.m.born()), strings.Compare(a.m.ID, b.m.ID))
 }
 
 // staleRoom is how many machines on an old release may be ended now, before the cap. A release whose machines cannot
@@ -215,8 +219,13 @@ func drawOrder(a, b hibCand) int {
 //     counting the slots left open for them, which is the probe a new release is given;
 //   - then the cap alone.
 //
+// A release is decided per region and type (pins), so its proof is too: only a machine of the stale one's region and type
+// counts. A current sleeper of another type, or of the same type in another region, proves nothing for it (#99's round-2
+// verifier: 30 stale m8azn.xlarge sleepers beside one current m8a.large made the room 31, not the probe). The launches
+// reserved and the slots left open are counted for every pool, which only holds the endings back further.
+//
 // A machine past its age is not held by any of this. The caller holds the lock.
-func (st *DispatchSet) staleRoom(now time.Time) int {
+func (st *DispatchSet) staleRoom(now time.Time, region, typ string) int {
 	if now.Before(st.breakerUntil) || !st.hibProven {
 		return 0
 	}
@@ -225,7 +234,7 @@ func (st *DispatchSet) staleRoom(now time.Time) int {
 		alive += k // launched for the pool, not yet seen: of the current release
 	}
 	for _, m := range st.machines {
-		if m.back && m.phase != mEnding && st.staleRelease(m) == "" {
+		if m.back && m.phase != mEnding && m.Region == region && m.Type == typ && st.staleRelease(m) == "" {
 			if m.phase == mHibernated {
 				return len(st.machines)
 			}
@@ -268,19 +277,25 @@ func (st *DispatchSet) expireAsleep(now time.Time) {
 	slices.SortFunc(over, func(a, b due) int {
 		return cmp.Or(cmp.Compare(b.state, a.state), cmp.Compare(b.over, a.over), strings.Compare(a.m.ID, b.m.ID))
 	})
-	staleLeft := 0
-	if slices.ContainsFunc(over, func(d due) bool { return d.state == hibStale }) {
-		staleLeft = st.staleRoom(now)
+	// By region and type, as each release is decided (staleRoom), and before anything ends: a current sleeper past its age
+	// is proof of its release until this tick ends it.
+	staleLeft := map[string]int{}
+	for _, d := range over {
+		pool := d.m.Region + "/" + d.m.Type
+		if _, seen := staleLeft[pool]; d.state == hibStale && !seen {
+			staleLeft[pool] = st.staleRoom(now, d.m.Region, d.m.Type)
+		}
 	}
 	for _, d := range over {
 		if room <= 0 {
 			break
 		}
 		if d.state == hibStale {
-			if staleLeft <= 0 {
+			pool := d.m.Region + "/" + d.m.Type
+			if staleLeft[pool] <= 0 {
 				continue
 			}
-			staleLeft--
+			staleLeft[pool]--
 		}
 		room--
 		st.endedAt = append(st.endedAt, now)

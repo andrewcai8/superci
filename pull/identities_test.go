@@ -145,7 +145,7 @@ func spare() *Budget {
 
 func idsAdmin(f *fakeREST, b *Budget, scope string) http.Handler {
 	cfg := Config{Deployment: "dep", Repositories: []string{"r1", "r2"}, Scope: scope}
-	return Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int) {}, b, NewIdentities(f.rest(), b, cfg).Routes)
+	return Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int, *bool) {}, b, NewIdentities(f.rest(), b, cfg).Routes)
 }
 
 func do(h http.Handler, method, target string) *httptest.ResponseRecorder {
