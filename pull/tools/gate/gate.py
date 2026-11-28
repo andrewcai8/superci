@@ -61,7 +61,11 @@ SIZES = (2, 4, 8, 16, 32)
 # A canary rolls back on harm to superci's own jobs, judged against Blacksmith over the same window, never on a cause every
 # runner of the organization shares. GitHub's registration cap is the organization's: a job moved from Blacksmith takes one
 # registration on either fleet, so a refusal (superci-pull-registration-refusals) pages and is counted, and moves nothing.
-ROLLBACK_ROWS = ("wall p50", "wall p90", "wall (per shard)", "wall tail (per shard)", "wall p90 (ceiling)", "queue wait p50", "queue wait p90", "failures (superci)")
+ROLLBACK_ROWS = ("wall p50", "wall p90", "queue + wall (per shard)", "queue + wall tail (per shard)", "wall p90 (ceiling)", "queue wait p50", "queue wait p90", "failures (superci)")
+# A split judges speed end to end (E2E_ROW and E2E_TAIL_ROW: what a developer waits for), so its two queue rows and its two per-shard wall rows (SHARD_ROW, TAIL_ROW) are
+# report-only there: printed, never a reason to roll back. SHARD_ROW and TAIL_ROW exist in a split alone and are in no ROLLBACK_ROWS; QUEUE_ROWS are in it for a job that is
+# not split and are skipped for a split (canary_verdict knows a split by its E2E_ROW). The ceiling row and the failures row are unchanged. See E2E_ROW.
+QUEUE_ROWS = ("queue wait p50", "queue wait p90")
 # listener-down and spend-capped stop every set, so they send back every job listed. A wait or a stall is one set's: a canary
 # reads the alarms of the sets its job ran on (SET_ROLLBACK_ALARMS, one `superci-pull-<alarm>-<size>` each) and no other set's, so a
 # size with a cold machine, or one that is new, cannot send back a job that ran elsewhere. The listener-wide oldest-job-wait and
@@ -91,8 +95,16 @@ SPLIT_ROWS = (ROUTING_ROW, RATIO_ROW)
 WALL_MARGIN = 0.05
 MIN_PAIRED_SHARDS = 8
 SHARD_ROW, CEILING_ROW = "wall (per shard)", "wall p90 (ceiling)"
-# A split is ready to go from its share to the whole job (the ramp rule) when each machine size on superci's half has been judged, by SHARD_ROW and by TAIL_ROW,
-# over MIN_PAIRED_SHARDS shards and MIN_SHARD_RUNS runs a half that carry legs of that size, and neither row FAILs it. RAMP_ROW says so, and is report-only (in no ROLLBACK_ROWS): the
+# A split's speed is what a job waits for, queue and wall together: E2E_ROW judges the per-shard median of (queue + wall), superci's over Blacksmith's, against 1 + E2E_MARGIN,
+# with SHARD_ROW's statistics (run-permutation test per machine size, the per-size run floor, Bonferroni over the sizes judged), and E2E_TAIL_ROW the per-shard p90 of it against
+# 1 + E2E_MARGIN, as TAIL_ROW judges a wall's. They are the split's rollback rows for speed: the pooled queue rows and the per-shard wall rows (a wall is inside queue + wall,
+# so a slower machine passes while the whole stays within the margin) are report-only. superci runs near-zero warm pools with a hibernated reserve that resumes in about 13 s,
+# so its queue alone reads worse than Blacksmith's (p90 6 s) while queue + wall stays within about 8% of it (superci's 8cpu wall is 0.91x Blacksmith's). The per-set wait and stall
+# alarms still guard a starved queue and the ceiling row a job's timeout. E2E_MARGIN is 10%: the slowdown in the time a job takes that is not worth a rollback.
+E2E_ROW, E2E_TAIL_ROW = "queue + wall (per shard)", "queue + wall tail (per shard)"
+E2E_MARGIN = 0.10
+# A split is ready to go from its share to the whole job (the ramp rule) when each machine size on superci's half has been judged, by E2E_ROW and by E2E_TAIL_ROW,
+# over MIN_PAIRED_SHARDS shards and MIN_SHARD_RUNS runs a half that carry legs of that size, and neither row FAILs it (the report-only wall rows do not gate it). RAMP_ROW says so, and is report-only (in no ROLLBACK_ROWS): the
 # canary line carries it as `[ramp: ready]` or `[ramp: not ready: ...]`.
 RAMP_ROW = "ramp readiness"
 # Every shard's median is over the legs of the runs of its half, and the legs of one run share the run's weight (a big PR is slow in every shard), so the shard
@@ -141,6 +153,7 @@ class Obs:
     attempt: int = 1
     cancelled: bool = False
     name: str = ""  # the job's name, with its matrix leg: what a split pairs a superci leg with a Blacksmith leg by (shard_key)
+    size: str = ""  # the machine size of the job's runner label (`4cpu` for superci-4cpu and blacksmith-4vcpu-*), for a name that carries none (leg_size)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -215,11 +228,15 @@ def is_obs(job, run, record_wall=False):
     if started is None:
         queue, wall = (max(0.0, completed - created) if attempt == 1 else None), None  # GitHub's second-granular stamps can put completed_at a second early
     else:
-        queue, wall = (started - created if attempt == 1 else None), completed - started
+        queue_to = started
+        if record_wall and job.get("record_start") and created <= T.ts(job["record_start"]) <= completed:
+            queue_to = T.ts(job["record_start"])  # a dispatched job is `started` at GitHub when its identity accepts it: its queue wait runs on to the machine's start, as a record's own does
+        queue, wall = (queue_to - created if attempt == 1 else None), completed - started
         if record_wall and job.get("wall_ms"):
             wall = job["wall_ms"] / 1000
     return Obs(job["id"], job["run_id"], job.get("head_sha") or run.get("head_sha") or "", job.get("head_branch") or run.get("head_branch") or "",
-               fleet_or_label(job), job["conclusion"] == "success", queue, wall, job["conclusion"] == "timed_out", attempt, cancelled, job.get("name") or "")
+               fleet_or_label(job), job["conclusion"] == "success", queue, wall, job["conclusion"] == "timed_out", attempt, cancelled, job.get("name") or "",
+               label_size(job.get("labels")))
 
 
 def fleet_or_label(job):
@@ -260,6 +277,22 @@ def queue_sample(obs):
     return [o.queue for o in obs if o.queue is not None]
 
 
+def e2e_sample(obs, ceiling):
+    """The queue + wall times E2E_ROW's quantiles are drawn from: wall_sample's legs (successes, timed-out ones raised to the ceiling, ones cancelled after they
+    started: a lower bound) that also have a real queue wait. A rerun attempt keeps its first attempt's created_at, so its queue wait is None and it is not a
+    sample: a leg's wall alone would be a time to a different start than every other sample's, on whichever fleet reran more, and a queue taken as 0 would read
+    fast; the failures and wall rows still count it. A leg cancelled in the queue has a queue wait and no wall (it never ran, so no end-to-end time exists, and its
+    queue alone would pull its half's median down with the cancels of a push that superseded it): the report-only queue rows still count it, as a lower bound."""
+    out = []
+    for o in obs:
+        if o.queue is None or o.wall is None:
+            continue
+        if o.ok or o.cancelled:
+            out.append(o.queue + o.wall)
+        elif o.timed_out:
+            out.append(o.queue + (o.wall if ceiling is None else max(o.wall, ceiling)))
+    return out
+
 # ---------------------------------------------------------------------------------------------------------------------
 # A split's wall, shard by shard.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -297,9 +330,9 @@ def p_text(p, alpha):
     return f"p = {p:.3g}"
 
 
-def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PERMUTATIONS, stop_early=True):
+def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PERMUTATIONS, stop_early=True, sample=wall_sample):
     """The one-sided run-permutation p-value that, over the shards `keys`, superci's `pct` wall percentile is above Blacksmith's by more than `margin`, for the
-    legs `S` and `B` of one machine size (the two halves' Obs).
+    legs `S` and `B` of one machine size (the two halves' Obs). `sample` is what a leg contributes (wall_sample, or e2e_sample for queue + wall).
 
     The statistic is the mean, over the shards of `keys` with legs on both sides, of log(superci's pct wall / Blacksmith's), each wall as wall_sample counts
     it, and superci's legs are first divided by 1 + margin, so the null is "superci is exactly at the margin". A run is all of its legs of the size on its
@@ -314,7 +347,7 @@ def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PER
     a bound). `stop_early=False` draws all of them. A FAIL, whose p is under alpha, always has every draw made. 1.0 when a side has no run or no shard has
     legs on both."""
     keys = set(keys)
-    walls = [(half, o.run_id, shard_key(o.name), w[0]) for half, obs in enumerate((S, B)) for o in obs if o.name for w in [wall_sample([o], ceiling)] if w]
+    walls = [(half, o.run_id, shard_key(o.name), w[0]) for half, obs in enumerate((S, B)) for o in obs if o.name for w in [sample([o], ceiling)] if w]
     unit_of = {u: i for i, u in enumerate(sorted({(half, run) for half, run, _, _ in walls}))}  # by half and run id, so the draws do not depend on the listing order
     legs = collections.defaultdict(list)
     for half, run, key, w in walls:
@@ -358,20 +391,20 @@ def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PER
     return DrawnP((1 + over) / (1 + done), done, permutations)
 
 
-def shard_walls(obs, ceiling):
+def shard_walls(obs, ceiling, sample=wall_sample):
     """{shard key: its wall sample (wall_sample's rule on the half's legs of the shard)} of one half, the legs that carry a name."""
     by = collections.defaultdict(list)
     for o in obs:
         if o.name:
             by[shard_key(o.name)].append(o)
-    return {k: wall_sample(v, ceiling) for k, v in by.items()}
+    return {k: sample(v, ceiling) for k, v in by.items()}
 
 
-def paired_shards(S, B, ceiling):
+def paired_shards(S, B, ceiling, sample=wall_sample):
     """[(key, ratio, superci median wall, its legs, Blacksmith median wall, its legs)] worst ratio first, for each shard with a wall sample on both
     halves (wall_sample's rule on each half's legs of the shard: successes, timed-out at the ceiling, cancelled-after-start lower bounds), and the
     keys seen on one half only: (superci only, Blacksmith only). A median that is 0 pairs nothing."""
-    sw, bw = shard_walls(S, ceiling), shard_walls(B, ceiling)
+    sw, bw = shard_walls(S, ceiling, sample), shard_walls(B, ceiling, sample)
     both = [k for k in sw if k in bw and sw[k] and bw[k] and T.q(sw[k], 50) > 0 and T.q(bw[k], 50) > 0]
     pairs = sorted(((k, T.q(sw[k], 50) / T.q(bw[k], 50), T.q(sw[k], 50), len(sw[k]), T.q(bw[k], 50), len(bw[k])) for k in both), key=lambda p: (-p[1], p[0]))
     return pairs, sorted(k for k in sw if sw[k] and k not in set(both)), sorted(k for k in bw if bw[k] and k not in set(both))
@@ -386,10 +419,21 @@ def shard_size(name):
     return f"{m.group(1) or m.group(2)}cpu" if m else ""
 
 
-def size_p(S, B, ceiling, size_of, size, pairs, margin, pct, alpha, row):
+def label_size(labels):
+    """The machine size of a runner label (`superci-4cpu`, `superci-4cpu-2` and `blacksmith-4vcpu-ubuntu-2404` are all `4cpu`), the first label of `labels` that has one, or "" for none."""
+    return next((s for s in (shard_size(l) for l in labels or []) if s), "")
+
+
+def leg_size(o):
+    """A leg's machine size: the one its name carries (`unit-tests (3, superci-8cpu, 8)`), else the one of its runner label (mind-snapshot and verify-tools name no size), else "".
+    A shard is of the size of its first leg in size_of's order, superci's half first: the size the split judges is the one superci runs it on."""
+    return shard_size(o.name) or o.size
+
+
+def size_p(S, B, ceiling, size_of, size, pairs, margin, pct, alpha, row, sample=wall_sample):
     """permutation_p of the shards `pairs` of one machine size: the runs of that size, the legs of the half that are of that size, and a seed per row and size."""
     of_size = lambda obs: [o for o in obs if o.name and size_of.get(shard_key(o.name)) == size]
-    return permutation_p(of_size(S), of_size(B), ceiling, [p[0] for p in pairs], margin, pct, alpha, f"{row}/{size}")
+    return permutation_p(of_size(S), of_size(B), ceiling, [p[0] for p in pairs], margin, pct, alpha, f"{row}/{size}", sample=sample)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -404,7 +448,7 @@ class SizeResult:
     short_runs: "tuple | None" = None
 
 
-def size_runs(S, B, ceiling, by_size):
+def size_runs(S, B, ceiling, by_size, sample=wall_sample):
     """{size: (superci runs, Blacksmith runs)} of a split wall row's sizes: each half's distinct runs with a wall sample (wall_sample: a success, a timeout, a
     job cancelled after it started) on at least one of the size's paired shards, the runs permutation_p exchanges that move its statistic. A run without such
     a leg is not an observation of the size: megpt-mono's PR runs have no 4cpu leg, so a window of 12 runs a half can hold 8 runs of 4cpu, which no run
@@ -412,15 +456,15 @@ def size_runs(S, B, ceiling, by_size):
     out = {}
     for size, ps in by_size.items():
         keys = {p[0] for p in ps}
-        out[size] = tuple(len({o.run_id for o in h if o.name and shard_key(o.name) in keys and wall_sample([o], ceiling)}) for h in (S, B))
+        out[size] = tuple(len({o.run_id for o in h if o.name and shard_key(o.name) in keys and sample([o], ceiling)}) for h in (S, B))
     return out
 
 
-def judged_sizes(S, B, ceiling, by_size, min_runs):
+def judged_sizes(S, B, ceiling, by_size, min_runs, sample=wall_sample):
     """(sizes with MIN_PAIRED_SHARDS shards paired, the runs of each size's shards (size_runs), the sizes of the first that also have min_runs runs on each half:
     the ones a split wall row judges). Both wall rows read their sizes through here, so one rule holds for the two."""
     enough = {size: ps for size, ps in sorted(by_size.items()) if len(ps) >= MIN_PAIRED_SHARDS}
-    runs = size_runs(S, B, ceiling, enough)
+    runs = size_runs(S, B, ceiling, enough, sample)
     return enough, runs, {size: ps for size, ps in enough.items() if min(runs[size]) >= min_runs}
 
 
@@ -444,116 +488,130 @@ def size_results(by_size, judged, enough, per, alpha, runs, min_runs):
                             (*runs[size], min_runs) if size in enough and size not in judged else None) for size, ps in sorted(by_size.items()))
 
 
-def shard_wall_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS):
-    """The split's wall row (SHARD_ROW): the per-shard superci/Blacksmith ratios, judged size by size (4cpu shards apart from 8cpu ones: superci's sizes are
+def shard_wall_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, name=SHARD_ROW, margin=WALL_MARGIN, what="wall", slow_who="superci is"):
+    """The split's wall row (SHARD_ROW), and, with the `sample`, `name`, `margin`, `what` and `slow_who` e2e_row passes, its queue + wall row, which is this rule on
+    another sample: the per-shard superci/Blacksmith ratios, judged size by size (4cpu shards apart from 8cpu ones: superci's sizes are
     separate sets, and a faster 8cpu set must not hide a slower 4cpu one). It FAILs when, for any size with MIN_PAIRED_SHARDS shards paired, a one-sided
     run-permutation test (permutation_p) says that size's ratios are above 1 + WALL_MARGIN at FALSE_ROLLBACK_RATE divided by the sizes judged (so the row's
     false-rollback rate stays at FALSE_ROLLBACK_RATE), and is NOISE until some size is judged: has MIN_PAIRED_SHARDS shards paired and, on each half, min_runs runs with a leg of those shards (a size short of the
     runs is "not judged", and cannot FAIL, whatever the half's other sizes have). The detail is the worst
     MAX_SHARD_LINES shards and how many were paired."""
-    pairs, only_s, only_b = paired_shards(S, B, ceiling)
+    pairs, only_s, only_b = paired_shards(S, B, ceiling, sample)
     size_of = {}
     for o in list(S) + list(B):
         if o.name:
-            size_of.setdefault(shard_key(o.name), shard_size(o.name))
+            size_of.setdefault(shard_key(o.name), leg_size(o))
     by_size = collections.defaultdict(list)
     for pr in pairs:
         by_size[size_of.get(pr[0], "")].append(pr)
     n = len(pairs)
-    th = f"run-permutation p > {FALSE_ROLLBACK_RATE:g} that per-shard median wall ratio (superci / Blacksmith) is over {1 + WALL_MARGIN:g}"
+    th = f"run-permutation p > {FALSE_ROLLBACK_RATE:g} that per-shard median {what} ratio (superci / Blacksmith) is over {1 + margin:g}"
     ns, nb = (len({o.run_id for o in h if not o.cancelled}) for h in (S, B))
     detail = (f"{n} shards paired of {n + len(only_s) + len(only_b)} seen ({len(only_s)} on superci only, {len(only_b)} on Blacksmith only); worst ratios first:",
               *(f"{k}: superci {ms:.1f} s ({cs} legs) / Blacksmith {mb:.1f} s ({cb} legs) = {r:.3f}x" for k, r, ms, cs, mb, cb in pairs[:MAX_SHARD_LINES]),
               *((f"... and {n - MAX_SHARD_LINES} more",) if n > MAX_SHARD_LINES else ()))
     if not n:
-        return Row(SHARD_ROW, "0 shards paired", th, NOISE, f"not enough shards paired yet: none of {MIN_PAIRED_SHARDS} (a shard needs legs on both halves)", detail)
+        return Row(name, "0 shards paired", th, NOISE, f"not enough shards paired yet: none of {MIN_PAIRED_SHARDS} (a shard needs legs on both halves)", detail)
     gm = math.exp(sum(math.log(p[1]) for p in pairs) / n)
-    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs)
+    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample)
     alpha = FALSE_ROLLBACK_RATE / max(1, len(judged))
     per = {}
     for size, ps in sorted(by_size.items()):
         per[size] = (math.exp(sum(math.log(x[1]) for x in ps) / len(ps)), len(ps),
-                     size_p(S, B, ceiling, size_of, size, ps, WALL_MARGIN, 50, alpha, SHARD_ROW) if size in judged else None)
+                     size_p(S, B, ceiling, size_of, size, ps, margin, 50, alpha, name, sample) if size in judged else None)
     value = f"geometric mean {gm:.3f}x over {n} shards; " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), min_runs) for size, (g, k, pv) in per.items())
     sizes = size_results(by_size, judged, enough, per, alpha, runs, min_runs)
     if not enough:
-        return Row(SHARD_ROW, value, th, NOISE, f"not enough shards paired yet: no size has {MIN_PAIRED_SHARDS} (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough shards paired yet: no size has {MIN_PAIRED_SHARDS} (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
     if min(ns, nb) < min_runs:
-        return Row(SHARD_ROW, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
     if not judged:
-        return Row(SHARD_ROW, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
+        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
     slow = [size for size in judged if per[size][2] <= alpha]
     if slow:
-        return Row(SHARD_ROW, value, th, FAIL, "superci is slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
-                   + f": over {1 + WALL_MARGIN:g} at {alpha:g} ({FALSE_ROLLBACK_RATE:g} over {len(judged)} size{'s' if len(judged) != 1 else ''})", detail, sizes)
-    return Row(SHARD_ROW, value, th, PASS, "", detail, sizes)
+        return Row(name, value, th, FAIL, f"{slow_who} slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
+                   + f": over {1 + margin:g} at {alpha:g} ({FALSE_ROLLBACK_RATE:g} over {len(judged)} size{'s' if len(judged) != 1 else ''})", detail, sizes)
+    return Row(name, value, th, PASS, "", detail, sizes)
 
 
-def tail_pairs(S, B, ceiling, min_legs=MIN_TAIL_LEGS):
+def e2e_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS):
+    """The split's queue + wall row (E2E_ROW): shard_wall_row's rule (per machine size, a one-sided run-permutation test of the per-shard median ratios, the size's run
+    floor, Bonferroni over the sizes judged, NOISE until some size is judged) on the time from GitHub's created_at to the end of the leg, queue wait plus wall
+    (e2e_sample), against 1 + E2E_MARGIN. A tail version is not added: the p90 of a shard's queue + wall is the queue's own tail, which the per-set alarms watch."""
+    return shard_wall_row(S, B, ceiling, min_runs, e2e_sample, E2E_ROW, E2E_MARGIN, "queue + wall", "superci's queue + wall is")
+
+
+def tail_pairs(S, B, ceiling, min_legs=MIN_TAIL_LEGS, sample=wall_sample):
     """[(key, ratio, superci p90 wall, its legs, Blacksmith p90 wall, its legs)] worst ratio first, for each shard with at least `min_legs` wall samples on both
     halves (a p90 of fewer is one or two legs), and the number of shards paired by their medians that were left out for having fewer."""
-    sw, bw = shard_walls(S, ceiling), shard_walls(B, ceiling)
+    sw, bw = shard_walls(S, ceiling, sample), shard_walls(B, ceiling, sample)
     both = [k for k in sw if k in bw and sw[k] and bw[k] and T.q(sw[k], 50) > 0 and T.q(bw[k], 50) > 0]
     keep = [k for k in both if len(sw[k]) >= min_legs and len(bw[k]) >= min_legs and T.q(bw[k], 90) > 0]
     pairs = sorted(((k, T.q(sw[k], 90) / T.q(bw[k], 90), T.q(sw[k], 90), len(sw[k]), T.q(bw[k], 90), len(bw[k])) for k in keep), key=lambda p: (-p[1], p[0]))
     return pairs, len(both) - len(keep)
 
 
-def tail_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS):
-    """The split's tail row (TAIL_ROW), judged as shard_wall_row judges the median: per size, over the shards with MIN_TAIL_LEGS legs on both halves, FAIL when a
+def e2e_tail_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS):
+    """The split's queue + wall tail row (E2E_TAIL_ROW): tail_row's rule on queue + wall (e2e_sample), against 1 + E2E_MARGIN. It falls out of tail_row's code, and it is a
+    rollback row: a share of legs that wait for a cold machine shows in the p90 of queue + wall, which the median does not see."""
+    return tail_row(S, B, ceiling, min_runs, e2e_sample, E2E_TAIL_ROW, E2E_MARGIN, "queue + wall", "superci's queue + wall tail is")
+
+
+def tail_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, name=TAIL_ROW, margin=TAIL_MARGIN, what="wall", slow_who="superci's tail is"):
+    """The split's tail row (TAIL_ROW; E2E_TAIL_ROW is the same on queue + wall), judged as shard_wall_row judges the median: per size, over the shards with MIN_TAIL_LEGS legs on both halves, FAIL when a
     run-permutation test says superci's p90 / Blacksmith's p90 ratios are above 1 + TAIL_MARGIN at FALSE_ROLLBACK_RATE divided by the sizes judged; NOISE
     until some size is judged (shard_wall_row's rule: MIN_PAIRED_SHARDS such shards and min_runs runs of them on each half). The detail is the worst MAX_SHARD_LINES shards."""
-    pairs, short = tail_pairs(S, B, ceiling)
+    pairs, short = tail_pairs(S, B, ceiling, sample=sample)
     size_of = {}
     for o in list(S) + list(B):
         if o.name:
-            size_of.setdefault(shard_key(o.name), shard_size(o.name))
+            size_of.setdefault(shard_key(o.name), leg_size(o))
     by_size = collections.defaultdict(list)
     for pr in pairs:
         by_size[size_of.get(pr[0], "")].append(pr)
     n = len(pairs)
-    th = f"run-permutation p > {FALSE_ROLLBACK_RATE:g} that per-shard p90 wall ratio (superci / Blacksmith) is over {1 + TAIL_MARGIN:g}"
+    th = f"run-permutation p > {FALSE_ROLLBACK_RATE:g} that per-shard p90 {what} ratio (superci / Blacksmith) is over {1 + margin:g}"
     ns, nb = (len({o.run_id for o in h if not o.cancelled}) for h in (S, B))
     detail = (f"{n} shards judged on their p90 ({short} paired shards left out for under {MIN_TAIL_LEGS} legs on a half); worst ratios first:",
               *(f"{k}: superci p90 {ms:.1f} s ({cs} legs) / Blacksmith p90 {mb:.1f} s ({cb} legs) = {r:.3f}x" for k, r, ms, cs, mb, cb in pairs[:MAX_SHARD_LINES]),
               *((f"... and {n - MAX_SHARD_LINES} more",) if n > MAX_SHARD_LINES else ()))
     if not n:
-        return Row(TAIL_ROW, "0 shards with enough legs", th, NOISE, f"not enough shards yet: none of {MIN_PAIRED_SHARDS} has {MIN_TAIL_LEGS} legs on both halves", detail)
-    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs)
+        return Row(name, "0 shards with enough legs", th, NOISE, f"not enough shards yet: none of {MIN_PAIRED_SHARDS} has {MIN_TAIL_LEGS} legs on both halves", detail)
+    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample)
     alpha = FALSE_ROLLBACK_RATE / max(1, len(judged))
     per = {}
     for size, ps in sorted(by_size.items()):
         per[size] = (math.exp(sum(math.log(x[1]) for x in ps) / len(ps)), len(ps),
-                     size_p(S, B, ceiling, size_of, size, ps, TAIL_MARGIN, 90, alpha, TAIL_ROW) if size in judged else None)
+                     size_p(S, B, ceiling, size_of, size, ps, margin, 90, alpha, name, sample) if size in judged else None)
     value = "p90 ratio " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), min_runs) for size, (g, k, pv) in per.items())
     sizes = size_results(by_size, judged, enough, per, alpha, runs, min_runs)
     if not enough:
-        return Row(TAIL_ROW, value, th, NOISE, f"not enough shards yet: no size has {MIN_PAIRED_SHARDS} with {MIN_TAIL_LEGS} legs on both halves (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough shards yet: no size has {MIN_PAIRED_SHARDS} with {MIN_TAIL_LEGS} legs on both halves (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
     if min(ns, nb) < min_runs:
-        return Row(TAIL_ROW, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
     if not judged:
-        return Row(TAIL_ROW, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
+        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
     slow = [size for size in judged if per[size][2] <= alpha]
     if slow:
-        return Row(TAIL_ROW, value, th, FAIL, "superci's tail is slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
-                   + f": p90 over {1 + TAIL_MARGIN:g} at {alpha:g} ({FALSE_ROLLBACK_RATE:g} over {len(judged)} size{'s' if len(judged) != 1 else ''})", detail, sizes)
-    return Row(TAIL_ROW, value, th, PASS, "", detail, sizes)
+        return Row(name, value, th, FAIL, f"{slow_who} slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
+                   + f": p90 over {1 + margin:g} at {alpha:g} ({FALSE_ROLLBACK_RATE:g} over {len(judged)} size{'s' if len(judged) != 1 else ''})", detail, sizes)
+    return Row(name, value, th, PASS, "", detail, sizes)
 
 def ramp_row(S, rows):
-    """The split's ramp readiness row (RAMP_ROW), from the legs of the superci half and the two wall rows' SizeResults (nothing is judged again): every machine
-    size with a superci leg in the window is ready when the wall row judged it and did not FAIL it, and the tail row judged it and did not FAIL it. PASS when
+    """The split's ramp readiness row (RAMP_ROW), from the legs of the superci half and the two rollback rows' SizeResults (nothing is judged again): every machine
+    size with a superci leg in the window is ready when the queue + wall row judged it and did not FAIL it, and the queue + wall tail row did the same (the report-only wall rows do not gate it). PASS when
     every size is ready; else NOISE, and the note names each size and what it lacks. It is in no ROLLBACK_ROWS: the wall rows act on a FAIL, this row only says
     whether the job may go from its split to full."""
     by = {r.name: r for r in rows}
-    sizes = sorted({shard_size(o.name) or "unsized" for o in S if o.name}, key=lambda s: (int(s[:-3]) if s[:-3].isdigit() else 10 ** 9, s))
-    th = f"every size on superci's half judged on the median and the tail rows ({MIN_PAIRED_SHARDS} shards, {MIN_SHARD_RUNS} runs a half) and neither FAIL"
+    sizes = sorted({leg_size(o) or "unsized" for o in S if o.name}, key=lambda s: (int(s[:-3]) if s[:-3].isdigit() else 10 ** 9, s))
+    th = f"every size on superci's half judged on the queue + wall rows, median and tail ({MIN_PAIRED_SHARDS} shards, {MIN_SHARD_RUNS} runs a half) and neither FAIL"
     if not sizes:
         return Row(RAMP_ROW, "no sizes", th, NOISE, "not ready: no superci leg with a machine size in the window")
-    shard_label = {SHARD_ROW: "shards paired", TAIL_ROW: f"shards with {MIN_TAIL_LEGS} legs a half"}
+    shard_label = {E2E_ROW: "shards paired with a queue wait", E2E_TAIL_ROW: f"shards with {MIN_TAIL_LEGS} legs a half"}
     states, lacks, ok = [], [], []
     for size in sizes:
         mine = []
-        for name, short in ((SHARD_ROW, "median"), (TAIL_ROW, "tail")):
+        for name, short in ((E2E_ROW, "queue + wall"), (E2E_TAIL_ROW, "queue + wall tail")):
             row = by.get(name)
             res = next((x for x in (row.sizes if row else ()) if (x.size or "unsized") == size), None)
             if res and res.judged:
@@ -675,7 +733,8 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
     sq, bq = queue_sample(S), queue_sample(B)
     if not sw or not bw:
         why = "no successful, timed-out or cancelled-after-start superci jobs" if not sw else "no Blacksmith runs in the baseline window"
-        walls = ((SHARD_ROW, "per-shard superci / Blacksmith median wall"), (TAIL_ROW, "per-shard superci / Blacksmith p90 wall")) if split else (("wall p50", "<= Blacksmith p50"), ("wall p90", f"<= min(Blacksmith p90 x {P90_FACTOR}, ceiling)"))
+        walls = ((SHARD_ROW, "per-shard superci / Blacksmith median wall"), (TAIL_ROW, "per-shard superci / Blacksmith p90 wall"),
+                 (E2E_ROW, "per-shard superci / Blacksmith median queue + wall"), (E2E_TAIL_ROW, "per-shard superci / Blacksmith p90 queue + wall")) if split else (("wall p50", "<= Blacksmith p50"), ("wall p90", f"<= min(Blacksmith p90 x {P90_FACTOR}, ceiling)"))
         for name, th in walls + (("queue wait p50", "<= Blacksmith p50"), ("queue wait p90", f"<= Blacksmith p90 + {QUEUE_P90_SLACK_S:g} s")):
             rows.append(Row(name, "-", th, FAIL, why))
     else:
@@ -688,6 +747,8 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
             # Compared per shard, never pooled (SHARD_ROW). The ceiling is still the job's own: superci's p90 within it, whatever Blacksmith's was.
             rows.append(shard_wall_row(S, B, ceiling))
             rows.append(tail_row(S, B, ceiling))
+            rows.append(e2e_row(S, B, ceiling))
+            rows.append(e2e_tail_row(S, B, ceiling))
             if ceiling is not None:
                 rows.append(at_most(CEILING_ROW, T.q(sw, 90), ceiling, f"<= ceiling {ceiling:g} s", wall_noise))
         else:
@@ -701,6 +762,9 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
                 need = CANARY_P90_RUNS if r.name.endswith("p90") else min_runs if r.name.endswith("p50") else None
                 if need is not None and nb < need:
                     rows[i] = dataclasses.replace(r, status=NOISE, note=f"no Blacksmith runs enough to compare yet: the split's Blacksmith half has {nb}, under {need}")
+            for i, r in enumerate(rows):
+                if r.name in QUEUE_ROWS + (SHARD_ROW, TAIL_ROW):  # report-only in a split: E2E_ROW and E2E_TAIL_ROW judge the time a job waits for, queue and wall together
+                    rows[i] = dataclasses.replace(r, note="; ".join(x for x in (r.note, f"report-only in a split, no rollback: {E2E_ROW} judges speed") if x))
     everything = list(S) + list(B)
     S_done, B_done = [o for o in S if not o.cancelled], [o for o in B if not o.cancelled]
     counted = [o for o in S_done if not o.ok and not excused(o, everything)]
@@ -789,9 +853,10 @@ def canary_verdict(rows, alarms, sets=()):
     by = {r.name: r for r in rows}
     n = by.get("n (superci runs)")
     runs = int(n.value) if n and n.value.isdigit() else 0
-    need = {"wall p50": MIN_RUNS, "queue wait p50": MIN_RUNS, SHARD_ROW: MIN_SHARD_RUNS, TAIL_ROW: MIN_SHARD_RUNS, "wall p90": CANARY_P90_RUNS, CEILING_ROW: CANARY_P90_RUNS, "queue wait p90": CANARY_P90_RUNS,
+    need = {"wall p50": MIN_RUNS, "queue wait p50": MIN_RUNS, SHARD_ROW: MIN_SHARD_RUNS, TAIL_ROW: MIN_SHARD_RUNS, E2E_ROW: MIN_SHARD_RUNS, E2E_TAIL_ROW: MIN_SHARD_RUNS, "wall p90": CANARY_P90_RUNS, CEILING_ROW: CANARY_P90_RUNS, "queue wait p90": CANARY_P90_RUNS,
             "failures (superci)": 0}
-    harmed = [r for r in (by.get(k) for k in ROLLBACK_ROWS) if r and r.status == FAIL and runs >= need[r.name] and not r.note.startswith("no Blacksmith runs")]
+    split = E2E_ROW in by  # a split's queue wait and per-shard wall are report-only: its time to finish is judged end to end
+    harmed = [r for r in (by.get(k) for k in ROLLBACK_ROWS if not (split and k in QUEUE_ROWS)) if r and r.status == FAIL and runs >= need[r.name] and not r.note.startswith("no Blacksmith runs")]
     return ([f"{r.name}: {r.value} vs {r.threshold}" for r in harmed]
             + [f"{a} in ALARM" for a in rollback_alarms(alarms, sets) if alarms.get(a) == "ALARM"])
 
@@ -1367,7 +1432,9 @@ def with_github_created(gh, recs, group=T.SUPERCI_RUNNER_GROUP):
 def with_record_walls(jobs, recs):
     """`jobs` (REST jobs of superci's runner group) with the listener's `wall_ms` set on each one a record is of: the record of the same run, name and
     runner that finished nearest the job's completed_at, within MATCH_S. A jobs listing reads a dispatched job as started when its identity accepted it,
-    so its started to completed holds the wait for a machine, which the record's wall does not. A job no record matches keeps GitHub's wall."""
+    so its started to completed holds the wait for a machine, which the record's wall does not. A job no record matches keeps GitHub's wall. The record's
+    `start_time` is set as `record_start`, where the machine began the job: is_obs ends the queue wait there, so queue + wall of a GitHub read holds the wait for a
+    machine once, in the queue, as a read of the records does."""
     by = collections.defaultdict(list)
     for e in recs:
         if e.get("wall_ms") and e.get("finish_time"):
@@ -1375,7 +1442,11 @@ def with_record_walls(jobs, recs):
     out = []
     for j in jobs:
         near = [e for e in by.get((j.get("run_id"), j.get("name") or "", j.get("runner_name") or ""), []) if j.get("completed_at") and abs(T.ts(e["finish_time"]) - T.ts(j["completed_at"])) <= MATCH_S]
-        out.append(dict(j, wall_ms=min(near, key=lambda e: abs(T.ts(e["finish_time"]) - T.ts(j["completed_at"])))["wall_ms"]) if near else j)
+        if not near:
+            out.append(j)
+            continue
+        e = min(near, key=lambda e: abs(T.ts(e["finish_time"]) - T.ts(j["completed_at"])))
+        out.append(dict(j, wall_ms=e["wall_ms"], **({"record_start": e["start_time"]} if e.get("start_time") else {})))
     return out
 
 
@@ -1844,7 +1915,8 @@ def cmd_job(a):
     print(f"gate job {a.job}  workflow {a.workflow}  ({len(listed)} runs listed, {read_from}, {gh.calls} GitHub calls)")
     if split is not None:
         print(f"  split @{split}: one window of runs, each in the half of the fleet its legs ran on, a run on both set aside; no earlier baseline (--baseline-hours is unused)")
-        print(f"  split @{split}: wall is compared per shard (a leg's name without its fleet label), superci's from {wall_from}; queue wait stays pooled")
+        print(f"  split @{split}: wall is compared per shard (a leg's name without its fleet label), superci's from {wall_from}")
+        print(f"  split @{split}: queue + wall (median and p90) is what rolls a split back for speed (a rerun's queue wait is not real and a leg cancelled in the queue has no wall: neither is a sample); the per-shard wall rows and the pooled queue wait are report-only")
     reads = (f"GitHub read for every run of the window, to place its legs" if split is not None else "no GitHub call") if not dispatched else f"GitHub read for the created_at of {dispatched} dispatched jobs"
     print(f"  superci: " + (f"{len(S_jobs)} jobs from the listener's job records ({reads}), on branches {a.branch_glob}" if events
                             else f"runner group {a.superci_group}, runs read whole from branches {a.branch_glob}") + f", created {T.iso(since)} to {T.iso(now)}")
