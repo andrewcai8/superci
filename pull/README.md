@@ -310,7 +310,7 @@ once it holds no machine it is deleted at GitHub, so no job fails.
   The machine also powers itself off at 8 h plus a job's length, and after 15 minutes without reaching the listener
   (it holds no runner then). A job can stop those timers; it cannot stop the listener's.
 - Spend is accrued every 10 s from each running machine's price: its pool's spot price (refreshed every 30
-  minutes; $0.058 per vCPU-hour for on-demand), its gp3 volume and its public IPv4 address ($0.005/h). Data
+  minutes; for on-demand, and a spot machine with no price yet, its type's on-demand list price from `prices.go`, or $0.155 per vCPU-hour for a type missing there), its gp3 volume and its public IPv4 address ($0.005/h). Data
   transfer out is not counted. At `daily_usd` (3,000) or `monthly_usd` (45,000) every set keeps no pool. A
   dispatch set still gives each job it holds a machine, and a canary rolls back to Blacksmith on
   `superci-pull-spend-capped`, so the jobs after it run there; a scale set launches nothing. At 110% of a cap a
