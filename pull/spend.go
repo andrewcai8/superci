@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -13,8 +14,8 @@ import (
 )
 
 // Spend is what the machines have cost today and this month (UTC), accrued every reconcile from each running
-// machine's price: its pool's spot price, or for on-demand (and a spot pool not yet priced) an estimate per vCPU,
-// plus its gp3 volume and its public IPv4 address. Data transfer out is not counted. It is an estimate made to cap the
+// machine's price: its pool's spot price, or for on-demand (and a spot machine not yet priced) its instance type's
+// on-demand list price (prices.go), plus its gp3 volume and its public IPv4 address. Data transfer out is not counted. It is an estimate made to cap the
 // bill, not the bill. It survives a restart in an SSM
 // parameter. At either cap the listener launches nothing and keeps no pool, so the bill stops growing once the
 // running jobs end.
@@ -31,11 +32,12 @@ type Spend struct {
 	IdlePerHour float64 `json:"-"` // the rest: booting, waiting for a runner or for a job
 	last        time.Time
 	prices      map[string]float64 // zone/type -> spot $/h
+	unlisted    map[string]bool    // the types with no list price that onDemandPrice has logged
 	sets        map[string]SetSpec
 }
 
 const (
-	onDemandPerVCPUHour = 0.155            // m8azn.3xlarge's list price ($1.24) over the 8 vCPUs of the set it serves, the most of the types used
+	onDemandPerVCPUHour = 0.155            // a type with no list price (prices.go) is priced at this a vCPU: m8azn.3xlarge's list price over its 8 vCPUs, the most of the types used
 	gp3PerGBHour        = 0.08 / 730       // storage
 	gp3ExtraPerHour     = 125 * 0.04 / 730 // the defaults' extra: 250 MiB/s is 125 above the free 125, and 3,000 IOPS are free
 	gp3PerMBpsHour      = 0.04 / 730       // a MiB/s above 125
@@ -44,7 +46,7 @@ const (
 )
 
 func NewSpend(daily, monthly float64, sets []SetSpec, now time.Time) *Spend {
-	s := &Spend{DailyCap: daily, MonthlyCap: monthly, prices: map[string]float64{}, sets: map[string]SetSpec{}, last: now,
+	s := &Spend{DailyCap: daily, MonthlyCap: monthly, prices: map[string]float64{}, unlisted: map[string]bool{}, sets: map[string]SetSpec{}, last: now,
 		Day: now.UTC().Format("2006-01-02"), Month: now.UTC().Format("2006-01")}
 	for _, spec := range sets {
 		s.sets[spec.Name] = spec
@@ -77,6 +79,21 @@ func hibVolumePerHour(rootGB int) float64 {
 	return float64(rootGB)*gp3PerGBHour + float64(hibMBps-125)*gp3PerMBpsHour + float64(hibIOPS-3000)*gp3PerIOPSHour
 }
 
+// onDemandPrice is a machine's instance an hour at its type's on-demand list price. A type with no list price costs
+// onDemandPerVCPUHour for each vCPU of the set it serves (its size: a set's types all serve its vCPUs, and a size
+// name does not give them: m8azn.3xlarge serves superci-8cpu), and is logged once; a machine with no type (one not yet listed) is priced the same.
+func (s *Spend) onDemandPrice(m Machine, spec SetSpec) float64 {
+	if p, ok := onDemandListPrice[m.Type]; ok {
+		return p
+	}
+	cpu := max(1, spec.CPU)
+	if m.Type != "" && !s.unlisted[m.Type] {
+		s.unlisted[m.Type] = true
+		slog.Warn("no on-demand list price for type", "type", m.Type, "set", m.Set, "vcpus", cpu, "usd_per_hour", onDemandPerVCPUHour*float64(cpu))
+	}
+	return onDemandPerVCPUHour * float64(cpu)
+}
+
 // price is a machine's cost an hour. A hibernated pool's machine has its own root, and asleep (Parked) it costs that
 // root and nothing else: no instance and no public address.
 func (s *Spend) price(m Machine) float64 {
@@ -86,14 +103,13 @@ func (s *Spend) price(m Machine) float64 {
 		if m.Parked {
 			return vol
 		}
-		return onDemandPerVCPUHour*float64(max(1, spec.CPU)) + vol + ipv4PerHour
+		return s.onDemandPrice(m, spec) + vol + ipv4PerHour
 	}
-	od := onDemandPerVCPUHour * float64(max(1, spec.CPU))
-	p := od
-	if m.Lifecycle == "spot" {
-		if v, ok := s.prices[m.AZ+"/"+m.Type]; ok && v > 0 {
-			p = v
-		}
+	var p float64
+	if v, ok := s.prices[m.AZ+"/"+m.Type]; m.Lifecycle == "spot" && ok && v > 0 {
+		p = v
+	} else {
+		p = s.onDemandPrice(m, spec)
 	}
 	return p + float64(spec.DiskGB)*gp3PerGBHour + volumeExtraPerHour(spec) + ipv4PerHour
 }
