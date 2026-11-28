@@ -140,6 +140,17 @@ def tags(*extra):
 def lt(name, pin, *tg, versions=None, default=1):
     v = versions or {"1": pin}
     return {"id": "lt-" + name, "name": name, "tags": tags(*tg), "default": default, "latest": max(int(n) for n in v), "versions": v}
+def H(name, pin, **kw):
+    """A hibernated pool's template: one version on the pin, hibernation configured and an encrypted root (the data hib.go makes)."""
+    return {"id": "lt-" + name, "name": name, "tags": tags(("superci-pull-deployment", "superci-pull"), ("superci-pull-mode", "dispatch")),
+            "default": 1, "latest": 1, "versions": {"1": dict({"image": pin}, **kw)}}
+HIBS = {"superci-4cpu": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge"], "superci-8cpu": ["m8azn.3xlarge", "m8a.2xlarge"]}
+def hibs():
+    """The hibernated pool's templates of deploy/override.json, as the listener makes them in each region (the live set)."""
+    for r, pin in (("us-east-1", p1), ("us-east-2", p2)):
+        for s, ts in HIBS.items():
+            for t in ts:
+                w[r]["templates"].append(H("superci-pull-%s-hib-%s" % (s, t), pin))
 if mode == "clean":
     w = {"us-east-1": {"templates": [
             lt("superci-pull-identity-us-east-1a", p1, ("superci-pull-role", "identity")),
@@ -219,6 +230,98 @@ refuses "(by its tag too, when its name is another's)" "us-east-2 odd-name (lt-o
 ok "a retired template is not checked before an upload: the release this check guards does not delete or wait on it" TC --pre-upload
 W clean
 
+# The hibernated pool's templates, <deployment>-<size>-hib-<type> (Nov 28: the release of #98 failed verify-release.sh on all ten
+# live ones as retired, while the pool they launch was filling). A dispatch size of the merged config (config.json under
+# deploy/override.json) with hibernated above 0 has one per type; each is checked as a dispatch template is, and by the data that
+# makes it a hibernated pool's. A size whose pool is off, or a type that left it, is retired.
+HOV="$W/pull/deploy/override.json"
+ovcommit() { # a python statement over o, the override's JSON: commits the override it makes, prints the commit; the work tree stays as it was
+  python3 -I -c 'import json,sys; p=sys.argv[1]; o=json.load(open(p)); exec(sys.argv[2]); json.dump(o,open(p,"w"),indent=2)' "$HOV" "$1"
+  git -C "$W" -c user.name=t -c user.email=t@t commit -q -am "override: $1"; git -C "$W" rev-parse HEAD; git -C "$W" reset -q --hard "$C"
+}
+[ "$(python3 -I -c 'import json,sys; o=json.load(open(sys.argv[1]))["sizes"]; print(o["superci-4cpu"]["hibernated"] > 0, o["superci-8cpu"]["hibernated"] > 0)' "$HOV")" = "True True" ]
+check $? "(the checked-in override keeps a hibernated pool for superci-4cpu and superci-8cpu)"
+W clean; W 'hibs()'
+ok "templates.sh passes the hibernated pool's templates of a size with hibernated above 0, every type of it, in both regions" TC
+out=$(TC 2>&1)
+grep -qF "ok    us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): image $P1" <<< "$out" && grep -qF "ok    us-east-2 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Latest): image $P2" <<< "$out" &&
+  grep -qF "ok    us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): hibernation configured, root encrypted" <<< "$out" && ! grep -qF "retired" <<< "$out"
+check $? "and says which image, hibernation and encryption each version was read with, and that none is retired"
+ok "(--pre-upload leaves them to the listener this release starts, as it leaves the dispatch templates)" TC --pre-upload
+W clean
+out=$(TC 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "note  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge: no template yet (the listener makes it at its start" <<< "$out"
+check $? "templates.sh passes a release that turns the pool on before the listener has made its templates, with a note for each"
+OFF=$(ovcommit 'o["sizes"]["superci-4cpu"]["hibernated"] = 0'); W 'hibs()'
+out=$(TC --pre-upload --commit "$C" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "launch templates ok: pre" <<< "$out"
+check $? "templates.sh --pre-upload --commit of a commit that turns hibernation on passes with its hibernated templates already there"
+W clean
+out=$(TC --pre-upload --commit "$C" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "launch templates ok: pre" <<< "$out" && ! grep -q 'hib' <<< "$out"
+check $? "and with none there"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+W 'hibs()'; W 'T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge")["versions"]["1"]["hibernation"] = False'
+ok "and passes before an upload even when a hibernated template would fail after the restart" TC --pre-upload --commit "$C"
+refuses "(which the check after the restart refuses)" "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): HibernationOptions.Configured is not true" TC --commit "$C"
+W clean; W 'hibs()'
+# The pool turned off: its templates are retired, and only its size's. --commit reads the commit's override, not this checkout's.
+: > "$FAKE_AWS/calls.log"
+out=$(TC --commit "$OFF" 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge, default v1, latest v1) is retired: its size superci-4cpu keeps no hibernated pool (hibernated 0 or not a dispatch size); delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-4cpu-hib-m8azn.xlarge" <<< "$out" &&
+  grep -qF "FAIL  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge " <<< "$out" && ! grep -q "FAIL  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): image $P1" <<< "$out"
+check $? "templates.sh --commit retires the hibernated templates of a size whose hibernated is 0, with the delete line, and only those"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+ok "(the checkout's own override is still on, so the same templates pass without --commit)" TC
+! grep -q 'delete-launch-template' "$FAKE_AWS/calls.log"; check $? "and deleted nothing"
+ok "a retired hibernated template is not checked before an upload either" TC --pre-upload --commit "$OFF"
+GONE_T=$(ovcommit 'o["sizes"]["superci-8cpu"]["types"] = ["m8azn.3xlarge"]')
+out=$(TC --commit "$GONE_T" 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge, default v1, latest v1) is retired: m8a.2xlarge is not one of the types of its size superci-8cpu; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-8cpu-hib-m8a.2xlarge" <<< "$out" &&
+  [ "$(grep -c '^FAIL' <<< "$out")" = 2 ] && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): image $P1" <<< "$out"
+check $? "templates.sh retires a hibernated template of a type that left its size (2 regions, and the delete line), and passes the type that stays"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+# Not a dispatch size's: a hib-named template of a size that is not a dispatch size, or one no size names.
+NOD=$(ovcommit 'o["sizes"]["superci-8cpu"]["dispatch"] = False; o["sizes"]["superci-8cpu"]["hibernated"] = 0')
+refuses "templates.sh retires a hibernated template of a size that is not a dispatch size" "superci-pull-superci-8cpu-hib-m8azn.3xlarge (lt-superci-pull-superci-8cpu-hib-m8azn.3xlarge, default v1, latest v1) is retired" TC --commit "$NOD"
+W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-96cpu-hib-m8a.xlarge", "'$P1'")); w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-", "'$P1'"))'
+out=$(TC 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "superci-pull-superci-96cpu-hib-m8a.xlarge (lt-superci-pull-superci-96cpu-hib-m8a.xlarge, default v1, latest v1) is retired: no size of config.json" <<< "$out" &&
+  grep -qF "superci-pull-superci-4cpu-hib- (lt-superci-pull-superci-4cpu-hib-, default v1, latest v1) is retired" <<< "$out" && [ "$(grep -c '^FAIL' <<< "$out")" = 2 ]
+check $? "and a hib-named template of no size, or of no type, is retired"
+W clean; W 'hibs()'
+# What a hibernated template names and holds.
+hrule() { # name, the world's change, what templates.sh says
+  local name=$1 change=$2 want=$3
+  W clean; W 'hibs()'; W "$change"
+  refuses "templates.sh refuses $name" "$want" TC
+}
+hrule "a hibernated template whose \$Default names another image than the pin" \
+  'T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge")["versions"]["1"]["image"] = "ami-0bbbb5555cccc6666"' \
+  "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): names ami-0bbbb5555cccc6666, not $P1"
+hrule "a hibernated template whose \$Latest names another image than the pin" \
+  't = T("us-east-2", "superci-pull-superci-8cpu-hib-m8a.2xlarge"); t["versions"]["2"] = {"image": "ami-0bbbb5555cccc6666"}; t["latest"] = 2' \
+  "us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge v2 (\$Latest): names ami-0bbbb5555cccc6666, not $P2"
+hrule "a hibernated template on the pin EC2 does not list" \
+  'w["us-east-2"]["images"] = {"'$P2'": None}' \
+  "us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P2 does not exist"
+hrule "a hibernated template on a pin that is not ours" \
+  'w["us-east-1"]["images"] = {"'$P1'": {"OwnerId": "135269210855", "State": "available"}}' \
+  "us-east-1 superci-pull-superci-4cpu-hib-m8a.xlarge v1 (\$Default): image $P1 is owned by 135269210855, not 243891825325"
+hrule "a hibernated template whose image is not available" \
+  'w["us-east-1"]["images"] = {"'$P1'": {"OwnerId": "243891825325", "State": "pending"}}' \
+  "us-east-1 superci-pull-superci-4cpu-hib-m8a.xlarge v1 (\$Default): image $P1 is pending, not available"
+hrule "a hibernated template whose \$Default is not configured to hibernate" \
+  'T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge")["versions"]["1"]["hibernation"] = False' \
+  "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): HibernationOptions.Configured is not true"
+hrule "a hibernated template whose \$Latest is not configured to hibernate" \
+  't = T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge"); t["versions"]["2"] = {"image": "'$P1'", "hibernation": False}; t["latest"] = 2' \
+  "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v2 (\$Latest): HibernationOptions.Configured is not true"
+hrule "a hibernated template whose root is not encrypted" \
+  'T("us-east-2", "superci-pull-superci-8cpu-hib-m8azn.3xlarge")["versions"]["1"]["encrypted"] = False' \
+  "us-east-2 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): its root is not encrypted"
+# A set's own template carries no hibernation, and is not asked to.
+W clean; W 'hibs()'
+ok "(a size's own dispatch template needs no hibernation: superci-2cpu has none)" TC
+W clean
+
 # The dispatch templates are the listener's to make: a release whose pin is new finds them on the old image, uploads, and
 # its restart makes them (the fake aws has no listener, so verify-release.sh's last check fails here, after the upload).
 W 'T("us-east-1", "superci-pull-superci-2cpu")["versions"] = {"1": "ami-0178d4ab7f659a2cc", "2": "'$P1'"}; T("us-east-1", "superci-pull-superci-2cpu")["default"] = 1'
@@ -237,6 +340,9 @@ check $? "the functions run the released zip"
 cmp -s "$R/cache/bin/warm/superci-8cpu.list" "$FAKE_AWS/s3/superci-pull-cache-243891825325-us-east-2/bin/warm/superci-8cpu.list"
 check $? "the cache buckets hold superci-8cpu's read set, as RELEASE.json names it"
 ok "verify-release.sh passes on the release" env SSH="$here/testdata/ssh" "$D/verify-release.sh" all
+W 'hibs()'
+ok "verify-release.sh passes the release with the hibernated pool's templates present" env SSH="$here/testdata/ssh" "$D/verify-release.sh" all
+W clean
 W 'T("us-east-1", "superci-pull-superci-2cpu")["default"] = 1; T("us-east-1", "superci-pull-superci-2cpu")["versions"]["1"] = "ami-0178d4ab7f659a2cc"'
 out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/verify-release.sh" all 2>&1); rc=$?
 [ $rc != 0 ] && grep -qF "us-east-1 superci-pull-superci-2cpu v1 (\$Default): names ami-0178d4ab7f659a2cc, not $P1" <<< "$out" && grep -qF "FAIL  launch templates (templates.sh)" <<< "$out" && grep -qF "release NOT verified: all" <<< "$out"
