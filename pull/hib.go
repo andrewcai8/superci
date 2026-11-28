@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +52,15 @@ const (
 	// parkRetry after the first and twice as long each time after, up to a minute.
 	hibReady  = 6 * time.Minute
 	parkRetry = 15 * time.Second
+	// The hibernation breaker (BackDeficit): hibProbe hibernations failed with none done inside hibWindow stop the pool's
+	// launches for hibWindow, and until a machine of the pool has gone to sleep it keeps at most hibProbe alive. A
+	// refusal for every machine (the listener's role denied StopInstances, a type that cannot hibernate) then costs about
+	// hibProbe boots a window, some minutes of an on-demand machine each, not the pool's H a cycle; three tell a systemic
+	// refusal from one bad machine, and the pool's own refill takes about 3 minutes from launch to its first sleep.
+	hibProbe  = 3
+	hibWindow = 10 * time.Minute
+	// powerParallel is how many one-machine calls a refused batch is asked again in at once.
+	powerParallel = 8
 	// The hibernated machines' root: hibernation writes their memory to it, and a resume reads it back at the volume's
 	// throughput (hydrated and pinned: 20 to 22 s at 250 MiB/s, 10.6 s at 1,000 MiB/s and 4,000 IOPS).
 	hibIOPS = 4000
@@ -380,26 +390,48 @@ func (f *Fleet) powerCall(ctx context.Context, region string, ids []string, call
 			}
 		}
 	}
+	var mu sync.Mutex
 	for i := 0; i < len(ids); i += powerBatch {
 		batch := ids[i:min(len(ids), i+powerBatch)]
 		err := try(batch)
+		switch {
+		case err == nil:
 		// A not-ready refusal is EC2's word on the batch's age, not one machine's fault: no call per machine (Parked asks
 		// the whole batch again later).
-		if err != nil && len(batch) > 1 && ctx.Err() == nil && !notReady(err) {
+		case len(batch) > 1 && ctx.Err() == nil && !notReady(err) && !noAnswer(err):
+			sem := make(chan struct{}, powerParallel)
+			var wg sync.WaitGroup
 			for _, id := range batch {
-				if err := try([]string{id}); err != nil {
-					failed[id] = err
-				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer func() { <-sem; wg.Done() }()
+					if err := try([]string{id}); err != nil {
+						mu.Lock()
+						failed[id] = err
+						mu.Unlock()
+					}
+				}()
 			}
-			continue
-		}
-		if err != nil {
+			wg.Wait()
+		case len(batch) > 1 && !notReady(err) && !noAnswer(err):
+			// Refused as a batch with no time left to ask one machine a call: which machine EC2 refused is unknown.
+			for _, id := range batch {
+				failed[id] = fmt.Errorf("%w: its batch was refused (%v) and there was no time to ask it alone", context.DeadlineExceeded, err)
+			}
+		default:
 			for _, id := range batch {
 				failed[id] = err
 			}
 		}
 	}
 	return failed
+}
+
+// noAnswer says whether a machine's call ended before EC2 answered for it (its context ended): EC2 did not refuse
+// it, so it is not ended; it is asked again.
+func noAnswer(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // errCode is an EC2 error's code, or "" when it is not one.
@@ -435,19 +467,43 @@ func (st *DispatchSet) backTarget() int {
 
 // BackDeficit reserves the machines to launch for the hibernated pool now. At the spend cap it launches none; the
 // machines it has are kept, and resumed for the jobs superci already holds.
+// While the breaker is open it launches none, and until a machine of the pool has gone to sleep it keeps at most
+// hibProbe of them (hibProbe).
 func (st *DispatchSet) BackDeficit(now time.Time) (round string, n int) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.hibernated == 0 || st.capped || st.stopped || !st.ready() {
+	if st.hibernated == 0 || st.capped || st.stopped || !st.ready() || now.Before(st.breakerUntil) {
 		return "", 0
 	}
-	if n = st.backTarget() - st.backLive(); n <= 0 {
+	n = st.backTarget() - st.backLive()
+	if !st.hibProven {
+		n = min(n, hibProbe-st.backLive())
+	}
+	if n <= 0 {
 		return "", 0
 	}
 	st.rounds++
 	round = fmt.Sprintf("%s-hib-%d", st.boot, st.rounds)
 	st.backReserved[round] = n
 	return round, n
+}
+
+// parkFailed counts a hibernation that failed (the caller holds the lock): hibProbe of them inside hibWindow with none
+// done open the breaker for hibWindow, and the pool proves itself again after.
+func (st *DispatchSet) parkFailed(now time.Time, why string) {
+	st.parkFails = slices.DeleteFunc(st.parkFails, func(t time.Time) bool { return now.Sub(t) > hibWindow })
+	st.parkFails = append(st.parkFails, now)
+	if len(st.parkFails) < hibProbe {
+		return
+	}
+	st.breakerUntil, st.breakerErr, st.parkFails, st.hibProven = now.Add(hibWindow), why, nil, false
+	slog.Error("hibernation breaker open: the hibernated pool launches nothing for a while", "set", st.spec.Name, "failures", hibProbe,
+		"window", hibWindow.String(), "until", st.breakerUntil.UTC().Format(time.RFC3339), "why", why)
+}
+
+// parkDone records that a machine of the pool went to sleep (the caller holds the lock): the pool works.
+func (st *DispatchSet) parkDone() {
+	st.parkFails, st.hibProven = nil, true
 }
 
 // LaunchedBack ends a hibernated round's reservation: the machines EC2 started join the set as the pool's.
@@ -503,6 +559,17 @@ func (st *DispatchSet) TakeParks(now time.Time) []*Machine {
 	return out
 }
 
+// instanceID is an instance id in an EC2 message.
+var instanceID = regexp.MustCompile(`\bi-[0-9a-f]+\b`)
+
+// notReadyNames is the instances a not-ready refusal names ("Instance i-... is not ready to hibernate yet").
+func notReadyNames(err error) []string {
+	if err == nil || !notReady(err) {
+		return nil
+	}
+	return instanceID.FindAllString(err.Error(), -1)
+}
+
 // notReady says whether EC2 refused a hibernation because the machine was launched too recently.
 func notReady(err error) bool {
 	return errCode(err) == "UnsupportedOperation" && strings.Contains(err.Error(), "not ready to hibernate")
@@ -520,16 +587,23 @@ func (st *DispatchSet) Parked(now time.Time, asked []*Machine, refused map[strin
 			continue
 		}
 		err, no := refused[a.ID]
+		named := notReadyNames(err)
 		switch {
 		case !no:
 			m.parkedAt = now
 			st.counts.Parked++
-		case notReady(err) && now.Sub(m.Launched) < hibReady:
+		case noAnswer(err), notReady(err) && len(named) > 0 && !slices.Contains(named, a.ID):
+			// EC2 did not answer for it, or refused its batch for another machine: it is asked again at the next park.
+			m.parkAfter = time.Time{}
+			st.toPark = append(st.toPark, m)
+		case notReady(err) && (len(named) == 0 || now.Sub(m.Launched) < hibReady):
+			// Not ready yet: this machine, or one the message does not name, which ends none (expire bounds it).
 			m.parkAfter = now.Add(min(parkRetry<<m.parkTries, time.Minute))
 			m.parkTries++
 			st.toPark = append(st.toPark, m)
 		default:
 			st.counts.ParkFailed++
+			st.parkFailed(now, errCode(err))
 			st.end(m, "its hibernation was refused: "+errCode(err))
 		}
 	}
@@ -554,7 +628,13 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	}
 	var sleeping []*dmachine
 	for _, m := range st.machines {
-		if m.back && m.phase == mHibernated {
+		switch {
+		case !m.back || m.phase != mHibernated:
+		case st.maxAge > 0 && now.Sub(m.Launched) > st.maxAge:
+			// Resumed, it would wait past its age and be ended idle by the next Reconcile ("waited past its age"). The
+			// bound on its age asleep (PR 3) replaces this one.
+			st.end(m, "it slept past its maximum age")
+		default:
 			sleeping = append(sleeping, m)
 		}
 	}
@@ -584,7 +664,13 @@ func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for id, err := range refused {
-		if m := st.machines[id]; m != nil && m.phase == mResuming {
+		m := st.machines[id]
+		switch {
+		case m == nil || m.phase != mResuming:
+		case noAnswer(err):
+			// EC2 never answered for it: it sleeps on, and the next Draw may take it.
+			m.back, m.phase = true, mHibernated
+		default:
 			st.counts.ResumeFailed++
 			st.owed++
 			st.end(m, "its resume was refused: "+err.Error())
@@ -610,6 +696,7 @@ func (st *DispatchSet) expire(now time.Time) {
 		case m.phase == mHibernating && !m.parkedAt.IsZero() && now.Sub(m.parkedAt) > parkLate,
 			m.phase == mHibernating && m.parkedAt.IsZero() && now.Sub(m.Launched) > hibReady+parkLate:
 			st.counts.ParkFailed++
+			st.parkFailed(now, "it did not hibernate in time")
 			st.end(m, "it did not hibernate in time")
 		}
 	}
@@ -621,6 +708,7 @@ func (st *DispatchSet) listedParked(m *dmachine, state string) {
 	switch {
 	case m.phase == mHibernating && state == string(ec2types.InstanceStateNameStopped):
 		m.phase = mHibernated
+		st.parkDone()
 	case m.phase == mHibernated && (state == string(ec2types.InstanceStateNameRunning) || state == string(ec2types.InstanceStateNamePending)):
 		st.end(m, "it runs, and was not resumed by this listener")
 	case m.back && (state == string(ec2types.InstanceStateNameShuttingDown) || state == string(ec2types.InstanceStateNameTerminated)):

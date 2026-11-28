@@ -54,7 +54,14 @@ type DispatchSet struct {
 	backReserved map[string]int
 	toPark       []*dmachine
 	resumeWaits  []float64
-	owed         int // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
+	owed         int           // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
+	maxAge       time.Duration // max_age_hours, as Reconcile last had it: Draw ends a sleeper past it
+	// The hibernation breaker (hib.go, BackDeficit): failed hibernations since the last done, when it is open until and
+	// why, and whether a machine of the pool has gone to sleep since it last opened.
+	parkFails    []time.Time
+	breakerUntil time.Time
+	breakerErr   string
+	hibProven    bool
 }
 
 // A dmachine is one machine of a dispatch set: EC2's facts, and where it is in its one job's life.
@@ -212,6 +219,9 @@ func (st *DispatchSet) Seen(region string, listed []*Machine, began, now time.Ti
 			m = &dmachine{Machine: l, since: now}
 			if l.Hib {
 				m = adoptParked(l, now)
+				if m.phase == mHibernated {
+					st.hibProven = true // a machine of the pool went to sleep before this process
+				}
 			}
 			st.machines[l.ID] = m
 			switch {
@@ -822,6 +832,7 @@ func (st *DispatchSet) Reconcile(now time.Time, b dispatchBounds) (end []*Machin
 		return nil, lost
 	}
 	st.expire(now)
+	st.maxAge = b.maxAge
 	for _, m := range st.machines {
 		age := now.Sub(m.Launched)
 		switch {
@@ -1019,6 +1030,9 @@ type DispatchSnapshot struct {
 	Parking     int `json:"parking,omitempty"`
 	Asleep      int `json:"asleep,omitempty"`
 	Resuming    int `json:"resuming,omitempty"`
+	// The hibernation breaker: open (the pool launches nothing), and the failure that opened it.
+	HibBreakerOpen  bool   `json:"hib_breaker_open,omitempty"`
+	HibBreakerError string `json:"hib_breaker_error,omitempty"`
 }
 
 func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
@@ -1031,6 +1045,9 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 		out.Inflight += k
 	}
 	out.Hibernated = st.hibernated
+	if now.Before(st.breakerUntil) {
+		out.HibBreakerOpen, out.HibBreakerError = true, st.breakerErr
+	}
 	for _, m := range st.machines {
 		switch m.phase {
 		case mBooting:

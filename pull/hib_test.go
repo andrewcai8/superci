@@ -39,6 +39,10 @@ type power struct {
 	hang        bool
 	notReady    int // StopInstances calls still to refuse as EC2 does for a machine launched minutes ago
 	stopCalls   int
+	delay       time.Duration   // each call's answer takes this long (or until its context ends)
+	refuseStops string          // when set, every StopInstances is refused with this code
+	refusedStop int             // StopInstances refused with refuseStops
+	notReadyIDs map[string]bool // a StopInstances naming one of these is refused as not ready, naming it
 	started     map[string]int
 	stopped     map[string]int
 	hibernate   []bool // each StopInstances call's Hibernate
@@ -65,10 +69,26 @@ func (p *power) take(ids []string) error {
 	return nil
 }
 
+// wait is the fake's answer time: the delay, or the context's end.
+func (p *power) wait(ctx context.Context) error {
+	if p.delay <= 0 {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(p.delay):
+		return nil
+	}
+}
+
 func (p *power) StartInstances(ctx context.Context, in *ec2.StartInstancesInput, _ ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
 	if p.hang {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if err := p.wait(ctx); err != nil {
+		return nil, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -81,10 +101,22 @@ func (p *power) StartInstances(ctx context.Context, in *ec2.StartInstancesInput,
 	return &ec2.StartInstancesOutput{}, nil
 }
 
-func (p *power) StopInstances(_ context.Context, in *ec2.StopInstancesInput, _ ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {
+func (p *power) StopInstances(ctx context.Context, in *ec2.StopInstancesInput, _ ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {
+	if err := p.wait(ctx); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopCalls++
+	if p.refuseStops != "" {
+		p.refusedStop++
+		return nil, apiErr(p.refuseStops)
+	}
+	for _, id := range in.InstanceIds {
+		if p.notReadyIDs[id] {
+			return nil, &smithy.GenericAPIError{Code: "UnsupportedOperation", Message: "Instance " + id + " is not ready to hibernate yet, retry in a few minutes"}
+		}
+	}
 	if p.notReady > 0 {
 		p.notReady--
 		return nil, &smithy.GenericAPIError{Code: "UnsupportedOperation", Message: "Instance " + in.InstanceIds[0] + " is not ready to hibernate yet, retry in a few minutes"}
@@ -1193,4 +1225,258 @@ func TestANotReadyBatchIsAskedAgainWholeNotOneMachineACall(t *testing.T) {
 	if pw.stopCalls != 1 || len(refused) != 2 || !notReady(refused["i-1"]) || !notReady(refused["i-2"]) {
 		t.Fatalf("%d StopInstances calls, refused %v: want one call, both machines refused as not ready", pw.stopCalls, refused)
 	}
+}
+
+// labTimeWire is a /work connection for a test that drives the set's clock itself.
+func labTimeWire(t *testing.T) *wire {
+	c, _ := net.Pipe()
+	t.Cleanup(func() { c.Close() })
+	return &wire{conn: c, done: make(chan struct{})}
+}
+
+// Review #1: a machine that slept past max_age_hours would be resumed and then ended idle on the next Reconcile ("waited
+// past its age"), and the next-oldest resumed in its place. Draw ends it instead, and covers the deficit with the next
+// sleeper, or a cold launch when none is young enough.
+func TestASleeperPastItsMaximumAgeIsEndedNotResumed(t *testing.T) {
+	now := time.Now()
+	asleep := func(id string, age time.Duration) *Machine {
+		return &Machine{ID: id, Set: "superci-4cpu", Region: "us-east-1", Launched: now.Add(-age), Dispatch: true, Hib: true, RootGB: 64, State: "stopped", Lifecycle: "on-demand"}
+	}
+	for _, tc := range []struct {
+		name       string
+		listed     []*Machine
+		wantResume []string
+		wantCold   int
+	}{
+		{"a young sleeper beside", []*Machine{asleep("i-0old", 9*time.Hour), asleep("i-0young", time.Hour)}, []string{"i-0young"}, 0},
+		{"no young sleeper", []*Machine{asleep("i-0old", 9*time.Hour)}, nil, 1},
+	} {
+		st := NewDispatchSet(SetSpec{Name: "superci-4cpu", Label: "superci-4cpu", Max: 100, Dispatch: true, Hibernated: 2}, nil, []string{"us-east-1"}, now.Add(-time.Hour))
+		st.Seen("us-east-1", tc.listed, now, now)
+		st.Reconcile(now, bounds) // max_age_hours 8
+		st.enqueue(&session{set: st, arrived: now}, jobHead{ID: "job-1"}, now)
+		resume, _, n := st.Plan(now)
+		var ids []string
+		for _, m := range resume {
+			ids = append(ids, m.ID)
+		}
+		if !slices.Equal(ids, tc.wantResume) || n != tc.wantCold {
+			t.Fatalf("%s: resumed %v and launched %d cold, want %v and %d", tc.name, ids, n, tc.wantResume, tc.wantCold)
+		}
+		if phaseOf(st, "i-0old") != mEnding || st.machines["i-0old"].why != "it slept past its maximum age" {
+			t.Fatalf("%s: the 9 h sleeper is %v (%q), want ended as past its maximum age", tc.name, phaseOf(st, "i-0old"), st.machines["i-0old"].why)
+		}
+	}
+}
+
+// Review #2: a hibernation refused for the whole account (an IAM denial, a type that cannot hibernate) ended each
+// machine, and BackDeficit launched the pool again every cycle. The set's breaker holds the pool's launches: until a
+// machine of it has gone to sleep it keeps at most hibProbe alive, and hibProbe failures with no success in hibWindow
+// stop its launches for hibWindow, naming the error, as a metric and in the snapshot. Then it tries again.
+func TestASystemicHibernationRefusalCostsAFewMachinesNotThePool(t *testing.T) {
+	t0 := time.Now()
+	st := hibDispatchSet(120)
+	pw := newPower(1000, 1000)
+	pw.refuseStops = "UnauthorizedOperation"
+	f := powerFleet(pw)
+	type boot struct {
+		id string
+		at time.Time
+	}
+	var booting []boot
+	var perWindow [3]int
+	n := 0
+	sawOpen := false
+	for step := time.Duration(0); step < 30*time.Minute; step += 2 * time.Second {
+		now := t0.Add(step)
+		if round, k := st.BackDeficit(now); k > 0 {
+			var got []*Machine
+			for range k {
+				n++
+				got = append(got, &Machine{ID: fmt.Sprintf("i-%04d", n), Region: "us-east-1", Launched: now, Hib: true})
+				booting = append(booting, boot{fmt.Sprintf("i-%04d", n), now.Add(45 * time.Second)})
+			}
+			st.LaunchedBack(round, got, now)
+			perWindow[min(2, int(step/(10*time.Minute)))] += k
+		}
+		left := booting[:0]
+		for _, b := range booting {
+			if now.Before(b.at) {
+				left = append(left, b)
+			} else if m := st.machine(b.id); m != nil {
+				st.waiting(m, labTimeWire(t), now)
+			}
+		}
+		booting = left
+		st.parkAll(context.Background(), f, now)
+		if snap := st.Snapshot(now); snap.HibBreakerOpen {
+			sawOpen = true
+			if !strings.Contains(snap.HibBreakerError, "UnauthorizedOperation") {
+				t.Fatalf("breaker open naming %q, want the refusal's code", snap.HibBreakerError)
+			}
+			m := Metrics{Dispatch: []DispatchSnapshot{snap}, DispatchCounts: map[string]DispatchCounts{}, StalledBy: map[string]bool{}}
+			found := false
+			for _, d := range metricData(m, now) {
+				if aws.ToString(d.MetricName) == "HibernationBreakerOpen" && aws.ToFloat64(d.Value) == 1 {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("no HibernationBreakerOpen 1 datum while the breaker is open")
+			}
+		}
+	}
+	if !sawOpen || pw.refusedStop < hibProbe {
+		t.Fatalf("breaker open %v after %d refusals", sawOpen, pw.refusedStop)
+	}
+	for w, k := range perWindow {
+		if k > hibProbe+2 {
+			t.Fatalf("window %d launched %d machines for the pool while every hibernation was refused (%d refusals), want at most %d", w, k, pw.refusedStop, hibProbe+2)
+		}
+	}
+	if perWindow[1]+perWindow[2] == 0 {
+		t.Fatal("the pool never tried again after the breaker's window")
+	}
+}
+
+// Review #3: one bad machine in a resume batch sent every machine through one call each, in turn, under the one
+// deadline; those it never reached got a context error and were ended as refused. Now the calls are 8 at a time, and a
+// machine EC2 never answered for goes back to sleep (a resume) or to the park queue (a hibernation): only one EC2
+// refused is ended.
+func TestABatchWithOneBadMachineEndsOnlyThatMachine(t *testing.T) {
+	now := time.Now()
+	ids := []string{"i-0bad"}
+	for i := range 49 {
+		ids = append(ids, fmt.Sprintf("i-%04d", i))
+	}
+	st := hibDispatchSet(50, ids...)
+	st.SetPool(50)
+	resume, _, _ := st.Plan(now)
+	if len(resume) != 50 {
+		t.Fatalf("drew %d, want 50", len(resume))
+	}
+	pw := newPower(1000, 1000)
+	pw.refuse["i-0bad"] = "IncorrectInstanceState"
+	pw.delay = 400 * time.Millisecond
+	// 50 calls of 0.4 s each: about 3.2 s 8 at a time, about 20 s one at a time.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st.resumeAll(ctx, powerFleet(pw), resume)
+	if phaseOf(st, "i-0bad") != mEnding {
+		t.Fatal("the machine EC2 refused was kept")
+	}
+	started, asleep := 0, 0
+	for _, id := range ids[1:] {
+		switch phaseOf(st, id) {
+		case mResuming:
+			started++
+		case mHibernated:
+			asleep++
+		default:
+			t.Fatalf("healthy %s is %v after a batch with one bad machine, want resuming or back asleep", id, phaseOf(st, id))
+		}
+	}
+	if started < 40 {
+		t.Fatalf("%d of 49 started within the deadline (%d back asleep), want the per-machine calls in parallel", started, asleep)
+	}
+	if c := st.TakeCounts(); c.ResumeFailed != 1 {
+		t.Fatalf("counts %+v, want one refused resume", c)
+	}
+	// With too little time to ask every machine alone, those never answered for go back to sleep, and none is ended.
+	short := []string{"i-0bad"}
+	for i := range 19 {
+		short = append(short, fmt.Sprintf("i-s%03d", i))
+	}
+	st3 := hibDispatchSet(20, short...)
+	st3.SetPool(20)
+	resume3, _, _ := st3.Plan(now)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel3()
+	st3.resumeAll(ctx3, powerFleet(pw), resume3)
+	back := 0
+	for _, id := range short[1:] {
+		switch phaseOf(st3, id) {
+		case mHibernated:
+			back++
+		case mResuming:
+		default:
+			t.Fatalf("healthy %s is %v after a batch whose calls ran out of time, want resuming or back asleep", id, phaseOf(st3, id))
+		}
+	}
+	if back == 0 {
+		t.Fatal("every machine was answered: the deadline did not cut the calls short")
+	}
+	// A hibernation's batch the same way: the unanswered go back to the park queue, never ended.
+	st2 := hibDispatchSet(20)
+	round, _ := st2.BackDeficit(now)
+	var got []*Machine
+	for i := range 20 {
+		got = append(got, &Machine{ID: fmt.Sprintf("i-p%03d", i), Region: "us-east-1", Launched: now.Add(-10 * time.Minute), Hib: true})
+	}
+	got[0].ID = "i-0badpark"
+	st2.LaunchedBack(round, got, now)
+	for _, m := range got {
+		st2.waiting(st2.machine(m.ID), labTimeWire(t), now)
+	}
+	pw2 := newPower(1000, 1000)
+	pw2.refuse["i-0badpark"] = "UnsupportedHibernationConfiguration"
+	pw2.delay = 400 * time.Millisecond
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel2()
+	st2.parkAll(ctx2, powerFleet(pw2), now)
+	if phaseOf(st2, "i-0badpark") != mEnding {
+		t.Fatal("the machine EC2 refused to hibernate was kept")
+	}
+	for _, m := range got[1:] {
+		if phaseOf(st2, m.ID) != mHibernating {
+			t.Fatalf("healthy %s is %v, want still to hibernate", m.ID, phaseOf(st2, m.ID))
+		}
+	}
+	if again := st2.TakeParks(now.Add(time.Second)); len(again) == 0 {
+		t.Fatal("no unanswered hibernation is asked again")
+	}
+}
+
+// Review #4: a batch-wide not-ready refusal was read against each machine's own age, so a machine over hibReady was
+// ended because a fresh one in its batch was not ready. EC2's message names the machine: only that one waits; the
+// others are asked again at once, and a message that names none ends nobody.
+func TestANotReadyBatchEndsNoMachineOldEnoughToHibernate(t *testing.T) {
+	now := time.Now()
+	st := hibDispatchSet(2)
+	round, _ := st.BackDeficit(now)
+	st.LaunchedBack(round, []*Machine{{ID: "i-0aaa", Region: "us-east-1", Hib: true}, {ID: "i-0bbb", Region: "us-east-1", Hib: true}}, now)
+	st.machines["i-0aaa"].Launched, st.machines["i-0bbb"].Launched = now.Add(-7*time.Minute), now.Add(-time.Minute)
+	st.waiting(st.machine("i-0aaa"), labTimeWire(t), now)
+	st.waiting(st.machine("i-0bbb"), labTimeWire(t), now)
+	pw := newPower(1000, 1000)
+	pw.notReadyIDs = map[string]bool{"i-0bbb": true}
+	f := powerFleet(pw)
+	st.parkAll(context.Background(), f, now)
+	if phaseOf(st, "i-0aaa") != mHibernating {
+		t.Fatalf("i-0aaa (7 min old) is %v after a batch refused for i-0bbb, want kept to be asked again", phaseOf(st, "i-0aaa"))
+	}
+	st.parkAll(context.Background(), f, now.Add(2*time.Second))
+	if pw.stopped["i-0aaa"] != 1 || st.machines["i-0aaa"].parkedAt.IsZero() {
+		t.Fatalf("i-0aaa was not hibernated on the next ask (stopped %v)", pw.stopped)
+	}
+	if phaseOf(st, "i-0bbb") != mHibernating || pw.stopped["i-0bbb"] != 0 {
+		t.Fatal("i-0bbb, which EC2 named, was not kept waiting")
+	}
+	// A not-ready refusal that names no machine ends none, even one past hibReady.
+	st2 := hibDispatchSet(1)
+	round2, _ := st2.BackDeficit(now)
+	st2.LaunchedBack(round2, []*Machine{{ID: "i-0ccc", Region: "us-east-1", Hib: true}}, now)
+	st2.machines["i-0ccc"].Launched = now.Add(-7 * time.Minute)
+	st2.waiting(st2.machine("i-0ccc"), labTimeWire(t), now)
+	st2.Parked(now, []*Machine{st2.machines["i-0ccc"].Machine}, map[string]error{"i-0ccc": anonNotReady{}.err()})
+	if phaseOf(st2, "i-0ccc") != mHibernating {
+		t.Fatal("a not-ready refusal naming no machine ended one")
+	}
+}
+
+// anonNotReady is EC2's not-ready refusal with no instance in its message.
+type anonNotReady struct{}
+
+func (anonNotReady) err() error {
+	return &smithy.GenericAPIError{Code: "UnsupportedOperation", Message: "Instance is not ready to hibernate yet, retry in a few minutes"}
 }

@@ -121,7 +121,8 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 				d("Hibernations", float64(c.Parked), cwtypes.StandardUnitCount, set), d("HibernationFailures", float64(c.ParkFailed), cwtypes.StandardUnitCount, set),
 				d("Resumes", float64(c.Resumed), cwtypes.StandardUnitCount, set), d("ResumeFailures", float64(c.ResumeFailed), cwtypes.StandardUnitCount, set),
 				d("ResumeLate", float64(c.ResumeLate), cwtypes.StandardUnitCount, set),
-				d("ResumeFallbacks", float64(c.ResumeFailed+c.ResumeLate), cwtypes.StandardUnitCount, set))
+				d("ResumeFallbacks", float64(c.ResumeFailed+c.ResumeLate), cwtypes.StandardUnitCount, set),
+				d("HibernationBreakerOpen", b2f(s.HibBreakerOpen), cwtypes.StandardUnitCount, set))
 			data = append(data, histogram("ResumeLatency", m.ResumeWaits[s.Set], at, []cwtypes.Dimension{set})...)
 		}
 		machines += s.Machines
