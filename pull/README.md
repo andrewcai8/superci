@@ -1003,7 +1003,11 @@ it need not be the commit's pin, so a rollback to a commit that pins another cop
 line says the host is not on the pin). A dispatch set's `<deployment>-<size>` has both `$Default` and `$Latest` on the
 released commit's pin (the listener launches the version it makes, and makes it the default; after a rollback they are
 that older commit's pin, which is why `verify-release.sh` reads the commit from the bucket's manifest, not this checkout's
-`config.json`); the listener's template names, at the version its group launches, an image that exists and is available
+`config.json`); a hibernated pool's `<deployment>-<size>-hib-<type>` (a dispatch size of the merged config, `config.json` under
+`deploy/override.json`, with `hibernated` above 0, and a type of that size) is checked as a dispatch template is, and its
+`$Default` and `$Latest` also have `HibernationOptions.Configured` true and an encrypted root (the listener makes them after its
+restart, so `--pre-upload` leaves them out; one whose size has `hibernated` 0, or whose type left the size, is retired once the
+pool is off); the listener's template names, at the version its group launches, an image that exists and is available
 (Amazon's AL2023; its `DeprecationTime` is printed); another template of the namespace is retired, fails, and prints the
 `delete-launch-template` line, which the operator runs. A commit from before the pin (no `image` in its `config.json`) has
 no pin to check: its dispatch templates need only an image that exists and is available. A set's template is named

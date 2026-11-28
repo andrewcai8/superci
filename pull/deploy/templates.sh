@@ -8,6 +8,11 @@
 #                                machine as it was made, and a rollback releases a commit whose pin is another copy (a note says so)
 #   <deployment>-<size>          (the config's deployment, superci-pull; each size of config.json) $Default and $Latest, the version the listener launches, name
 #                                the commit's pin (the listener makes $Latest the default: fleet.go ensureTemplate); after the restart of a release
+#   <deployment>-<size>-hib-<type>  (a size of the merged config, config.json under deploy/override.json, with dispatch true and
+#                                hibernated above 0, and a type of that size: the hibernated pool's templates, hib.go ensureHibTemplates)
+#                                $Default and $Latest name the commit's pin as a dispatch template's do, and each is what makes it a
+#                                hibernated pool's: HibernationOptions.Configured true and an encrypted root. A hib template of a size
+#                                whose hibernated is 0 (the pool is off), or of a type that left the size, is retired.
 #   superci-pull-listener        the version its Auto Scaling group launches names an image that exists and is available
 #                                (Amazon's AL2023, not the pin); its DeprecationTime is printed as a note
 #   another deployment's         (tagged superci-pull-deployment=<other>: a dev listener's) is noted, not checked
@@ -17,12 +22,13 @@
 #   pull/deploy/templates.sh check [--pre-upload] [--commit <rev>]
 #
 # --pre-upload checks the commit's pin and the identity and listener templates only: a dispatch template names the pin once
-# the listener this release starts has made its next version, so checking them before the upload would block the release
+# the listener this release starts has made its next version, and a hibernated pool's templates are the listener's to make
+# after its restart (a commit that turns the pool on has none yet), so checking them before the upload would block the release
 # that fixes them (release.sh; verify-release.sh checks all after the restart, with the commit it released). A rollback
 # passes: it refuses only when the released commit's own pin is not usable or another template's image is not, and the
 # identity and listener templates need not name the commit's pin (release.sh's TEMPLATES_SKIP=<reason> skips the
 # pre-upload check for an emergency, and RELEASE.json records why).
-# --commit reads the pin and the sizes from the commit's pull/config.json, as parity.sh does. A commit from before the pin
+# --commit reads the pin and the sizes from the commit's pull/config.json and pull/deploy/override.json, as parity.sh does. A commit from before the pin
 # (no "image" in its config.json) has none: its dispatch templates need only an image that exists and is available, and the
 # regions and sizes are this checkout's. A commit whose config.json cannot be read is checked by this checkout's config (a note says so).
 set -uo pipefail
@@ -43,11 +49,14 @@ OUR=243891825325
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp "$here/config.json" "$tmp/config.json"
+cp "$here/deploy/override.json" "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"
 MODE=pin
 if [ -n "$REV" ]; then
   if git -C "$here/.." show "$REV:pull/config.json" > "$tmp/rev-config.json" 2> /dev/null && python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp/rev-config.json" 2> /dev/null; then
     if python3 -I -c 'import json,sys; sys.exit(0 if "image" in json.load(open(sys.argv[1])) else 1)' "$tmp/rev-config.json"; then
       cp "$tmp/rev-config.json" "$tmp/config.json"
+      # The override the commit's listener runs over it (a commit with none has none).
+      git -C "$here/.." show "$REV:pull/deploy/override.json" > "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"
     else
       MODE=nopin
     fi
@@ -55,10 +64,14 @@ if [ -n "$REV" ]; then
     echo "note  $REV has no readable pull/config.json: its pin is read from this checkout's config.json" >&2
   fi
 fi
-exec python3 -I - "$tmp/config.json" "$SCOPE" "$OUR" "$MODE" << 'PY'
+exec python3 -I - "$tmp/config.json" "$SCOPE" "$OUR" "$MODE" "$tmp/override.json" << 'PY'
 import json, re, subprocess, sys
 
 config, scope, our, mode = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    override = json.load(open(sys.argv[5]))
+except ValueError:
+    override = {}
 A = ["aws", "--profile", "ci-runners"]
 bad = 0
 
@@ -97,13 +110,19 @@ def image(region, ami):
     return images[(region, ami)]
 
 
-def versions(region, t, numbers):
-    """{version number: image id} of a template's versions."""
+def version_data(region, t, numbers):
+    """{version number: LaunchTemplateData} of a template's versions."""
     r = aws("ec2", "describe-launch-template-versions", "--region", region, "--launch-template-id", t["LaunchTemplateId"],
             "--versions", *sorted({str(n) for n in numbers}))
     if r is None:
         return None
-    return {v["VersionNumber"]: (v.get("LaunchTemplateData") or {}).get("ImageId") for v in r.get("LaunchTemplateVersions", [])}
+    return {v["VersionNumber"]: v.get("LaunchTemplateData") or {} for v in r.get("LaunchTemplateVersions", [])}
+
+
+def versions(region, t, numbers):
+    """{version number: image id} of a template's versions."""
+    d = version_data(region, t, numbers)
+    return None if d is None else {n: x.get("ImageId") for n, x in d.items()}
 
 
 def tag(t, key):
@@ -151,6 +170,21 @@ def identity(region, name, v, ami, pin):
         note("%s: image %s is not the commit's pin %s (the host was made before this release, as after a rollback)" % (where, ami, pin))
 
 
+def hib(region, name, v, which, data):
+    """What makes a template a hibernated pool's: its machines are launched able to hibernate, on an encrypted root."""
+    where = "%s %s v%s (%s)" % (region, name, v, which)
+    good = True
+    if (data.get("HibernationOptions") or {}).get("Configured") is not True:
+        fail("%s: HibernationOptions.Configured is not true: the machines it launches cannot hibernate" % where)
+        good = False
+    ebs = [m["Ebs"] for m in data.get("BlockDeviceMappings") or [] if m.get("Ebs")]
+    if not ebs or not all(e.get("Encrypted") is True for e in ebs):
+        fail("%s: its root is not encrypted: a hibernated machine's memory is written there" % where)
+        good = False
+    if good:
+        ok("%s: hibernation configured, root encrypted" % where)
+
+
 def listener(region, t):
     g = aws("autoscaling", "describe-auto-scaling-groups", "--region", region, "--auto-scaling-group-names", "superci-pull-listener")
     groups = (g or {}).get("AutoScalingGroups") or []
@@ -185,6 +219,24 @@ def listener(region, t):
 
 
 sizes, deployment = sorted(config["sizes"]), config["deployment"]
+# The sizes the listener runs: config.json's, a size the override names replaced whole (config.go LoadConfig), kept to "only" when set.
+merged = dict(config["sizes"])
+merged.update(override.get("sizes") or {})
+only = override.get("only", config.get("only")) or []
+merged = {k: v for k, v in merged.items() if not only or k in only}
+# <deployment>-<size>-hib-<type> is a hibernated pool's template of a dispatch size that keeps one (hib.go hibTemplateName).
+hib_types = {k: v.get("types") or [] for k, v in merged.items() if v.get("dispatch") and (v.get("hibernated") or 0) > 0}
+
+
+def hib_of(name):
+    """(size, type) a template's name reads as <deployment>-<size>-hib-<type> of one size of the merged config, or None."""
+    for k in sorted(merged, key=len, reverse=True):
+        p = deployment + "-" + k + "-hib-"
+        if name.startswith(p) and len(name) > len(p):
+            return k, name[len(p):]
+    return None
+
+
 for region in sorted(config["regions"]):
     pin = (config.get("image") or {}).get(region) if mode == "pin" else None
     commit_pin(region, pin)
@@ -212,33 +264,52 @@ for region in sorted(config["regions"]):
             kind = "listener"
         elif name.startswith(deployment + "-") and name[len(deployment) + 1:] in sizes:
             kind = "dispatch"
+        elif hib_of(name) and hib_of(name)[1] in hib_types.get(hib_of(name)[0], []):
+            kind = "hib"
         else:
             kind = "retired"
         if kind == "retired":
             if scope == "all":
-                fail("%s %s (%s, default v%s, latest v%s) is retired: no size of config.json, no identity host and no listener names it; delete it by hand: %s ec2 delete-launch-template --region %s --launch-template-id %s"
-                     % (region, name, t["LaunchTemplateId"], d, l, " ".join(A), region, t["LaunchTemplateId"]))
+                h = hib_of(name)
+                if h and h[0] not in hib_types:
+                    why = "its size %s keeps no hibernated pool (hibernated 0 or not a dispatch size)" % h[0]
+                elif h:
+                    why = "%s is not one of the types of its size %s" % (h[1], h[0])
+                else:
+                    why = "no size of config.json, no identity host and no listener names it"
+                fail("%s %s (%s, default v%s, latest v%s) is retired: %s; delete it by hand: %s ec2 delete-launch-template --region %s --launch-template-id %s"
+                     % (region, name, t["LaunchTemplateId"], d, l, why, " ".join(A), region, t["LaunchTemplateId"]))
             continue
-        if kind == "dispatch" and scope != "all":
+        if kind in ("dispatch", "hib") and scope != "all":
             continue
         if kind == "listener":
             listener(region, t)
             continue
-        vs = versions(region, t, [d, l] if kind == "dispatch" else [d])
-        if vs is None or d not in vs or (kind == "dispatch" and l not in vs):
+        both = kind in ("dispatch", "hib")
+        data = version_data(region, t, [d, l] if both else [d])
+        if data is None or d not in data or (both and l not in data):
             fail("%s %s: its versions could not be read" % (region, name))
             continue
+        vs = {n: x.get("ImageId") for n, x in data.items()}
         if kind == "identity":
             identity(region, name, d, vs[d], pin)
             continue
         pinned(region, name, d, "$Default", vs[d], pin)
-        if kind == "dispatch":
+        if kind == "hib":
+            hib(region, name, d, "$Default", data[d])
+        if both:
             pinned(region, name, l, "$Latest", vs[l], pin)
+            if kind == "hib":
+                hib(region, name, l, "$Latest", data[l])
     if scope == "all":
         names = {t["LaunchTemplateName"] for t in found.values()}
         for s in sizes:
             if deployment + "-" + s not in names:
                 note("%s %s-%s: no template yet (the listener makes it at its start)" % (region, deployment, s))
+        for s in sorted(hib_types):
+            for ty in hib_types[s]:
+                if "%s-%s-hib-%s" % (deployment, s, ty) not in names:
+                    note("%s %s-%s-hib-%s: no template yet (the listener makes it at its start, for a type the region offers and EC2 can hibernate)" % (region, deployment, s, ty))
 print("launch templates ok: %s" % scope if not bad else "launch templates NOT ok: %s" % scope)
 sys.exit(bad)
 PY

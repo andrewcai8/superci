@@ -89,7 +89,7 @@ elif svc == "lambda":
             print(open(state).read())
 elif svc == "ec2" and cmd == "describe-launch-templates" and opt("--output") == "json":
     # templates.sh's world: $FAKE_AWS/templates-<region>.json is {"templates": [{"id", "name", "tags": {k: v}, "default", "latest",
-    # "versions": {"<n>": "<image id>"}}], "asg": {"template": id, "version": "$Default"|"$Latest"|"<n>"}, "images": {id:
+    # "versions": {"<n>": "<image id>" or {"image", "hibernation", "encrypted"}}}], "asg": {"template": id, "version": "$Default"|"$Latest"|"<n>"}, "images": {id:
     # {"OwnerId", "State", "DeprecationTime"}}}; with no file, no templates, no group and every image ours and available.
     w = world()
     print(json.dumps({"LaunchTemplates": [{"LaunchTemplateId": t["id"], "LaunchTemplateName": t["name"], "DefaultVersionNumber": t["default"],
@@ -100,7 +100,18 @@ elif svc == "ec2" and cmd == "describe-launch-template-versions" and opt("--outp
     t = next(t for t in w["templates"] if t["id"] == opt("--launch-template-id"))
     vs = args[args.index("--versions") + 1:]
     vs = vs[:next((i for i, a in enumerate(vs) if a.startswith("--")), len(vs))]
-    print(json.dumps({"LaunchTemplateVersions": [{"LaunchTemplateId": t["id"], "VersionNumber": int(n), "LaunchTemplateData": {"ImageId": t["versions"][n]}} for n in vs]}))
+    def data(v):
+        # A version is its image id, or {"image", "hibernation", "encrypted"}: a hibernated pool's, which carries the data templates.sh reads
+        # (both default to true, as hib.go's hibTemplateData makes them).
+        if not isinstance(v, dict):
+            return {"ImageId": v}
+        d = {"ImageId": v["image"], "BlockDeviceMappings": [{"DeviceName": "/dev/sda1", "Ebs": {"VolumeSize": 76, "VolumeType": "gp3"}}]}
+        if v.get("hibernation", True):
+            d["HibernationOptions"] = {"Configured": True}
+        if v.get("encrypted", True):
+            d["BlockDeviceMappings"][0]["Ebs"]["Encrypted"] = True
+        return d
+    print(json.dumps({"LaunchTemplateVersions": [{"LaunchTemplateId": t["id"], "VersionNumber": int(n), "LaunchTemplateData": data(t["versions"][n])} for n in vs]}))
 elif svc == "autoscaling" and cmd == "describe-auto-scaling-groups" and opt("--output") == "json":
     g = world().get("asg")
     print(json.dumps({"AutoScalingGroups": [{"AutoScalingGroupName": "superci-pull-listener", "LaunchTemplate": {"LaunchTemplateId": g["template"], "Version": g["version"]}}] if g else []}))
