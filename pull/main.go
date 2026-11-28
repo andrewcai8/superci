@@ -1325,7 +1325,14 @@ func (l *Listener) watchConfig() {
 	slog.Info("config reloaded", "path", l.path)
 }
 
-func (l *Listener) override(set string, pool, maxN int) {
+func (l *Listener) override(set string, pool, maxN int, draw *bool) {
+	if draw != nil {
+		for _, d := range l.dsets {
+			if set == "" || d.spec.Name == set {
+				d.SetDraw(*draw)
+			}
+		}
+	}
 	setMax := map[string]func(int){}
 	for _, s := range l.sets {
 		setMax[s.spec.Name] = s.state.SetMax

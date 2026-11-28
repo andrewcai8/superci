@@ -654,23 +654,23 @@ func TestHowManyOldReleaseSleepersMayEndNow(t *testing.T) {
 		listed = append(listed, m)
 	}
 	build := func() *DispatchSet { return agedSet(30, now, slices.Clone(listed)...) }
-	if st := build(); st.staleRoom(now) != hibProbe {
-		t.Fatalf("a proven pool with no machine of the new release alive may end %d, want the probe %d", st.staleRoom(now), hibProbe)
+	if st := build(); st.staleRoom(now, sleepsAt, "m8azn.xlarge") != hibProbe {
+		t.Fatalf("a proven pool with no machine of the new release alive may end %d, want the probe %d", st.staleRoom(now, sleepsAt, "m8azn.xlarge"), hibProbe)
 	}
 	st := build()
 	st.breakerUntil = now.Add(time.Minute)
-	if st.staleRoom(now) != 0 {
-		t.Fatalf("with the breaker open %d may end, want 0", st.staleRoom(now))
+	if st.staleRoom(now, sleepsAt, "m8azn.xlarge") != 0 {
+		t.Fatalf("with the breaker open %d may end, want 0", st.staleRoom(now, sleepsAt, "m8azn.xlarge"))
 	}
 	st = build()
 	st.hibProven = false
-	if st.staleRoom(now) != 0 {
-		t.Fatalf("an unproven pool may end %d, want 0", st.staleRoom(now))
+	if st.staleRoom(now, sleepsAt, "m8azn.xlarge") != 0 {
+		t.Fatalf("an unproven pool may end %d, want 0", st.staleRoom(now, sleepsAt, "m8azn.xlarge"))
 	}
 	st = build()
 	fresh := asleepAged("i-0fresh", now, time.Minute)
 	st.Seen(sleepsAt, append(slices.Clone(listed), fresh), now, now)
-	if st.staleRoom(now) <= hibProbe {
-		t.Fatalf("with a machine of the new release asleep %d may end, want no limit but the cap", st.staleRoom(now))
+	if st.staleRoom(now, sleepsAt, "m8azn.xlarge") <= hibProbe {
+		t.Fatalf("with a machine of the new release asleep %d may end, want no limit but the cap", st.staleRoom(now, sleepsAt, "m8azn.xlarge"))
 	}
 }

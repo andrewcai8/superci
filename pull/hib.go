@@ -556,6 +556,7 @@ func (st *DispatchSet) LaunchedBack(round string, got []*Machine, now time.Time)
 	defer st.mu.Unlock()
 	delete(st.backReserved, round)
 	for _, m := range got {
+		st.iceClear(m)
 		if d, ok := st.machines[m.ID]; ok {
 			d.Hib, d.RootGB = true, m.RootGB
 			continue
@@ -661,8 +662,8 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.expire(now)
-	if st.stopped || !st.ready() {
-		return nil
+	if st.stopped || !st.ready() || st.drawOff {
+		return nil // draws off: every deficit is Deficit's cold launch, and the pool sleeps on (its ages still end it)
 	}
 	n := st.toResume(now)
 	// A resume that failed or was late is owed a cold launch, not another resume: a fault that keeps resumes from
@@ -676,8 +677,9 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 		// One past its age is never resumed, even while the ending cap keeps it a minute more (hibage.go): its ending is
 		// expireAsleep's alone, so the age bound is one rule with one reason, one count and one cap.
 		if m.back && m.phase == mHibernated {
-			if s := st.sleptTooLong(m, now); s != hibPastAge {
-				sleeping = append(sleeping, hibCand{m, s})
+			// A sleeper of a pool EC2 has just refused for capacity is not drawn while it cools (hibice.go).
+			if s := st.sleptTooLong(m, now); s != hibPastAge && !st.iceCooled(iceKey(m.Region, m.AZ, m.Type), now) {
+				sleeping = append(sleeping, hibCand{m, s, st.typeRank(m.Type)})
 			}
 		}
 	}
@@ -718,6 +720,13 @@ func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 			m.back, m.phase = true, mHibernated
 			st.counts.ResumeLate++
 			st.owed++
+		case capacityShort(err):
+			// No room in its zone for its type: a stopped machine starts nowhere else, but the sleeper is sound. It sleeps
+			// on, its pool cools (iceCool), and the job it was drawn for is owed a cold launch, which may go anywhere.
+			m.back, m.phase = true, mHibernated
+			st.counts.ResumeICE++
+			st.owed++
+			st.coolPool(iceKey(m.Region, m.AZ, m.Type), time.Now())
 		default:
 			st.counts.ResumeFailed++
 			st.owed++
@@ -852,6 +861,7 @@ func (st *DispatchSet) resumeAll(ctx context.Context, f *Fleet, ms []*Machine) {
 			refused := f.Start(ctx, region, ids)
 			slog.Info("resume", "set", st.spec.Name, "region", region, "asked", len(ids), "refused", len(refused), "ms", time.Since(started).Milliseconds())
 			st.ResumeRefused(refused)
+			st.resumeStarted(ids, refused)
 		}()
 	}
 	wg.Wait()
@@ -882,7 +892,20 @@ func (st *DispatchSet) refill(ctx context.Context) {
 	if n == 0 {
 		return
 	}
-	got := st.fleet.LaunchBack(ctx, round, n)
-	st.LaunchedBack(round, got, time.Now())
+	var got []*Machine
+	if len(st.spec.HibernatedTypes) > 0 {
+		have, cooled := st.backMix(time.Now())
+		var iced []string
+		got, iced = st.fleet.LaunchBackSpread(ctx, round, n, have, cooled)
+		st.LaunchedBack(round, got, time.Now())
+		st.mu.Lock()
+		for _, k := range iced {
+			st.coolPool(k, time.Now())
+		}
+		st.mu.Unlock()
+	} else {
+		got = st.fleet.LaunchBack(ctx, round, n)
+		st.LaunchedBack(round, got, time.Now())
+	}
 	slog.Info("launched hibernated", "set", st.spec.Name, "round", round, "asked", n, "got", len(got))
 }

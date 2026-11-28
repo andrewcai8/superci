@@ -331,7 +331,7 @@ func TestTheAdminEndpointLeasesAndSettles(t *testing.T) {
 	c := reg()
 	c.Reserve, c.CeilingBurst = 2, 9
 	b := NewBudget(c, time.Now().Add(-9*time.Second))
-	h := Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int) {}, b)
+	h := Admin(func() Status { return Status{} }, func() error { return nil }, func(string, int, int, *bool) {}, b)
 	post := func(target string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, target, nil))

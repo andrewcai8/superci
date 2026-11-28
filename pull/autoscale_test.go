@@ -422,11 +422,11 @@ func TestSetPoolsSizesAnAutoscaledSetFromItsProfileAndKeepsAPinForItsPoolOnly(t 
 	if snap.Pool != 33 || !snap.Auto || snap.Reserve != 44 {
 		t.Fatalf("pool %d auto %v reserve %d, want the profile's floor 33 and reserve 44", snap.Pool, snap.Auto, snap.Reserve)
 	}
-	l.override("superci-4cpu", 5, -1)
+	l.override("superci-4cpu", 5, -1, nil)
 	if snap := d.Snapshot(now); snap.Pool != 5 || snap.Reserve != 44 {
 		t.Fatalf("pinned: pool %d reserve %d, want the pin 5 and the profile's reserve 44", snap.Pool, snap.Reserve)
 	}
-	l.override("superci-4cpu", -1, -1)
+	l.override("superci-4cpu", -1, -1, nil)
 	l.mu.Lock()
 	l.cfg.Auto.Sizes = nil
 	l.mu.Unlock()

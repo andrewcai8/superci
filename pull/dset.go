@@ -54,7 +54,9 @@ type DispatchSet struct {
 	backReserved map[string]int
 	toPark       []*dmachine
 	resumeWaits  []float64
-	owed         int // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
+	drawOff      bool                 // an operator turned the pool's draws off (POST /override draw=off): Draw resumes nothing
+	iceUntil     map[string]time.Time // by pool (iceKey): no sleeper of it is drawn, and the spread refill skips it, until then
+	owed         int                  // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
 	// The hibernated pool's bound on age asleep (hibage.go): the image and launch template version the set launches now, by
 	// region and type, and when each machine ended for age or a release in the last minute.
 	pins    func(region, typ string) (image, version string)
@@ -121,6 +123,9 @@ type DispatchCounts struct {
 	Resumed      int
 	ResumeFailed int
 	ResumeLate   int
+	// ResumeICE is resumes EC2 refused for capacity in the sleeper's pool (InsufficientInstanceCapacity): the sleeper is
+	// kept, and the job owed a cold launch. Not a fallback (ResumeFallbacks is failed and late).
+	ResumeICE int
 	// Asleep machines ended for their age, and for a release (an image or launch template version the set no longer
 	// launches): the bound on a hibernated machine's age (hibage.go).
 	ExpiredAge   int
@@ -203,6 +208,7 @@ func (st *DispatchSet) Launched(round string, got []*Machine, now time.Time) {
 			m.Ordered, m.Dispatch = now, true
 			st.machines[m.ID] = &dmachine{Machine: m, since: now}
 		}
+		st.iceClear(m) // EC2 placed a machine in its pool: there is room there again
 		st.allLaunched = append(st.allLaunched, now)
 		if m.Lifecycle == "on-demand" {
 			st.odLaunched = append(st.odLaunched, now)
@@ -1068,7 +1074,9 @@ type DispatchSnapshot struct {
 	Asleep      int `json:"asleep,omitempty"`
 	Resuming    int `json:"resuming,omitempty"`
 	// The hibernation breaker: open (the pool launches nothing), and the failure that opened it.
-	HibBreakerOpen  bool   `json:"hib_breaker_open,omitempty"`
+	HibBreakerOpen bool `json:"hib_breaker_open,omitempty"`
+	// Draw is false while an operator has the pool's draws off (POST /override draw=off), and absent while on.
+	Draw            *bool  `json:"draw,omitempty"`
 	HibBreakerError string `json:"hib_breaker_error,omitempty"`
 	// Asleep machines past their age or on an old release that wait for the minute's ending cap (hibage.go).
 	Expiring int `json:"expiring,omitempty"`
@@ -1084,6 +1092,10 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 		out.Inflight += k
 	}
 	out.Hibernated = st.hibernated
+	if st.drawOff {
+		off := false
+		out.Draw = &off
+	}
 	if st.auto {
 		out.Auto, out.Reserve, out.Profile = true, st.backTarget(), st.profile
 	}
