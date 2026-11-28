@@ -74,9 +74,10 @@ func volumeExtraPerHour(spec SetSpec) float64 {
 	return float64(mbps-125)*gp3PerMBpsHour + float64(max(0, iops-3000))*gp3PerIOPSHour
 }
 
-// hibVolumePerHour is a hibernated pool machine's root an hour: rootGB at hibIOPS and hibMBps (hib.go).
-func hibVolumePerHour(rootGB int) float64 {
-	return float64(rootGB)*gp3PerGBHour + float64(hibMBps-125)*gp3PerMBpsHour + float64(hibIOPS-3000)*gp3PerIOPSHour
+// hibVolumePerHour is a hibernated pool machine's root an hour: rootGB at the size's hibVolume (hib.go).
+func hibVolumePerHour(spec SetSpec, rootGB int) float64 {
+	iops, mbps := spec.hibVolume()
+	return float64(rootGB)*gp3PerGBHour + float64(mbps-125)*gp3PerMBpsHour + float64(iops-3000)*gp3PerIOPSHour
 }
 
 // onDemandPrice is a machine's instance an hour at its type's on-demand list price. A type with no list price costs
@@ -99,7 +100,7 @@ func (s *Spend) onDemandPrice(m Machine, spec SetSpec) float64 {
 func (s *Spend) price(m Machine) float64 {
 	spec := s.sets[m.Set]
 	if m.Hib {
-		vol := hibVolumePerHour(max(m.RootGB, spec.DiskGB))
+		vol := hibVolumePerHour(spec, max(m.RootGB, spec.DiskGB))
 		if m.Parked {
 			return vol
 		}

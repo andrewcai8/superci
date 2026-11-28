@@ -61,10 +61,16 @@ const (
 	hibWindow = 10 * time.Minute
 	// powerParallel is how many one-machine calls a refused batch is asked again in at once.
 	powerParallel = 8
-	// The hibernated machines' root: hibernation writes their memory to it, and a resume reads it back at the volume's
-	// throughput (hydrated and pinned: 20 to 22 s at 250 MiB/s, 10.6 s at 1,000 MiB/s and 4,000 IOPS).
+	// The hibernated machines' root by default (hibernated_mbps 0): hibernation writes their memory to it, and a resume
+	// reads it back at the volume's throughput (hydrated and pinned: 20 to 22 s at 250 MiB/s, 10.6 s at 1,000 MiB/s and
+	// 4,000 IOPS). hibVolume says what a size's gets.
 	hibIOPS = 4000
 	hibMBps = 1000
+	// resumeSoon is how soon a resume brings a machine: with autoscaling a waiting job a booting machine reaches sooner
+	// draws no sleeper (toResume). Between the lab's 10.6 s at 1,000 MiB/s and 20 to 22 s at 250.
+	resumeSoon = 20 * time.Second
+	// launchDefault is a cold launch to /work until the set has timed eight of its own (meter.launchTime): 47 s, Nov 28.
+	launchDefault = 47 * time.Second
 	// powerBatch is the most machines one StartInstances or StopInstances names; one call with 100 was taken in 2.7 s.
 	powerBatch = 50
 )
@@ -89,13 +95,23 @@ type powerAPI interface {
 // hibRootGB is a hibernated machine's root: its memory, which hibernation writes there, and the size's disk.
 func hibRootGB(memMiB int64, diskGB int) int { return int((memMiB+1023)/1024) + diskGB }
 
+// hibVolume is the IOPS and throughput (MiB/s) of a hibernated pool's root: hibernated_mbps, 1,000 by default, with
+// 4,000 IOPS at 1,000 MiB/s and gp3's 3,000 below it (at most 0.25 MiB/s for each IOPS: 750 MiB/s takes 3,000).
+func (s SetSpec) hibVolume() (iops, mbps int) {
+	if s.HibMBps == 0 || s.HibMBps == hibMBps {
+		return hibIOPS, hibMBps
+	}
+	return max(3000, 4*s.HibMBps), s.HibMBps
+}
+
 // hibTemplateData is a hibernated pool's template for one type: the set's machines' data, with an encrypted root of
-// rootGB at hibIOPS and hibMBps, launched able to hibernate. Only these machines get that volume: every other
+// rootGB at the size's hibVolume, launched able to hibernate. Only these machines get that volume: every other
 // machine of the set keeps the size's own.
 func hibTemplateData(r *Region, userData, group string, rootGB int, spec SetSpec, tags []ec2types.Tag) *ec2types.RequestLaunchTemplateData {
 	d := templateData(r, userData, group, rootGB, spec, tags)
+	iops, mbps := spec.hibVolume()
 	d.BlockDeviceMappings = []ec2types.LaunchTemplateBlockDeviceMappingRequest{{DeviceName: aws.String(r.root), Ebs: &ec2types.LaunchTemplateEbsBlockDeviceRequest{
-		VolumeSize: aws.Int32(int32(rootGB)), VolumeType: ec2types.VolumeTypeGp3, Iops: aws.Int32(hibIOPS), Throughput: aws.Int32(hibMBps),
+		VolumeSize: aws.Int32(int32(rootGB)), VolumeType: ec2types.VolumeTypeGp3, Iops: aws.Int32(int32(iops)), Throughput: aws.Int32(int32(mbps)),
 		Encrypted: aws.Bool(true), DeleteOnTermination: aws.Bool(true)}}}
 	d.HibernationOptions = &ec2types.LaunchTemplateHibernationOptionsRequest{Configured: aws.Bool(true)}
 	return d
@@ -457,12 +473,40 @@ func (st *DispatchSet) backLive() int {
 	return n
 }
 
-// backTarget is the hibernated pool the set keeps: none past the hard stop, so the bill stops growing.
+// backTarget is the hibernated pool the set keeps: none past the hard stop, so the bill stops growing. With
+// autoscaling it is the hour's reserve (SetAuto), at most hibernated.
 func (st *DispatchSet) backTarget() int {
 	if st.stopped {
 		return 0
 	}
+	if st.auto {
+		return min(st.hibernated, st.reserve)
+	}
 	return st.hibernated
+}
+
+// toResume is how many sleepers Draw may resume now: the running pool's whole deficit, or with autoscaling only the
+// jobs waiting that no machine will reach sooner than a resume (one waiting on /work, resuming, or booting and due
+// within resumeSoon by the set's launch time). The rest of the deficit, the pool's own replacements, launches cold: it
+// costs a boot, where a resume costs a refill's boot, its wait for EC2 to take its hibernation and the hibernation.
+// The caller holds the lock.
+func (st *DispatchSet) toResume(now time.Time) int {
+	n := st.desired() - st.live()
+	if !st.auto || n <= 0 {
+		return n
+	}
+	launch := st.launchTime(launchDefault)
+	soon := 0
+	for _, m := range st.machines {
+		switch {
+		case m.back || m.session != nil:
+		case m.phase == mWaiting, m.phase == mResuming:
+			soon++
+		case m.phase == mBooting && (!m.firstWork.IsZero() || !m.Ordered.Add(launch).After(now.Add(resumeSoon))):
+			soon++
+		}
+	}
+	return min(n, max(0, len(st.queue)-soon))
 }
 
 // BackDeficit reserves the machines to launch for the hibernated pool now. At the spend cap it launches none; the
@@ -620,7 +664,7 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	if st.stopped || !st.ready() {
 		return nil
 	}
-	n := st.desired() - st.live()
+	n := st.toResume(now)
 	// A resume that failed or was late is owed a cold launch, not another resume: a fault that keeps resumes from
 	// arriving costs each job one resumeLate at most, never one per hibernated machine.
 	st.owed = min(st.owed, max(0, n))

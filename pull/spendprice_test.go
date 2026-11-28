@@ -43,7 +43,7 @@ func TestAnM8aznThreeXLargeStillCostsWhatItDid(t *testing.T) {
 // A hibernated pool's machine awake costs its instance too, at its type's price; asleep it costs its root alone.
 func TestAnAwakeHibernatedMachineCostsItsTypesPrice(t *testing.T) {
 	sp := NewSpend(0, 0, []SetSpec{spec8cpu()}, t0)
-	vol := hibVolumePerHour(128)
+	vol := hibVolumePerHour(spec8cpu(), 128)
 	awake := sp.Price(Machine{Set: "superci-8cpu", Type: "m8a.2xlarge", Hib: true, RootGB: 128, Lifecycle: "on-demand"})
 	if want := 0.48688 + vol + ipv4PerHour; !sameUSD(awake, want) {
 		t.Fatalf("awake %.5f an hour, want %.5f", awake, want)

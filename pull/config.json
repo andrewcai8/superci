@@ -83,6 +83,14 @@
     "ready_seconds": 22,
     "lead_minutes": 15
   },
+  "autoscale": {
+    "sizes": [],
+    "days": 7,
+    "floor_quantile": 0.67,
+    "reserve_quantile": 0.99,
+    "quiet_minutes": 120,
+    "refresh_minutes": 60
+  },
   "registration": {
     "cap": 1500,
     "window_s": 300,

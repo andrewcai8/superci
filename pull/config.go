@@ -57,6 +57,9 @@ type Config struct {
 	// Only, when set, keeps just the sizes it names (and their pools): a second deployment for a test serves one label of
 	// its own, not every built-in size, which would carry the same labels as the production sets.
 	Only []string `json:"only"`
+	// Auto sizes the running pool's floor and the hibernated reserve of the dispatch sizes it names by the hour, from
+	// the jobs each handed out over its last days (autoscale.go). A size it does not name runs on pools and hibernated.
+	Auto AutoRule `json:"autoscale"`
 }
 
 // SizeConfig is one runner size: the label jobs ask for is its key (superci-<cpu>cpu).
@@ -92,6 +95,11 @@ type SizeConfig struct {
 	// its volume. They are on demand (EC2 stops no one-time spot machine), launched with an encrypted root of the type's
 	// memory plus disk_gb at 4,000 IOPS and 1,000 MiB/s. 0, the default, keeps none: the size runs as it did before.
 	Hibernated int `json:"hibernated"`
+	// HibernatedMBps is the hibernated pool's root throughput (MiB/s): a resume reads the machine's memory back at it
+	// (10.6 s at 1,000, 20 to 22 s at 250), and it is about 70% of what a sleeper costs. 0 is 1,000; IOPS are 4,000 at
+	// 1,000 and 3,000 below it (gp3's 0.25 MiB/s for each IOPS). With autoscale, the size's jobs on a resumed machine
+	// run on this root, so a size that sets disk_mbps for its jobs (superci-4cpu) keeps it.
+	HibernatedMBps int `json:"hibernated_mbps"`
 }
 
 // PoolConfig bounds one size's hot pool by the hour of the day (UTC): never fewer idle runners than floor, never more
@@ -294,6 +302,9 @@ func (c Config) validate() error {
 		if s.Hibernated < 0 || (s.Hibernated > 0 && !s.Dispatch) {
 			return fmt.Errorf("config: size %s: hibernated %d is 0 or more, and only a dispatch size keeps machines hibernated", label, s.Hibernated)
 		}
+		if s.HibernatedMBps != 0 && (s.HibernatedMBps < 125 || s.HibernatedMBps > 1000) {
+			return fmt.Errorf("config: size %s: hibernated_mbps %d: gp3 takes 125 to 1,000 (0 is 1,000)", label, s.HibernatedMBps)
+		}
 	}
 	for label, p := range c.Pools {
 		if _, ok := c.Sizes[label]; !ok {
@@ -327,7 +338,7 @@ func (c Config) validate() error {
 	if c.JobMinutes <= 0 || c.MaxAgeHours <= 0 {
 		return errors.New("config: job_minutes and max_age_hours must be positive")
 	}
-	return nil
+	return c.Auto.validate(c.Sizes)
 }
 
 // job is the longest a job may run: its timeout and a margin.
@@ -358,6 +369,7 @@ type SetSpec struct {
 	OnDemand      bool
 	Dispatch      bool
 	Hibernated    int // SizeConfig's: the machines the set keeps hibernated behind its running pool
+	HibMBps       int // SizeConfig's hibernated_mbps (0 for 1,000): hibVolume says what a hibernated machine's root gets
 }
 
 // The root volume's defaults, and the range the config takes: 125 to 1,000 MiB/s, 3,000 to 16,000 IOPS, within gp3's ratios (0.25 MiB/s for each IOPS, 500 IOPS for each GiB).
@@ -413,7 +425,7 @@ func (c Config) Sets() []SetSpec {
 				name = l + "-" + strconv.Itoa(k+1)
 			}
 			out = append(out, SetSpec{Name: name, Label: l, Index: k, Split: s.Split, CPU: s.CPU,
-				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Dispatch: s.Dispatch, Hibernated: s.Hibernated})
+				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Dispatch: s.Dispatch, Hibernated: s.Hibernated, HibMBps: s.HibernatedMBps})
 		}
 	}
 	return out
@@ -422,13 +434,27 @@ func (c Config) Sets() []SetSpec {
 // PoolBounds is one set's floor and cap at time t: the larger of this hour's and, within lead of the next hour, the
 // next hour's, each divided among the size's sets.
 func (c Config) PoolBounds(spec SetSpec, t time.Time) (floor, top int) {
+	return c.poolBounds(spec, t, nil)
+}
+
+// leadHours is the hours whose bounds hold at t: this hour's, and within lead of the next hour, the next hour's.
+func (c Config) leadHours(t time.Time) []int {
+	return []int{t.UTC().Hour(), t.UTC().Add(time.Duration(c.Pool.LeadMinutes) * time.Minute).Hour()}
+}
+
+// poolBounds is PoolBounds with each hour's floor the profile's, where it observed the hour (autoscale.go), at most
+// that hour's cap.
+func (c Config) poolBounds(spec SetSpec, t time.Time, prof *Profile) (floor, top int) {
 	p, ok := c.Pools[spec.Label]
 	if !ok {
 		return 0, 0
 	}
-	hours := []int{t.UTC().Hour(), t.UTC().Add(time.Duration(c.Pool.LeadMinutes) * time.Minute).Hour()}
-	for _, h := range hours {
-		floor = max(floor, p.Floor[h])
+	for _, h := range c.leadHours(t) {
+		f := p.Floor[h]
+		if prof != nil && prof.Known[h] {
+			f = min(prof.Floor[h], p.Cap[h])
+		}
+		floor = max(floor, f)
 		top = max(top, p.Cap[h])
 	}
 	share := func(n int) int { return int(math.Ceil(float64(n) / float64(spec.Split))) }

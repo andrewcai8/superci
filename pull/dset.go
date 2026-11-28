@@ -66,6 +66,10 @@ type DispatchSet struct {
 	breakerUntil time.Time
 	breakerErr   string
 	hibProven    bool
+	// Autoscaling (autoscale.go): on, the hibernated reserve to keep now, and the profile both came from.
+	auto    bool
+	reserve int
+	profile *Profile
 }
 
 // A dmachine is one machine of a dispatch set: EC2's facts, and where it is in its one job's life.
@@ -948,6 +952,21 @@ func (st *DispatchSet) SetMax(n int)            { st.mu.Lock(); st.max = n; st.m
 func (st *DispatchSet) SetNoDemand(r BatchRule) { st.mu.Lock(); st.noDemand = r; st.mu.Unlock() }
 func (st *DispatchSet) SetCapped(on bool)       { st.mu.Lock(); st.capped = on; st.mu.Unlock() }
 
+// SetAuto turns autoscaling on or off for the set (autoscale.go): on, its hibernated reserve is reserve (at most
+// hibernated), and only a job that would wait draws a sleeper. prof is reported in the snapshot.
+func (st *DispatchSet) SetAuto(on bool, reserve int, prof *Profile) {
+	st.mu.Lock()
+	st.auto, st.reserve, st.profile = on, reserve, prof
+	st.mu.Unlock()
+}
+
+// Quiet is how long the set has had no job: since its last arrival, or its start if none came since.
+func (st *DispatchSet) Quiet(now time.Time) time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return now.Sub(maxTime(st.last, st.started))
+}
+
 // SetStopped sets the hard stop (Spend.Stopped): the set launches nothing, and each job still waiting for a machine is
 // failed now (its shim exits 1, so its identity's listener fails it at GitHub at once), so none waits out its timeout on
 // superci. A job already on a machine runs to its end. Called each tick, it fails a job that came since the last.
@@ -1035,6 +1054,12 @@ type DispatchSnapshot struct {
 	JobsWaiting int     `json:"jobs_waiting"`
 	OldestJobS  float64 `json:"oldest_job_s"`
 	LaunchS     float64 `json:"launch_s"`
+
+	// Autoscaling (autoscale.go), absent from a set it does not size: the reserve it keeps now, and the profile.
+	Auto    bool     `json:"auto,omitempty"`
+	Reserve int      `json:"reserve,omitempty"`
+	Profile *Profile `json:"profile,omitempty"`
+
 	// The hibernated pool (hib.go), absent from a set that keeps none: its size, and its machines booting for it,
 	// put to hibernate, asleep, and drawn from it and resuming.
 	Hibernated  int `json:"hibernated,omitempty"`
@@ -1059,6 +1084,9 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 		out.Inflight += k
 	}
 	out.Hibernated = st.hibernated
+	if st.auto {
+		out.Auto, out.Reserve, out.Profile = true, st.backTarget(), st.profile
+	}
 	if now.Before(st.breakerUntil) {
 		out.HibBreakerOpen, out.HibBreakerError = true, st.breakerErr
 	}

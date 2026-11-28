@@ -220,6 +220,12 @@
       }
     },
     {
+      "Sid": "MetricsRead",
+      "Effect": "Allow",
+      "Action": "cloudwatch:GetMetricData",
+      "Resource": "*"
+    },
+    {
       "Sid": "Logs",
       "Effect": "Allow",
       "Action": [

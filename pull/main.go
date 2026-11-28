@@ -108,7 +108,8 @@ type Listener struct {
 	mu         sync.Mutex
 	cfg        Config
 	modified   time.Time
-	pins       map[string]int // pool pinned by the operator per set, until the config file changes
+	pins       map[string]int     // pool pinned by the operator per set, until the config file changes
+	profiles   map[string]Profile // autoscaled sets' profiles, by set, as the last read of the metrics gave them (autoscale.go)
 	sets       []*Set
 	dsets      []*DispatchSet // the sizes the identity plane serves
 	dispatch   *Dispatcher
@@ -197,7 +198,7 @@ func run(ctx context.Context, f flags) error {
 	}
 	listenAt := fmt.Sprintf("https://%s%s", f.publicIP, f.listen)
 	now := time.Now()
-	l := &Listener{path: f.configPath, cfg: cfg, modified: modTime(f.configPath), pins: map[string]int{}, group: group, fleet: fleet,
+	l := &Listener{path: f.configPath, cfg: cfg, modified: modTime(f.configPath), pins: map[string]int{}, profiles: map[string]Profile{}, group: group, fleet: fleet,
 		tagger: NewTagger(ctx, fleet), budget: NewBudget(cfg.Registration, now), spend: NewSpend(cfg.DailyUSD, cfg.MonthlyUSD, specs, now),
 		rest: rest, client: client, strays: map[string]*Machine{}, reconciled: now}
 	l.rerun = NewRerunner(l.rest, fleet.SpotReclaimed)
@@ -301,6 +302,7 @@ func run(ctx context.Context, f flags) error {
 	}
 	go l.reconciler(ctx, refresh)
 	go l.lister(ctx)
+	go l.refreshProfiles(ctx, cloudwatch.NewFromConfig(awsCfg))
 	go every(ctx, 15*time.Second, func() { l.setPools(time.Now()) })
 	go every(ctx, 30*time.Minute, func() { l.price(ctx) })
 	go every(ctx, time.Minute, func() {
@@ -1221,7 +1223,8 @@ func sweepProbes(ctx context.Context, c registrar, runners map[string]ListedRunn
 }
 
 // setPools sets each set's hot pool: the operator's pin, or the burst the set's recent jobs ask for within the hour's
-// floor and cap.
+// floor and cap. An autoscaled dispatch set's floor is its profile's, and its hibernated reserve the profile's for the
+// hour (autoscale.go); a pin sets only the running pool.
 func (l *Listener) setPools(now time.Time) {
 	cfg := l.config()
 	l.mu.Lock()
@@ -1235,11 +1238,25 @@ func (l *Listener) setPools(now time.Time) {
 		s.state.SetPool(n)
 	}
 	for _, d := range l.dsets {
+		auto := cfg.Auto.On(d.spec.Label)
+		var prof *Profile
+		if auto {
+			prof = l.profile(d.spec.Name)
+		}
 		n, pinned := pins[d.spec.Name]
 		if !pinned {
-			n = cfg.PoolTarget(d.spec, now, d.Burst(now, cfg.Pool))
+			if auto {
+				n = cfg.AutoPoolTarget(d.spec, now, d.Burst(now, cfg.Pool), prof)
+			} else {
+				n = cfg.PoolTarget(d.spec, now, d.Burst(now, cfg.Pool))
+			}
 		}
 		d.SetPool(n)
+		if auto {
+			d.SetAuto(true, cfg.ReserveTarget(d.spec, now, prof, d.Quiet(now)), prof)
+		} else {
+			d.SetAuto(false, 0, nil)
+		}
 	}
 }
 

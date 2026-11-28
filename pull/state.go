@@ -703,10 +703,12 @@ type meter struct {
 	launches []time.Duration // launch call to the machine's first ask, of the set's last machines
 	held     []heldPool      // the bursts of the last hold, newest last
 	carried  int             // the burst the last listener saw, held for the first window after a start
+	last     time.Time       // the latest arrival: autoscale's reserve is none once a set has had no job for a while
 }
 
 // arrive takes in a job that arrived at at, keeping the arrivals in order.
 func (s *meter) arrive(at time.Time) {
+	s.last = maxTime(s.last, at)
 	s.arrivals = append(s.arrivals, at)
 	for i := len(s.arrivals) - 1; i > 0 && s.arrivals[i].Before(s.arrivals[i-1]); i-- {
 		s.arrivals[i], s.arrivals[i-1] = s.arrivals[i-1], s.arrivals[i]
