@@ -28,10 +28,29 @@ const iceCool = 10 * time.Minute
 
 // capacityShort says whether EC2 refused a start for its capacity in the machine's pool, read through the SDK's retries
 // ("exceeded maximum number of attempts, 3, ... InsufficientInstanceCapacity").
-func capacityShort(err error) bool {
-	switch errCode(err) {
+func capacityShort(err error) bool { return capacityCode(errCode(err)) }
+
+// capacityCode says whether an EC2 error code is a shortage of capacity in the pool asked.
+func capacityCode(code string) bool {
+	switch code {
 	case "InsufficientInstanceCapacity", "InsufficientCapacity", "Unsupported":
 		return true
+	}
+	return false
+}
+
+// fleetShortForCapacity says whether a CreateFleet that started fewer than asked did so for capacity: it answered, and
+// gave a capacity code for some of what it did not start. A call refused outright (a throttle, a permission, a template)
+// or a fleet error of another code says nothing about the pool's capacity, and cooling the pool would also keep Draw off
+// its sleepers for iceCool.
+func fleetShortForCapacity(errs map[string]int, err error) bool {
+	if err != nil {
+		return false
+	}
+	for code := range errs {
+		if capacityCode(code) {
+			return true
+		}
 	}
 	return false
 }
@@ -209,8 +228,10 @@ func (sf *SetFleet) spreadRegion(ctx context.Context, r *Region, k int, round st
 				k -= len(ms)
 				if len(ms) < a {
 					counts[p.key] -= a - len(ms)
-					skip[p.key] = true
-					iced = append(iced, p.key)
+					skip[p.key] = true // not asked again this refill, whatever the reason
+					if fleetShortForCapacity(errs, err) {
+						iced = append(iced, p.key)
+					}
 				}
 			}()
 		}

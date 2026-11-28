@@ -1340,17 +1340,22 @@ func (l *Listener) override(set string, pool, maxN int, draw *bool) {
 	for _, d := range l.dsets {
 		setMax[d.spec.Name] = d.SetMax
 	}
+	// A call that switches draws and names no pool leaves the pin: the revert keeps the pins and turns draws off. A call
+	// that names neither a pool nor draws clears the pin, as it always has.
+	touchPin := pool >= 0 || draw == nil
 	for name, setMaxOf := range setMax {
 		if set != "" && name != set {
 			continue
 		}
-		l.mu.Lock()
-		if pool >= 0 {
-			l.pins[name] = pool
-		} else {
-			delete(l.pins, name)
+		if touchPin {
+			l.mu.Lock()
+			if pool >= 0 {
+				l.pins[name] = pool
+			} else {
+				delete(l.pins, name)
+			}
+			l.mu.Unlock()
 		}
-		l.mu.Unlock()
 		if maxN >= 0 {
 			setMaxOf(maxN)
 		}
