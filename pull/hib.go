@@ -668,8 +668,12 @@ func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 		switch {
 		case m == nil || m.phase != mResuming:
 		case noAnswer(err):
-			// EC2 never answered for it: it sleeps on, and the next Draw may take it.
+			// EC2 never answered for it: it sleeps on, and a later Draw may take it. The deficit it was drawn for is owed a
+			// cold launch, as a late resume's is: a start API that hangs or throttles past resumeLate must not keep one job
+			// waiting a resumeLate per tick on the same sleeper. It counts as late (a fallback).
 			m.back, m.phase = true, mHibernated
+			st.counts.ResumeLate++
+			st.owed++
 		default:
 			st.counts.ResumeFailed++
 			st.owed++
@@ -785,8 +789,8 @@ func untaggedStopped(leaving []*Machine) []string {
 	return out
 }
 
-// resumeAll starts the machines Draw drew, and takes in EC2's refusals; a call still throttled at resumeLate gives
-// up, and its machines are ended as late.
+// resumeAll starts the machines Draw drew, and takes in EC2's refusals; a call still throttled or unanswered at
+// resumeLate gives up, and its machines go back to sleep with the deficit owed a cold launch (ResumeRefused).
 func (st *DispatchSet) resumeAll(ctx context.Context, f *Fleet, ms []*Machine) {
 	by := map[string][]string{}
 	for _, m := range ms {

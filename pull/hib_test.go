@@ -1480,3 +1480,36 @@ type anonNotReady struct{}
 func (anonNotReady) err() error {
 	return &smithy.GenericAPIError{Code: "UnsupportedOperation", Message: "Instance is not ready to hibernate yet, retry in a few minutes"}
 }
+
+// Round 2 of #97's review: a resume EC2 never answered (its call still hung or throttled when resumeLate's context ended)
+// sends the machine back to sleep, and the deficit it was drawn for is owed a cold launch, so a job waits at most one
+// resumeLate on a start API that does not answer, never one resumeLate per tick on the same sleeper.
+func TestAResumeEC2NeverAnsweredIsOwedAColdLaunch(t *testing.T) {
+	now := time.Now()
+	st := hibDispatchSet(3, "i-0a", "i-0b", "i-0c")
+	st.SetPool(1)
+	resume, _, cold := st.Plan(now)
+	if len(resume) != 1 || cold != 0 {
+		t.Fatalf("drew %d resumes and %d cold, want one resume", len(resume), cold)
+	}
+	pw := newPower(1000, 1000)
+	pw.delay = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	st.resumeAll(ctx, powerFleet(pw), resume)
+	if p := phaseOf(st, resume[0].ID); p != mHibernated {
+		t.Fatalf("the unanswered resume is %v, want back asleep", p)
+	}
+	for round := range 3 {
+		resume2, _, cold2 := st.Plan(now.Add(time.Duration(round+1) * 3 * time.Second))
+		if round == 0 && (cold2 != 1 || len(resume2) != 0) {
+			t.Fatalf("after an unanswered resume the deficit drew %d resumes and %d cold, want one cold launch and no resume", len(resume2), cold2)
+		}
+		if round > 0 && len(resume2) != 0 {
+			t.Fatalf("round %d resumed %d again for a deficit already owed a cold launch", round, len(resume2))
+		}
+	}
+	if c := st.TakeCounts(); c.ResumeLate != 1 {
+		t.Fatalf("counts %+v, want the unanswered resume counted late (a fallback)", c)
+	}
+}
