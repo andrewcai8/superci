@@ -206,7 +206,9 @@ func dataDiff(have *ec2types.ResponseLaunchTemplateData, want *ec2types.RequestL
 	}{
 		{"ImageId", aws.ToString(have.ImageId) == aws.ToString(want.ImageId)},
 		{"SecurityGroupIds", slices.Equal(have.SecurityGroupIds, want.SecurityGroupIds)},
-		{"IamInstanceProfile", have.IamInstanceProfile != nil && strings.HasSuffix(aws.ToString(have.IamInstanceProfile.Arn), "/superci-pull-cache-machine")},
+		// EC2 may report the profile by name or by ARN (templateData sets it by name, fleet.go): the hash treats the two alike,
+		// and so must this, or every version made before descriptions differs on the first start and the reserve turns over.
+		{"IamInstanceProfile", have.IamInstanceProfile != nil && cmpOr(aws.ToString(have.IamInstanceProfile.Name), profileName(aws.ToString(have.IamInstanceProfile.Arn))) == "superci-pull-cache-machine"},
 		{"root device name", aws.ToString(h.DeviceName) == aws.ToString(w.DeviceName)},
 		{"root size", aws.ToInt32(h.Ebs.VolumeSize) == aws.ToInt32(w.Ebs.VolumeSize)},
 		{"root throughput", aws.ToInt32(h.Ebs.Throughput) == aws.ToInt32(w.Ebs.Throughput)},
