@@ -79,6 +79,8 @@ const (
 type hibTemplate struct {
 	template, version string
 	rootGB            int
+	hash              string            // what the data of version boots (bootHash)
+	versions          map[string]string // the template's newest versions by number, and what each boots: how a sleeper's version is judged (SetFleet.boots)
 }
 
 // typesAPI is the call that reads a type's memory and whether it hibernates, so a test can stand in for EC2.
@@ -251,7 +253,7 @@ func (sr *setRegion) ensureHibTemplates(ctx context.Context, api templateAPI, ty
 		if err := ht.ensureData(ctx, api, hibTemplateName(deployment, spec.Name, t), hibTemplateData(r, userData, group, gb, spec, tags), tags); err != nil {
 			return fmt.Errorf("%s: %w", t, err)
 		}
-		sr.hib[t] = hibTemplate{template: ht.template, version: ht.version, rootGB: gb}
+		sr.hib[t] = hibTemplate{template: ht.template, version: ht.version, rootGB: gb, hash: ht.hash, versions: ht.versions}
 	}
 	if len(sr.hib) == 0 {
 		return errors.New("no type of the size can hibernate")

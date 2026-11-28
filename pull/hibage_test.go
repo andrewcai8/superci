@@ -34,6 +34,7 @@ func asleepAged(id string, now time.Time, age time.Duration) *Machine {
 func agedSet(hibernated int, now time.Time, listed ...*Machine) *DispatchSet {
 	st := NewDispatchSet(SetSpec{Name: "superci-4cpu", Label: "superci-4cpu", Max: 1000, Dispatch: true, Hibernated: hibernated}, nil, []string{sleepsAt}, now.Add(-time.Hour))
 	st.pins = func(region, typ string) (string, string) { return "ami-new", "3" }
+	st.boots = versionsOtherThanBoot("3")
 	st.Seen(sleepsAt, listed, now, now)
 	return st
 }

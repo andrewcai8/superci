@@ -333,6 +333,7 @@ func TestAStaleReleaseIsHeldUntilASleeperOfItsOwnPoolProvesTheNewOne(t *testing.
 		other.Region, other.Type = tc.region, tc.typ
 		st := NewDispatchSet(SetSpec{Name: "superci-4cpu", Label: "superci-4cpu", Max: 1000, Dispatch: true, Hibernated: 31}, nil, []string{sleepsAt, "us-east-2"}, now.Add(-time.Hour))
 		st.pins = func(region, typ string) (string, string) { return "ami-new", "3" }
+		st.boots = versionsOtherThanBoot("3")
 		st.Seen(sleepsAt, listed, now, now)
 		st.Seen("us-east-2", nil, now, now)
 		if other.Region == sleepsAt {

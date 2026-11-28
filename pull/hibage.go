@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -158,7 +157,7 @@ type hibState int
 
 const (
 	hibFresh   hibState = iota
-	hibStale            // on an image or launch template version the set no longer launches
+	hibStale            // on an image, or a launch template version that boots other data, than the set launches now
 	hibPastAge          // slept past its limit
 )
 
@@ -187,10 +186,12 @@ func (st *DispatchSet) staleRelease(m *dmachine) string {
 	if image != "" && m.Image != "" && m.Image != image {
 		return fmt.Sprintf("it slept on image %s, and the set now launches %s", m.Image, image)
 	}
-	have, err1 := strconv.Atoi(m.Template)
-	want, err2 := strconv.Atoi(version)
-	if err1 == nil && err2 == nil && have < want {
-		return fmt.Sprintf("it slept on launch template version %d, and the set now launches %d", have, want)
+	// A launch template version is stale by what it boots, not by its number (bootdata.go): a version made for the same data
+	// (a release that changed nothing a sleeper boots) keeps its sleepers, and one whose version is not known is not stale.
+	if st.boots != nil && m.Template != "" && m.Template != version {
+		if same, known := st.boots(m.Region, m.Type, m.Template); known && !same {
+			return fmt.Sprintf("it slept on launch template version %s, which boots other data than version %s, the set now launches", m.Template, version)
+		}
 	}
 	return ""
 }
