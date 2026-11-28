@@ -38,6 +38,7 @@ type power struct {
 	refuse      map[string]string
 	hang        bool
 	notReady    int // StopInstances calls still to refuse as EC2 does for a machine launched minutes ago
+	stopCalls   int
 	started     map[string]int
 	stopped     map[string]int
 	hibernate   []bool // each StopInstances call's Hibernate
@@ -83,6 +84,7 @@ func (p *power) StartInstances(ctx context.Context, in *ec2.StartInstancesInput,
 func (p *power) StopInstances(_ context.Context, in *ec2.StopInstancesInput, _ ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.stopCalls++
 	if p.notReady > 0 {
 		p.notReady--
 		return nil, &smithy.GenericAPIError{Code: "UnsupportedOperation", Message: "Instance " + in.InstanceIds[0] + " is not ready to hibernate yet, retry in a few minutes"}
@@ -344,8 +346,9 @@ func TestOnlyTheHibernatedPoolsTemplatesHaveTheEncryptedFastRootAndHibernation(t
 			t.Fatalf("%s is not launched able to hibernate", typ)
 		}
 		hibScript, _ := userDataScript(aws.ToString(d.UserData))
-		if want := strings.Replace(testBoot, "IMAGE_ROOT_BYTES=''", "IMAGE_ROOT_BYTES='32212254720'", 1); hibScript != want {
-			t.Fatalf("%s boots %q, want the set's script with the image's root snapshot (30 GiB) for the pre-read", typ, hibScript)
+		if !strings.HasPrefix(hibScript, "#!/bin/bash\n"+bootUnit) || !strings.Contains(hibScript, "ROOT_BYTES=$(( 32212254720 - start * 512 ))") ||
+			hibScript == testBoot {
+			t.Fatalf("%s boots %q, want the set's script run as its own unit, pre-reading the image's 30 GiB root snapshot", typ, hibScript)
 		}
 		if aws.ToString(d.ImageId) != aws.ToString(ordinary.ImageId) ||
 			!slices.Equal(d.SecurityGroupIds, ordinary.SecurityGroupIds) || d.InstanceInitiatedShutdownBehavior != ordinary.InstanceInitiatedShutdownBehavior {
@@ -891,9 +894,10 @@ func TestAStoppedMachineWithoutTheHibTagIsNeitherAdoptedNorEnded(t *testing.T) {
 	}
 }
 
-// testBoot is a boot script as bootDataMode renders it for the set's own template: the image's root snapshot size left
-// empty, so a machine sizes its pre-read by its root (boot.sh disk()).
-const testBoot = "#!/bin/bash\nIMAGE_ROOT_BYTES=''\necho boot\n"
+// testBoot is a boot script with what hibUserData changes for a hibernated pool: its first line and disk()'s pre-read
+// size, which the set's own template keeps.
+const testBoot = "#!/bin/bash\necho boot\ndisk() {\n  local root\n  root=$(findmnt -no SOURCE /)\n  ROOT_BYTES=$(lsblk -bndo SIZE \"$root\")\n" +
+	"  ( growpart \"/dev/$(lsblk -no PKNAME \"$root\")\" \"${root##*[!0-9]}\" && resize2fs \"$root\" ) > /dev/null 2>&1 &\n}\n"
 
 // rootImage stands in for DescribeImages: the pinned image, whose root (/dev/sda1) is a snapshot of gib GiB.
 type rootImage int32
@@ -906,34 +910,37 @@ func (g rootImage) DescribeImages(_ context.Context, in *ec2.DescribeImagesInput
 
 // prereadOf runs a rendered boot script's disk() as it runs on a machine whose root, /dev/nvme0n1p1, starts at sector
 // 227,328 (the image's layout) and is now size bytes, with the commands that change the machine faked. It returns the
-// ROOT_BYTES disk() exported, which preread() reads.
-func prereadOf(t *testing.T, script, size string) string {
+// ROOT_BYTES disk() exported, which preread() reads, and whether disk() grew the root itself.
+func prereadOf(t *testing.T, script, size string) (string, bool) {
 	t.Helper()
-	line := regexp.MustCompile(`(?m)^IMAGE_ROOT_BYTES='[0-9]*'$`).FindString(script)
 	fn := regexp.MustCompile(`(?s)\ndisk\(\) \{\n.*?\n\}\ndisk\n`).FindString(script)
-	if line == "" || fn == "" {
-		t.Fatalf("the boot script has no IMAGE_ROOT_BYTES line (%q) or no disk function it calls", line)
+	if fn == "" {
+		t.Fatal("the boot script has no disk function it calls")
 	}
 	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/sys/nvme0n1p1", 0o755); err != nil || os.WriteFile(dir+"/sys/nvme0n1p1/start", []byte("227328\n"), 0o644) != nil {
+		t.Fatal("sysfs")
+	}
+	fn = strings.ReplaceAll(fn, "/sys/class/block", dir+"/sys") // the root partition's start, as sysfs gives it
 	cmd := exec.Command("bash", "-c", `findmnt() { echo /dev/nvme0n1p1; }
 lsblk() { case "$*" in *SIZE*) echo "$SIZE" ;; *) echo nvme0n1 ;; esac; }
-part_start() { echo 227328; }
-mount() { :; }; growpart() { :; }; resize2fs() { :; }
-`+line+"\n"+fn+`wait
+mount() { :; }; growpart() { echo grow >> "$D/grew"; }; resize2fs() { echo resize >> "$D/grew"; }
+`+fn+`wait
 printf %s "$ROOT_BYTES" > "$1/root"`, "_", dir)
-	cmd.Env = append(os.Environ(), "SIZE="+size)
+	cmd.Env = append(os.Environ(), "SIZE="+size, "D="+dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	got, _ := os.ReadFile(dir + "/root")
-	return string(got)
+	_, grew := os.Stat(dir + "/grew")
+	return string(got), grew == nil
 }
 
 // PR 1's image grows the root before boot.sh on a machine launched able to hibernate (superci-hibinit-prepare), so the
 // root's size is no longer the snapshot's part of the volume: a pool machine on a 128 GiB root would pre-read all of it,
-// swap file too. Its template carries the image's root snapshot size, read once from DescribeImages, and boot.sh pre-reads
-// that less the root partition's start, whatever the root has grown to and whenever it grew. The set's own machines size
-// it by their root as before.
+// swap file too. Its template's disk() pre-reads the image's root snapshot (read once from DescribeImages) less the root
+// partition's start, whatever the root has grown to and whenever it grew. The set's own machines size it by their root as
+// before, from main's boot.sh unchanged.
 func TestAHibernatedPoolMachinePrereadsOnlyTheImagesRootSnapshot(t *testing.T) {
 	c, err := LoadConfig("")
 	if err != nil {
@@ -952,12 +959,13 @@ func TestAHibernatedPoolMachinePrereadsOnlyTheImagesRootSnapshot(t *testing.T) {
 	}
 	hib, _ := userDataScript(aws.ToString(api.data["superci-pull-superci-8cpu-hib-m8azn.3xlarge"].UserData))
 	want := strconv.FormatInt(30<<30-227328*512, 10)
-	if got := prereadOf(t, hib, strconv.FormatInt(128<<30, 10)); got != want {
-		t.Fatalf("a pool machine whose root is already 128 GiB pre-reads %s bytes, want the 30 GiB snapshot's part of it, %s", got, want)
+	if got, grew := prereadOf(t, hib, strconv.FormatInt(128<<30, 10)); got != want || grew {
+		t.Fatalf("a pool machine whose root is already 128 GiB pre-reads %s bytes (grew it itself: %v), want the 30 GiB snapshot's part of it, %s, "+
+			"and no grow of its own: the image's hibinit step grows it, and two on-line resize2fs at once fail one (the #97 lab: 2 of 5 never hibernated)", got, grew, want)
 	}
 	ordinary, _ := userDataScript(aws.ToString(templateData(r, boot, "sg-1", spec.DiskGB, spec, nil).UserData))
-	if got := prereadOf(t, ordinary, "30083776512"); got != "30083776512" {
-		t.Fatalf("a machine of the set's own template pre-reads %s bytes, want its root's size before it grows, as before", got)
+	if got, grew := prereadOf(t, ordinary, "30083776512"); got != "30083776512" || !grew {
+		t.Fatalf("a machine of the set's own template pre-reads %s bytes and grew %v, want its root's size before it grows, and its grow, as before", got, grew)
 	}
 }
 
@@ -1024,5 +1032,165 @@ func TestAHibernationStillNotReadySixMinutesAfterTheLaunchEndsTheMachine(t *test
 	}
 	if c := st.TakeCounts(); c.ParkFailed != 1 {
 		t.Fatalf("counts %+v, want one failed hibernation", c)
+	}
+}
+
+// bootUnitRun runs a hibernated pool's first lines (bootUnit) as cloud-init runs the user data, with systemd-run,
+// systemctl and logger faked and the lock and cgroup paths moved into a temporary directory; what follows them in the
+// script records that boot.sh ran in this shell (inline). It returns the directory, the exit code and systemd-run's args.
+func bootUnitRun(t *testing.T, env ...string) (dir string, rc int, args []string) {
+	t.Helper()
+	dir = t.TempDir()
+	os.WriteFile(dir+"/cgroup", []byte("0::/system.slice/cloud-config.service\n"), 0o644)
+	unit := strings.NewReplacer("/var/lib/superci-boot", dir+"/lock", "/proc/self/cgroup", dir+"/cgroup").Replace(bootUnit)
+	script := `#!/bin/bash
+systemctl() {
+  case "$1" in
+    list-units) [ -n "${UNIT_EXISTS:-}" ] && echo "superci-boot.service loaded active running boot" ;;
+    show) case "$3" in TasksMax) echo 4915 ;; Delegate) echo no ;; esac ;;
+  esac
+  return 0
+}
+systemd-run() { printf '%s\n' "$@" > "$D/args"; return "${RUN_RC:-0}"; }
+logger() { echo "$*" >> "$D/log"; }
+umask 0022
+` + unit + `echo ran >> "$D/inline"
+`
+	path := dir + "/part-001"
+	os.WriteFile(path, []byte(script), 0o755)
+	cmd := exec.Command("bash", path)
+	cmd.Env = append(append(os.Environ(), "D="+dir, "SUPERCI_TEST_VAR=kept"), env...)
+	out, err := cmd.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); ok {
+		rc = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if b, err := os.ReadFile(dir + "/args"); err == nil {
+		args = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	}
+	return dir, rc, args
+}
+
+// RunsOn's image runs user data in cloud-init's config stage, and hibinit-agent.service waits on that stage: with boot.sh
+// (which never ends) as the stage, nothing hibernates (labhib/RESULTS.md, Defect 1). A hibernated pool's user data runs
+// boot.sh as its own unit, superci-boot, with this shell's environment, mask and limits and its unit's TasksMax and
+// Delegate, and only once: a second run, or one that finds the unit, never runs it again or inline, and a failed
+// systemd-run ends without running it.
+func TestAHibernatedPoolMachineRunsBootAsItsOwnUnitOnce(t *testing.T) {
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	dir, rc, args := bootUnitRun(t)
+	soft, _ := exec.Command("bash", "-c", "ulimit -Sn").Output()
+	hard, _ := exec.Command("bash", "-c", "ulimit -Hn").Output()
+	nofile := "LimitNOFILE=" + strings.TrimSpace(string(soft)) + ":" + strings.TrimSpace(string(hard))
+	for _, want := range []string{"--unit=superci-boot", "--no-block", "--setenv=SUPERCI_BOOT_UNIT=1", "UMask=0022", nofile, "TasksMax=4915", "Delegate=no",
+		"--setenv=SUPERCI_TEST_VAR=kept"} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("systemd-run %q lacks %q", args, want)
+		}
+	}
+	if !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "LimitNPROC=") }) || !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "LimitMEMLOCK=") }) {
+		t.Fatalf("systemd-run %q lacks the process and locked-memory limits", args)
+	}
+	if n := len(args); n < 2 || args[n-2] != "/bin/bash" || args[n-1] != dir+"/part-001" {
+		t.Fatalf("systemd-run %q does not run the user data itself", args)
+	}
+	if slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasPrefix(a, "--setenv=INVOCATION_ID=") || strings.HasPrefix(a, "--setenv=_=")
+	}) {
+		t.Fatalf("systemd-run %q passes on what systemd sets for each unit", args)
+	}
+	if rc != 0 || exists(dir+"/inline") || !exists(dir+"/lock") {
+		t.Fatalf("first run: exit %d, inline %v, lock %v: want 0, boot.sh only in the unit, the lock taken", rc, exists(dir+"/inline"), exists(dir+"/lock"))
+	}
+	// Run again (cloud-final, or anything else): the lock is there, or the unit is.
+	for _, tc := range []struct {
+		name string
+		env  []string
+		lock bool
+	}{{"the user data run a second time", nil, true}, {"the unit already there", []string{"UNIT_EXISTS=1"}, false}} {
+		d, rc, args := func() (string, int, []string) {
+			if !tc.lock {
+				return bootUnitRun(t, tc.env...)
+			}
+			d := t.TempDir()
+			os.Mkdir(d+"/lock", 0o755)
+			// the same run with the lock already taken
+			return bootUnitRunIn(t, d, tc.env...)
+		}()
+		if rc != 0 || args != nil || exists(d+"/inline") {
+			t.Fatalf("%s: exit %d, systemd-run %q, inline %v: want 0, none, never inline", tc.name, rc, args, exists(d+"/inline"))
+		}
+		if log, _ := os.ReadFile(d + "/log"); !strings.Contains(string(log), "already started") {
+			t.Fatalf("%s: logged %q", tc.name, log)
+		}
+	}
+	d, rc, _ := bootUnitRun(t, "RUN_RC=1")
+	if rc == 0 || exists(d+"/inline") || !exists(d+"/lock") {
+		t.Fatalf("a failed systemd-run: exit %d, inline %v, lock %v: want a failure, boot.sh not run inline, the lock kept", rc, exists(d+"/inline"), exists(d+"/lock"))
+	}
+	if log, _ := os.ReadFile(d + "/log"); !strings.Contains(string(log), "not run") {
+		t.Fatalf("a failed systemd-run logged %q", log)
+	}
+	d, rc, args = bootUnitRun(t, "SUPERCI_BOOT_UNIT=1")
+	if rc != 0 || args != nil || !exists(d+"/inline") {
+		t.Fatalf("in the unit: exit %d, systemd-run %q, ran %v: want boot.sh to run", rc, args, exists(d+"/inline"))
+	}
+}
+
+// bootUnitRunIn is bootUnitRun in a directory the test prepared (a lock already taken).
+func bootUnitRunIn(t *testing.T, dir string, env ...string) (string, int, []string) {
+	t.Helper()
+	os.WriteFile(dir+"/cgroup", []byte("0::/system.slice/cloud-config.service\n"), 0o644)
+	unit := strings.NewReplacer("/var/lib/superci-boot", dir+"/lock", "/proc/self/cgroup", dir+"/cgroup").Replace(bootUnit)
+	script := "#!/bin/bash\nsystemctl() { return 0; }\nsystemd-run() { printf '%s\\n' \"$@\" > \"$D/args\"; }\nlogger() { echo \"$*\" >> \"$D/log\"; }\n" + unit + "echo ran >> \"$D/inline\"\n"
+	os.WriteFile(dir+"/part-001", []byte(script), 0o755)
+	cmd := exec.Command("bash", dir+"/part-001")
+	cmd.Env = append(append(os.Environ(), "D="+dir), env...)
+	rc := 0
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			rc = ee.ExitCode()
+		}
+	}
+	var args []string
+	if b, err := os.ReadFile(dir + "/args"); err == nil {
+		args = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	}
+	return dir, rc, args
+}
+
+// The set's own template, which every machine runs today, boots exactly as main does: main's boot.sh rendered by
+// bootDataMode, with no unit of its own and disk()'s pre-read sized by the root. Only a hibernated pool's template
+// changes, and only by its first lines and two lines of disk().
+func TestTheSetsOwnTemplateBootsAsMainAndOnlyThePoolsDiffers(t *testing.T) {
+	c, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := bootDataMode(c, "https://listener.test", "sha256//pin", "superci-8cpu", "dispatch")
+	r := &Region{Name: "us-east-1", image: "ami-pinned", root: "/dev/sda1"}
+	own, _ := userDataScript(aws.ToString(templateData(r, boot, "sg-1", 80, SetSpec{DiskGB: 80}, nil).UserData))
+	if own != boot || strings.Contains(own, "superci-boot") || strings.Contains(own, "IMAGE_ROOT_BYTES") || !strings.Contains(own, hibDiskLine) {
+		t.Fatal("the set's own template does not boot main's boot.sh as bootDataMode renders it")
+	}
+	hib, err := hibUserData(boot, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back := strings.Replace(strings.Replace(strings.Replace(hib, "#!/bin/bash\n"+bootUnit, "#!/bin/bash\n", 1), hibDisk(30), hibDiskLine, 1), hibNoGrow, hibGrowLine, 1)
+	if back != boot {
+		t.Fatal("a hibernated pool's script differs from the set's by more than its first lines and disk()'s pre-read size and grow")
+	}
+}
+
+// A batch EC2 refuses as not ready to hibernate is not a fault of one machine: it is asked again whole, later, never one
+// machine a call (labhib/RESULTS.md, Defect 2: each round of a 2-machine batch made 3 calls).
+func TestANotReadyBatchIsAskedAgainWholeNotOneMachineACall(t *testing.T) {
+	pw := newPower(100, 100)
+	pw.notReady = 1
+	refused := powerFleet(pw).Hibernate(context.Background(), "us-east-1", []string{"i-1", "i-2"})
+	if pw.stopCalls != 1 || len(refused) != 2 || !notReady(refused["i-1"]) || !notReady(refused["i-2"]) {
+		t.Fatalf("%d StopInstances calls, refused %v: want one call, both machines refused as not ready", pw.stopCalls, refused)
 	}
 }

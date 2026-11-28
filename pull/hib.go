@@ -107,14 +107,82 @@ func imageRootGiB(ctx context.Context, api imageAPI, image, root string) (int64,
 	return 0, fmt.Errorf("image %s lists no snapshot for its root %s", image, root)
 }
 
-// hibUserData is the set's boot script with the image's root snapshot size filled in, for boot.sh's pre-read: on a
-// machine launched able to hibernate the image has grown the root before boot.sh runs (disk()).
+// bootUnit is what a hibernated pool's user data runs first (hibUserData). RunsOn's image runs user data in cloud-init's
+// config stage (scripts_user is a cloud_config_module), and boot.sh never ends, so neither does the stage; the image's
+// hibinit-agent.service is After=cloud-config.service, so it never starts, makes no swap file, and nothing hibernates
+// (labhib/RESULTS.md, Defect 1). So boot.sh runs as its own unit, superci-boot, and the config stage ends. The unit gets
+// what boot.sh has under cloud-init: this shell's environment, file mode mask and limits, and the TasksMax and Delegate
+// of the unit this shell runs in (cloud-config.service). It runs boot.sh once, and only there: a second run of the user
+// data (cloud-final, or anything else), or one that finds the unit, logs and ends; a systemd-run that fails logs and ends
+// with a failure, never running boot.sh in this shell, so the machine never asks /work and is ended as one with no
+// connection. The set's own template has none of this: every other machine boots as it does on main.
+const bootUnit = `# superci-boot (pull/hib.go, bootUnit): a hibernated pool's machine runs boot.sh as its own unit, once.
+if [ -z "${SUPERCI_BOOT_UNIT:-}" ]; then
+  superci_boot_say() { echo "superci-boot: $*" >&2; logger -t superci-boot -- "$*" 2> /dev/null || :; }
+  if systemctl list-units --all --plain --no-legend superci-boot.service 2> /dev/null | grep -q . || ! mkdir /var/lib/superci-boot 2> /dev/null; then
+    superci_boot_say "boot.sh was already started: not run again"
+    exit 0
+  fi
+  superci_boot_args=(--quiet --no-block --unit=superci-boot --setenv=SUPERCI_BOOT_UNIT=1 -p "UMask=$(umask)")
+  # limit <systemd name> <ulimit flag> <suffix>: this shell's soft and hard limit, as systemd takes it.
+  superci_boot_limit() {
+    local s h
+    s=$(ulimit -S "$2") && h=$(ulimit -H "$2") || return 0
+    [ "$s" = unlimited ] && s=infinity || s=$s$3
+    [ "$h" = unlimited ] && h=infinity || h=$h$3
+    superci_boot_args+=(-p "Limit$1=$s:$h")
+  }
+  superci_boot_limit NOFILE -n ""; superci_boot_limit NPROC -u ""; superci_boot_limit MEMLOCK -l K; superci_boot_limit STACK -s K
+  superci_boot_limit CORE -c K; superci_boot_limit FSIZE -f K; superci_boot_limit DATA -d K; superci_boot_limit AS -v K
+  superci_boot_limit RSS -m K; superci_boot_limit CPU -t ""; superci_boot_limit SIGPENDING -i ""; superci_boot_limit MSGQUEUE -q ""
+  superci_boot_limit LOCKS -x ""; superci_boot_limit RTTIME -R ""
+  superci_boot_unit=$(sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' /proc/self/cgroup)
+  for superci_boot_p in TasksMax Delegate; do
+    superci_boot_v=$([ -n "$superci_boot_unit" ] && systemctl show -P "$superci_boot_p" "$superci_boot_unit" 2> /dev/null)
+    [ -n "$superci_boot_v" ] && superci_boot_args+=(-p "$superci_boot_p=$superci_boot_v")
+  done
+  while IFS= read -r -d '' superci_boot_kv; do
+    case ${superci_boot_kv%%=*} in _ | SHLVL | PWD | OLDPWD | INVOCATION_ID | JOURNAL_STREAM | SYSTEMD_EXEC_PID | BASH_FUNC_* | SUPERCI_BOOT_UNIT) continue ;; esac
+    superci_boot_args+=("--setenv=$superci_boot_kv")
+  done < <(env -0)
+  if systemd-run "${superci_boot_args[@]}" /bin/bash "$0"; then
+    exit 0
+  fi
+  superci_boot_say "systemd-run failed: boot.sh is not run (never in this shell)"
+  exit 1
+fi
+`
+
+// hibDiskLine is the line of boot.sh's disk() that sizes the pre-read by the root, and hibDisk what a hibernated pool's
+// script has there: on a machine launched able to hibernate, the image grows the root before boot.sh runs
+// (superci-hibinit-prepare), so the pre-read is the image's root snapshot less the root partition's start, which growing
+// never moves. A start that cannot be read leaves ROOT_BYTES unset, and preread() then reads nothing.
+const hibDiskLine = `  ROOT_BYTES=$(lsblk -bndo SIZE "$root")`
+
+func hibDisk(gib int64) string {
+	return fmt.Sprintf(`  start=$(cat "/sys/class/block/${root##*/}/start") && ROOT_BYTES=$(( %d - start * 512 )) # hib.go hibDisk: the snapshot's part`, gib<<30)
+}
+
+// hibGrowLine is the line of boot.sh's disk() that grows the root in the background, and hibNoGrow what a hibernated
+// pool's script has there. On such a machine the image's superci-hibinit-prepare (hibinit-agent's ExecStartPre) grows the
+// root, and with boot.sh out of the config stage it starts as boot.sh does: two on-line resize2fs at once fail one with
+// "Device or resource busy", and when the agent's fails it makes no swap file and the machine never hibernates (the #97
+// lab, run 1 of the final code: 2 of 5 machines). So the image's step is the root's one grower there.
+const (
+	hibGrowLine = `  ( growpart "/dev/$(lsblk -no PKNAME "$root")" "${root##*[!0-9]}" && resize2fs "$root" ) > /dev/null 2>&1 &`
+	hibNoGrow   = `  : # hib.go hibNoGrow: the image's superci-hibinit-prepare grows the root (one grower; two at once fail one)`
+)
+
+// hibUserData is the set's boot script as a hibernated pool's machines run it: as its own unit (bootUnit), with its
+// pre-read sized to the image's root snapshot of gib GiB (hibDisk), and with the image's step its root's one grower
+// (hibNoGrow). The set's own template keeps the script unchanged.
 func hibUserData(script string, gib int64) (string, error) {
-	const empty = "IMAGE_ROOT_BYTES=''"
-	if strings.Count(script, empty) != 1 {
-		return "", errors.New("the boot script has no IMAGE_ROOT_BYTES line to fill in")
+	const shebang = "#!/bin/bash\n"
+	if !strings.HasPrefix(script, shebang) || strings.Count(script, hibDiskLine) != 1 || strings.Count(script, hibGrowLine) != 1 {
+		return "", errors.New("the boot script does not start with #!/bin/bash, or lacks the one line of disk() that sizes the pre-read or the one that grows the root")
 	}
-	return strings.Replace(script, empty, fmt.Sprintf("IMAGE_ROOT_BYTES='%d'", gib<<30), 1), nil
+	script = strings.Replace(strings.Replace(script, hibDiskLine, hibDisk(gib), 1), hibGrowLine, hibNoGrow, 1)
+	return shebang + bootUnit + strings.TrimPrefix(script, shebang), nil
 }
 
 // hibTemplateName is the hibernated pool's template of one type.
@@ -315,7 +383,9 @@ func (f *Fleet) powerCall(ctx context.Context, region string, ids []string, call
 	for i := 0; i < len(ids); i += powerBatch {
 		batch := ids[i:min(len(ids), i+powerBatch)]
 		err := try(batch)
-		if err != nil && len(batch) > 1 && ctx.Err() == nil {
+		// A not-ready refusal is EC2's word on the batch's age, not one machine's fault: no call per machine (Parked asks
+		// the whole batch again later).
+		if err != nil && len(batch) > 1 && ctx.Err() == nil && !notReady(err) {
 			for _, id := range batch {
 				if err := try([]string{id}); err != nil {
 					failed[id] = err

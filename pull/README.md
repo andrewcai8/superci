@@ -562,11 +562,14 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   memory plus `disk_gb`, 4,000 IOPS and 1,000 MiB/s, and `HibernationOptions.Configured`. The set's own template is
   unchanged. A zone EC2 refuses for capacity is left out and its share asked of the others. Machines carry
   `superci-pull-hib=<root GiB>`. At the spend cap the pool launches nothing; past the hard stop its machines end.
-- **Image.** The pin must be the hibernation-capable image (`deploy/image.sh`, "The hibernation-capable image" below). On a machine
-  launched able to hibernate, its `superci-hibinit-prepare` grows the root before `boot.sh` runs. So the pool's templates carry the
-  image's root snapshot size (`IMAGE_ROOT_BYTES`, read once from DescribeImages), and `boot.sh`'s pre-read reads that less the root
-  partition's start: the snapshot's part, not the grown root and its swap file. Every other template leaves it empty, and its
-  machines pre-read as before.
+- **Boot.** The pin must be the hibernation-capable image (`deploy/image.sh`, "The hibernation-capable image" below). A pool
+  template's user data is the set's boot script with two changes (`hibUserData`); the set's own template is main's, unchanged.
+  First, it runs `boot.sh` as its own unit, `superci-boot`, with the environment, mask, limits, `TasksMax` and `Delegate` it has under
+  cloud-init, and only once (a lock in `/var/lib/superci-boot`; a failed `systemd-run` runs nothing). Under cloud-init's config
+  stage, which `boot.sh` never ends, `hibinit-agent` (ordered after it) never starts and nothing hibernates. Second, its pre-read
+  is sized by the image's root snapshot (read once from DescribeImages) less the root partition's start, and `disk()` leaves
+  the root's grow to the image's hibinit step, which does it before or as `boot.sh` runs (two on-line resizes at once fail
+  one, and a failed hibinit step makes no swap file).
 - **Sleep.** A pool machine that asks `/work` with no job waiting is never put in the idle queue: it is hibernated
   (StopInstances `Hibernate=true`), and a `/work` from it meanwhile is answered 503. With a job waiting it takes it. EC2's
   `not ready to hibernate yet` for a fresh machine is asked again after 15, 30 and then 60 s, until 6 minutes after the launch,
