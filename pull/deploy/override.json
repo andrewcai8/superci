@@ -13,7 +13,8 @@
         "r8a.xlarge"
       ],
       "on_demand": true,
-      "dispatch": true
+      "dispatch": true,
+      "hibernated": 180
     },
     "superci-8cpu": {
       "cpu": 8,
@@ -25,7 +26,8 @@
         "m8a.2xlarge"
       ],
       "on_demand": true,
-      "dispatch": true
+      "dispatch": true,
+      "hibernated": 120
     }
   }
 }
