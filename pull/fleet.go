@@ -682,7 +682,7 @@ func (f *Fleet) Describe(ctx context.Context, r *Region) ([]*Machine, error) {
 // listedMachine is what a listing says of one of our instances in a region.
 func listedMachine(i ec2types.Instance, region string) *Machine {
 	m := &Machine{ID: aws.ToString(i.InstanceId), Region: region, IP: aws.ToString(i.PublicIpAddress), Type: string(i.InstanceType),
-		Lifecycle: "on-demand", Launched: aws.ToTime(i.LaunchTime)}
+		Lifecycle: "on-demand", Launched: aws.ToTime(i.LaunchTime), Born: rootAttached(i), Image: aws.ToString(i.ImageId)}
 	if i.InstanceLifecycle == ec2types.InstanceLifecycleTypeSpot {
 		m.Lifecycle = "spot"
 	}

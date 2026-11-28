@@ -222,6 +222,7 @@ func run(ctx context.Context, f flags) error {
 			}
 			ds := NewDispatchSet(spec, sf, regions, now)
 			ds.SetNoDemand(cfg.NoDemand)
+			ds.SetMaxAge(l.maxAge)
 			l.dsets = append(l.dsets, ds)
 			continue
 		}

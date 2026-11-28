@@ -57,6 +57,10 @@ type Machine struct {
 	Hib    bool
 	RootGB int
 	Parked bool
+	// Born is when its root volume was first attached: its first launch, which no stop or start moves (EC2's LaunchTime
+	// moves on every start). Image is the AMI it booted. The hibernated pool bounds a machine's age asleep by them (hibage.go).
+	Born  time.Time
+	Image string
 }
 
 // A Runner is one just-in-time registration, which takes one job.

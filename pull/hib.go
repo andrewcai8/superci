@@ -316,7 +316,7 @@ func (sf *SetFleet) askBack(ctx context.Context, r *Region, n int, round, step, 
 			"ms", time.Since(started).Milliseconds(), "errors", errs, "err", errString(err), "token", token, "hibernated", true)
 		tlLaunched(sf.spec.Name, round, step, started, ms)
 		for _, m := range ms {
-			m.Hib, m.RootGB = true, ht.rootGB
+			m.Hib, m.RootGB, m.Born, m.Image = true, ht.rootGB, m.Launched, r.image
 		}
 		got = append(got, ms...)
 		left := slices.DeleteFunc(slices.Clone(pools), func(p ec2types.FleetLaunchTemplateOverridesRequest) bool {
@@ -610,7 +610,8 @@ func (st *DispatchSet) Parked(now time.Time, asked []*Machine, refused map[strin
 }
 
 // Draw draws hibernated machines for the running pool's deficit, oldest first, before Deficit launches cold for the
-// rest: each is resuming and counts as supply. It first ends the resumes and hibernations past their time (expire).
+// rest: each is resuming and counts as supply. It first ends the resumes and hibernations past their time and the
+// machines asleep too long (expire), and never draws one past its age.
 // The caller starts the machines it returns (resumeAll).
 func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	st.mu.Lock()
@@ -626,21 +627,20 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	if n -= st.owed; n <= 0 {
 		return nil
 	}
-	var sleeping []*dmachine
+	var sleeping []hibCand
 	for _, m := range st.machines {
-		switch {
-		case !m.back || m.phase != mHibernated:
-		case st.maxAge > 0 && now.Sub(m.Launched) > st.maxAge:
-			// Resumed, it would wait past its age and be ended idle by the next Reconcile ("waited past its age"). The
-			// bound on its age asleep (PR 3) replaces this one.
-			st.end(m, "it slept past its maximum age")
-		default:
-			sleeping = append(sleeping, m)
+		// One past its age is never resumed, even while the ending cap keeps it a minute more (hibage.go): its ending is
+		// expireAsleep's alone, so the age bound is one rule with one reason, one count and one cap.
+		if m.back && m.phase == mHibernated {
+			if s := st.sleptTooLong(m, now); s != hibPastAge {
+				sleeping = append(sleeping, hibCand{m, s})
+			}
 		}
 	}
-	slices.SortFunc(sleeping, func(a, b *dmachine) int { return a.Launched.Compare(b.Launched) })
+	slices.SortFunc(sleeping, drawOrder)
 	var out []*Machine
-	for _, m := range sleeping[:min(n, len(sleeping))] {
+	for _, c := range sleeping[:min(n, len(sleeping))] {
+		m := c.m
 		m.back, m.phase, m.since, m.resumed = false, mResuming, now, now
 		out = append(out, m.Machine)
 	}
@@ -688,9 +688,10 @@ func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 	}
 }
 
-// expire ends a resumed machine that has not asked /work within resumeLate, and a machine EC2 has not hibernated
-// within parkLate. The caller holds the lock.
+// expire ends a resumed machine that has not asked /work within resumeLate, a machine EC2 has not hibernated within
+// parkLate, and a machine asleep too long (expireAsleep). The caller holds the lock.
 func (st *DispatchSet) expire(now time.Time) {
+	st.expireAsleep(now)
 	for _, m := range st.machines {
 		switch {
 		case m.phase == mResuming && now.Sub(m.resumed) > resumeLate:

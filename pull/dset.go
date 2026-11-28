@@ -54,8 +54,12 @@ type DispatchSet struct {
 	backReserved map[string]int
 	toPark       []*dmachine
 	resumeWaits  []float64
-	owed         int           // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
-	maxAge       time.Duration // max_age_hours, as Reconcile last had it: Draw ends a sleeper past it
+	owed         int // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
+	// The hibernated pool's bound on age asleep (hibage.go): the image and launch template version the set launches now, by
+	// region and type, and when each machine ended for age or a release in the last minute.
+	pins    func(region, typ string) (image, version string)
+	maxAge  func() time.Duration // max_age_hours: no machine sleeps past it (hibLimitWithin); nil is 8 h
+	endedAt []time.Time
 	// The hibernation breaker (hib.go, BackDeficit): failed hibernations since the last done, when it is open until and
 	// why, and whether a machine of the pool has gone to sleep since it last opened.
 	parkFails    []time.Time
@@ -113,12 +117,19 @@ type DispatchCounts struct {
 	Resumed      int
 	ResumeFailed int
 	ResumeLate   int
+	// Asleep machines ended for their age, and for a release (an image or launch template version the set no longer
+	// launches): the bound on a hibernated machine's age (hibage.go).
+	ExpiredAge   int
+	ExpiredImage int
 }
 
 func NewDispatchSet(spec SetSpec, fleet *SetFleet, regions []string, now time.Time) *DispatchSet {
 	st := &DispatchSet{spec: spec, fleet: fleet, wake: make(chan struct{}, 1), started: now, boot: fmt.Sprintf("%x", now.UnixNano()),
 		max: spec.Max, listings: map[string]time.Time{}, machines: map[string]*dmachine{}, reserved: map[string]int{},
 		pairs: map[string]*session{}, byJob: map[string]*session{}, ended: map[string]time.Time{}, hibernated: spec.Hibernated, backReserved: map[string]int{}}
+	if fleet != nil {
+		st.pins = fleet.pins
+	}
 	for _, r := range regions {
 		st.listings[r] = time.Time{}
 	}
@@ -237,6 +248,7 @@ func (st *DispatchSet) Seen(region string, listed []*Machine, began, now time.Ti
 			st.listedParked(m, l.State)
 		}
 		m.IP, m.Type, m.AZ, m.Lifecycle, m.Seen = l.IP, l.Type, l.AZ, l.Lifecycle, now
+		m.Born, m.Image = bornImage(m.Machine, l)
 		if l.Template != "" {
 			m.Template = l.Template
 		}
@@ -832,14 +844,14 @@ func (st *DispatchSet) Reconcile(now time.Time, b dispatchBounds) (end []*Machin
 		return nil, lost
 	}
 	st.expire(now)
-	st.maxAge = b.maxAge
 	for _, m := range st.machines {
 		age := now.Sub(m.Launched)
 		switch {
 		case m.phase == mEnding, m.session != nil:
 		case age > b.life:
 			st.end(m, "past its life")
-		// A hibernated machine ends only past its life here; the bound on its age asleep (PR 3, 8 h) goes in this switch.
+		// A hibernated machine ends only past its life here. Its bound on age asleep is expireAsleep's (hibage.go), which
+		// expire runs just above, so a machine awake or going to sleep is never ended for age.
 		case m.phase == mHibernating, m.phase == mHibernated, m.phase == mResuming:
 		case m.phase == mWaiting && age > b.maxAge:
 			st.end(m, "waited past its age")
@@ -1033,6 +1045,8 @@ type DispatchSnapshot struct {
 	// The hibernation breaker: open (the pool launches nothing), and the failure that opened it.
 	HibBreakerOpen  bool   `json:"hib_breaker_open,omitempty"`
 	HibBreakerError string `json:"hib_breaker_error,omitempty"`
+	// Asleep machines past their age or on an old release that wait for the minute's ending cap (hibage.go).
+	Expiring int `json:"expiring,omitempty"`
 }
 
 func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
@@ -1061,6 +1075,9 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 			out.Parking++
 		case mHibernated:
 			out.Asleep++
+			if st.sleptTooLong(m, now) != hibFresh {
+				out.Expiring++
+			}
 		case mResuming:
 			out.Resuming++
 		}
