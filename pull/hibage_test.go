@@ -23,10 +23,10 @@ const (
 
 var ageT0 = time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 
-// asleepAged is a machine EC2 lists stopped, born the given time before now. Its LaunchTime (Launched) is a minute ago:
-// a machine started a minute ago and first launched long ago, as every one adopted after a restart may be.
+// asleepAged is a machine EC2 lists stopped, born the given time before now. A sleeper has not been started since it was
+// launched, so its LaunchTime (Launched) is its birth: Reconcile's "waited past its age" reads it.
 func asleepAged(id string, now time.Time, age time.Duration) *Machine {
-	return &Machine{ID: id, Set: "superci-4cpu", Region: sleepsAt, Type: "m8azn.xlarge", Launched: now.Add(-time.Minute), Born: now.Add(-age),
+	return &Machine{ID: id, Set: "superci-4cpu", Region: sleepsAt, Type: "m8azn.xlarge", Launched: now.Add(-age), Born: now.Add(-age),
 		Dispatch: true, Hib: true, RootGB: 76, State: "stopped", Lifecycle: "on-demand", Image: "ami-new", Template: "3"}
 }
 
@@ -53,14 +53,19 @@ func endedIDs(end []*Machine) []string {
 	return ids
 }
 
-// Each machine has a limit of its own in [7 h, 8 h), the same wherever and whenever it is computed.
-func TestEachHibernatedMachineHasItsOwnLimitBetween7And8Hours(t *testing.T) {
+// Each machine has a limit of its own in [6 h 44 m 30 s, 7 h 44 m 30 s) under max_age_hours 8 (an hour ending the resume
+// and the agent's wait window under it), the same wherever and whenever it is computed.
+func TestEachHibernatedMachineHasItsOwnLimitInTheHourUnderMaxAge(t *testing.T) {
+	wlo, whi := 6*time.Hour+44*time.Minute+30*time.Second, 7*time.Hour+44*time.Minute+30*time.Second
+	if blo, bhi := hibLimitBounds(8 * time.Hour); blo != wlo || bhi != whi || hibResumeMargin != 15*time.Minute+30*time.Second {
+		t.Fatalf("bounds at 8 h [%v, %v), margin %v, want [%v, %v) and 15 m 30 s: resumeLate and the agent's 900 s window", blo, bhi, hibResumeMargin, wlo, whi)
+	}
 	lo, hi := time.Duration(1<<62), time.Duration(0)
 	for i := range 240 {
 		id := fmt.Sprintf("i-%017x", i)
 		l := hibLimit(id)
-		if l < hibMinAge || l >= hibMaxAge {
-			t.Fatalf("%s limit %v, want within [%v, %v)", id, l, hibMinAge, hibMaxAge)
+		if l < wlo || l >= whi {
+			t.Fatalf("%s limit %v, want within [%v, %v)", id, l, wlo, whi)
 		}
 		if l != hibLimit(id) {
 			t.Fatalf("%s limit is not the same twice", id)
@@ -68,7 +73,7 @@ func TestEachHibernatedMachineHasItsOwnLimitBetween7And8Hours(t *testing.T) {
 		lo, hi = min(lo, l), max(hi, l)
 	}
 	if hi-lo < 55*time.Minute {
-		t.Fatalf("240 limits span %v, want the hour between 7 h and 8 h used (about 59 min)", hi-lo)
+		t.Fatalf("240 limits span %v, want the hour used (about 59 min)", hi-lo)
 	}
 	if hibExpireCap(240) != 8 || hibExpireCap(150) != 5 || hibExpireCap(1) != 1 || hibExpireCap(30) != 1 || hibExpireCap(31) != 2 {
 		t.Fatalf("cap of 240 %d, of 150 %d: want H/30 rounded up, at least 1", hibExpireCap(240), hibExpireCap(150))
@@ -109,7 +114,7 @@ func TestAMachineAwakeOrGoingToSleepIsNeverEndedForItsAge(t *testing.T) {
 	st.mu.Lock()
 	for id, phase := range map[string]machinePhase{"i-0booting": mBooting, "i-0hibernating": mHibernating, "i-0resuming": mResuming, "i-0waiting": mWaiting, "i-0claimed": mClaimed} {
 		m := asleepAged(id, now, 20*time.Hour)
-		m.State = ""
+		m.State, m.Launched = "", now.Add(-time.Minute) // started a minute ago: only its birth is old, so only the age bound could end it
 		d := &dmachine{Machine: m, phase: phase, since: now, resumed: now, back: phase == mBooting || phase == mHibernating}
 		if phase == mClaimed {
 			d.session = &session{}
@@ -218,6 +223,9 @@ func TestAListingWithNoRootVolumeKeepsTheBirthAlreadyKnown(t *testing.T) {
 	}
 }
 
+// simBounds are Reconcile's bounds in the simulation: a life past the run, so only the age bound under test ends a sleeper.
+var simBounds = dispatchBounds{maxAge: 100 * time.Hour, life: 100 * time.Hour, job: time.Hour, window: 3 * time.Minute}
+
 // A pool simulated minute by minute: ended machines are terminated, the refill launches what is short, and a
 // replacement is asleep hibWarmMinutes after it launched.
 type simPool struct {
@@ -251,7 +259,7 @@ func newSimPool(t *testing.T, h int, start time.Time, listed ...*Machine) *simPo
 func (p *simPool) step(d time.Duration) {
 	p.now = p.now.Add(d)
 	p.st.Plan(p.now)
-	end, _ := p.st.Reconcile(p.now, bounds)
+	end, _ := p.st.Reconcile(p.now, simBounds)
 	for _, m := range end { // Reconcile names an ending machine again each minute until EC2 forgets it
 		if !slices.Contains(p.endedIDs, m.ID) {
 			p.endedIDs = append(p.endedIDs, m.ID)
@@ -319,9 +327,10 @@ func (p *simPool) maxEnded() (most, first, last int) {
 // the cap, and the pool never falls far below its size.
 func TestAPoolBornInOneSecondIsEndedOverTheHourAtTheCap(t *testing.T) {
 	const h = 240
-	start := ageT0.Add(hibMinAge - 10*time.Minute) // the machines are 6 h 50 min old
+	lo, hi := hibLimitBounds(8 * time.Hour)
+	start := ageT0.Add(lo - 10*time.Minute) // the machines are 10 minutes short of the first limit
 	p := newSimPool(t, h, start, asleepAll(h, ageT0, start, "ami-new", "3")...)
-	for p.now.Before(ageT0.Add(hibMaxAge + 10*time.Minute)) {
+	for p.now.Before(ageT0.Add(hi + 10*time.Minute)) {
 		p.step(15 * time.Second)
 	}
 	most, first, last := p.maxEnded()
@@ -331,7 +340,7 @@ func TestAPoolBornInOneSecondIsEndedOverTheHourAtTheCap(t *testing.T) {
 	}
 	capPerMinute := hibExpireCap(h)
 	if total != h {
-		t.Fatalf("%d of the %d born together were ended by 8 h 10 min", total, h)
+		t.Fatalf("%d of the %d born together were ended 10 minutes after the last limit", total, h)
 	}
 	spread := last - first
 	t.Logf("240 machines born together: endings from minute %d to %d (%d min), at most %d a minute (cap %d); asleep never below %d (floor %d); fresh asleep never below %d",
@@ -349,7 +358,7 @@ func TestAPoolBornInOneSecondIsEndedOverTheHourAtTheCap(t *testing.T) {
 		t.Fatalf("the pool is %d after the refill, want %d", got, h)
 	}
 	if first < 10 {
-		t.Fatalf("first ending at minute %d from 6 h 50 min: before 7 h", first)
+		t.Fatalf("first ending at minute %d, 10 minutes before the first limit: too early", first)
 	}
 }
 
@@ -459,7 +468,9 @@ func TestDrawResumesTheCurrentReleaseFirstAndAnOldOneWhenNoCurrentIsAsleep(t *te
 // snapshot and the metrics are what they were. (TestWithNoHibernatedPoolASetIsWhatItWas covers the requests.)
 func TestWithNoHibernatedPoolNoMachineIsEndedForAgeAndNothingIsPublished(t *testing.T) {
 	now := ageT0.Add(30 * time.Hour)
-	st := agedSet(0, now, asleepAged("i-0ancient", now, 40*time.Hour))
+	ancient := asleepAged("i-0ancient", now, 40*time.Hour)
+	ancient.Launched = now.Add(-time.Minute) // only its birth is old: the age bound is what is under test
+	st := agedSet(0, now, ancient)
 	st.pins = func(string, string) (string, string) { panic("a set that keeps no pool read its release pins") }
 	st.Plan(now)
 	end, _ := st.Reconcile(now, bounds)
@@ -602,17 +613,17 @@ func TestASleeperPastAShortenedMaxAgeIsExpiredAsleepAndNeverResumed(t *testing.T
 	}
 }
 
-// A limit is an hour long and ends at max_age_hours when that is under 8 h (half of it under 2 h); at 8 h or more, or with
-// none known, it is [7 h, 8 h) as before.
+// A limit is an hour long and ends hibResumeMargin under max_age_hours, and no later than 8 h; with none known it is 8 h's.
 func TestAHibernatedMachinesLimitIsClampedToMaxAgeHours(t *testing.T) {
 	for _, tc := range []struct {
 		ceiling, lo, hi time.Duration
 	}{
-		{4 * time.Hour, 3 * time.Hour, 4 * time.Hour},
-		{90 * time.Minute, 45 * time.Minute, 90 * time.Minute},
-		{8 * time.Hour, hibMinAge, hibMaxAge},
-		{20 * time.Hour, hibMinAge, hibMaxAge},
-		{0, hibMinAge, hibMaxAge},
+		{4 * time.Hour, 2*time.Hour + 44*time.Minute + 30*time.Second, 3*time.Hour + 44*time.Minute + 30*time.Second},
+		{90 * time.Minute, 37*time.Minute + 15*time.Second, time.Hour + 14*time.Minute + 30*time.Second}, // half of its end is under the hour
+		{20 * time.Minute, 5 * time.Minute, 10 * time.Minute},                                            // too short for the margin: its half, and half of that
+		{8 * time.Hour, 6*time.Hour + 44*time.Minute + 30*time.Second, 7*time.Hour + 44*time.Minute + 30*time.Second},
+		{20 * time.Hour, 7 * time.Hour, 8 * time.Hour},
+		{0, 6*time.Hour + 44*time.Minute + 30*time.Second, 7*time.Hour + 44*time.Minute + 30*time.Second},
 	} {
 		lo, hi := time.Duration(1<<62), time.Duration(0)
 		for i := range 240 {
@@ -621,7 +632,7 @@ func TestAHibernatedMachinesLimitIsClampedToMaxAgeHours(t *testing.T) {
 			if l < tc.lo || l >= tc.hi {
 				t.Fatalf("ceiling %v: %s limit %v, want within [%v, %v)", tc.ceiling, id, l, tc.lo, tc.hi)
 			}
-			if tc.lo == hibMinAge && l != hibLimit(id) {
+			if (tc.ceiling == 8*time.Hour || tc.ceiling == 0) && l != hibLimit(id) {
 				t.Fatalf("ceiling %v: %s limit %v, want hibLimit's %v", tc.ceiling, id, l, hibLimit(id))
 			}
 			lo, hi = min(lo, l), max(hi, l)
@@ -629,5 +640,37 @@ func TestAHibernatedMachinesLimitIsClampedToMaxAgeHours(t *testing.T) {
 		if span := tc.hi - tc.lo; hi-lo < span*9/10 {
 			t.Fatalf("ceiling %v: 240 limits span %v, want most of the %v", tc.ceiling, hi-lo, span)
 		}
+	}
+}
+
+// How many machines on an old release may end now: none while the breaker is open or the pool is unproven (no machine has
+// slept since the breaker last opened), the probe until a machine of the current release sleeps, then no limit but the cap.
+func TestHowManyOldReleaseSleepersMayEndNow(t *testing.T) {
+	now := ageT0.Add(30 * time.Hour)
+	var listed []*Machine
+	for i := range 30 {
+		m := asleepAged(fmt.Sprintf("i-0old%02d", i), now, time.Hour)
+		m.Image = "ami-old"
+		listed = append(listed, m)
+	}
+	build := func() *DispatchSet { return agedSet(30, now, slices.Clone(listed)...) }
+	if st := build(); st.staleRoom(now) != hibProbe {
+		t.Fatalf("a proven pool with no machine of the new release alive may end %d, want the probe %d", st.staleRoom(now), hibProbe)
+	}
+	st := build()
+	st.breakerUntil = now.Add(time.Minute)
+	if st.staleRoom(now) != 0 {
+		t.Fatalf("with the breaker open %d may end, want 0", st.staleRoom(now))
+	}
+	st = build()
+	st.hibProven = false
+	if st.staleRoom(now) != 0 {
+		t.Fatalf("an unproven pool may end %d, want 0", st.staleRoom(now))
+	}
+	st = build()
+	fresh := asleepAged("i-0fresh", now, time.Minute)
+	st.Seen(sleepsAt, append(slices.Clone(listed), fresh), now, now)
+	if st.staleRoom(now) <= hibProbe {
+		t.Fatalf("with a machine of the new release asleep %d may end, want no limit but the cap", st.staleRoom(now))
 	}
 }

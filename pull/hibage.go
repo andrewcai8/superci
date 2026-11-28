@@ -16,7 +16,7 @@ import (
 
 // A hibernated machine holds what it had when it was hydrated: the checkout, the dependency caches and the pins of that
 // hour, and the agent and boot.sh of the release that launched it. The longer it sleeps, the more a job on it must fetch
-// again, and the longer an old agent serves after a release. So a machine asleep has a maximum age (hibMaxAge, 8 h), and
+// again, and the longer an old agent serves after a release. So a machine asleep has a maximum age (hibLimit, under 8 h), and
 // one asleep on an old release (an image, or a launch template version, the set no longer launches) is ended the same
 // way. An ended machine is refilled by BackDeficit as any pool machine is.
 //
@@ -24,36 +24,54 @@ import (
 // sleep is not: its age is a reason to end it nowhere else, and a job holds it until it is over.
 
 const (
-	// hibMinAge and hibMaxAge bound a machine's limit: each has its own, between them (hibLimit). The pool fills all at once
-	// when it is turned on (240 machines in a burst for superci-4cpu), so one shared limit would end and refill every
-	// machine in one tick and leave the pool near empty while the refill boots. Spread over this hour, the endings come
-	// at about H/60 a minute.
-	hibMinAge = 7 * time.Hour
+	// hibMaxAge is the age no limit passes, however large max_age_hours is, and hibSpread the width of the window the limits
+	// fill (hibLimitWithin). The pool fills all at once when it is turned on (240 machines in a burst for superci-4cpu), so
+	// one shared limit would end and refill every machine in one tick and leave the pool near empty while the refill boots.
+	// Spread over this hour, the endings come at about H/60 a minute.
 	hibMaxAge = 8 * time.Hour
+	hibSpread = time.Hour
+	// hibIdleWait is the longest a resumed machine waits idle in the running pool: the agent's wait window (agent.py,
+	// Config.wait_window, 900 s), after which a machine with no job quits.
+	hibIdleWait = 15 * time.Minute
+	// hibResumeMargin is how far under max_age_hours a limit ends. Reconcile ends an idle machine "waited past its age" once
+	// its age passes max_age_hours, and a sleeper's age is its time since launch, so a machine resumed at its limit must
+	// still be inside max_age_hours after the resume (resumeLate: it asks /work within that or is ended) and its idle wait
+	// (hibIdleWait). At 8 h that is 7 h 44 m 30 s.
+	hibResumeMargin = resumeLate + hibIdleWait
+	// hibStartHold is how long a set that has just started ends no sleeper for its age or a release: the cap's window is in
+	// memory, so a restart would otherwise begin a fresh one, and a crash loop would end a cap's worth at each start.
+	hibStartHold = time.Minute
 	// hibWarmMinutes is how long a replacement takes to be asleep: a CreateFleet (seconds), boot and hydration (47 s in the
 	// lab), the hibernation (7 to 36 s) and the listing that shows it stopped. Two minutes is past all of them.
 	hibWarmMinutes = 2
 )
 
-// hibLimit is the age at which a machine asleep is too old: from a hash of its instance id, in [hibMinAge, hibMaxAge). The
-// same id has the same limit in every process and after a restart, and ids launched in one second do not share one.
+// hibLimit is the age at which a machine asleep is too old under max_age_hours 8: from a hash of its instance id, in
+// hibLimitBounds(8 h) = [6 h 44 m 30 s, 7 h 44 m 30 s). The same id has the same limit in every process and after a restart,
+// and ids launched in one second do not share one.
 func hibLimit(id string) time.Duration { return hibLimitWithin(id, hibMaxAge) }
 
-// hibLimitWithin is hibLimit under a ceiling, the listener's max_age_hours: the same hour (or half of a ceiling under 2 h)
-// of limits, moved down to end at the ceiling when it is below hibMaxAge. A machine resumed past max_age_hours is ended
-// idle by Reconcile ("waited past its age"), so no machine may sleep past it. A ceiling of 8 h or more, or none (0), is
-// hibLimit's [7 h, 8 h).
-func hibLimitWithin(id string, ceiling time.Duration) time.Duration {
-	top := hibMaxAge
-	if ceiling > 0 {
-		top = min(top, ceiling)
+// hibLimitBounds is the window a machine's limit falls in under a ceiling, the listener's max_age_hours (0 is 8 h): an hour
+// (hibSpread) ending hibResumeMargin under the ceiling, and no later than hibMaxAge. A ceiling of 8 h gives [6 h 44 m 30 s,
+// 7 h 44 m 30 s), one of 4 h [2 h 44 m 30 s, 3 h 44 m 30 s), one of 20 h [7 h, 8 h). A ceiling too short for the margin ends
+// at its half, and the window is at most half of its end.
+func hibLimitBounds(ceiling time.Duration) (lo, hi time.Duration) {
+	if ceiling <= 0 {
+		ceiling = hibMaxAge
 	}
-	span := min(hibMaxAge-hibMinAge, top/2)
-	if span <= 0 {
-		return top
+	hi = min(hibMaxAge, max(ceiling-hibResumeMargin, ceiling/2))
+	return hi - min(hibSpread, hi/2), hi
+}
+
+// hibLimitWithin is a machine's limit under a ceiling (hibLimitBounds). A machine resumed within its limit is not ended idle
+// by Reconcile before it has waited its window, so no machine is resumed so late that the bound would end it at once.
+func hibLimitWithin(id string, ceiling time.Duration) time.Duration {
+	lo, hi := hibLimitBounds(ceiling)
+	if hi <= lo {
+		return hi
 	}
 	sum := sha256.Sum256([]byte("superci-pull-hib-age/" + id))
-	return top - span + time.Duration(binary.BigEndian.Uint64(sum[:8])%uint64(span))
+	return lo + time.Duration(binary.BigEndian.Uint64(sum[:8])%uint64(hi-lo))
 }
 
 // SetMaxAge gives the set the listener's max_age_hours, read each time a limit is computed so a config reload applies.
@@ -174,27 +192,56 @@ func (st *DispatchSet) staleRelease(m *dmachine) string {
 	return ""
 }
 
+// hibCand is a machine asleep Draw may resume, with its state assessed once (an assessment hashes its id and reads the
+// listener's config, so it is not made again at every comparison of the sort).
+type hibCand struct {
+	m     *dmachine
+	state hibState
+}
+
 // drawOrder is the order Draw resumes machines in: one on the release the set launches now before an old one, then the
 // oldest first. A machine on an old release is still a working machine, as every machine of the set was before the
 // release, so it serves a job when no fresh one is asleep; the cap ends it soon enough, and ordering it last keeps a
 // release from emptying the pool the jobs draw on.
-func drawOrder(st *DispatchSet, now time.Time) func(a, b *dmachine) int {
-	return func(a, b *dmachine) int {
-		if x, y := st.sleptTooLong(a, now), st.sleptTooLong(b, now); x != y {
-			return int(x) - int(y)
-		}
-		if c := a.born().Compare(b.born()); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
+func drawOrder(a, b hibCand) int {
+	return cmp.Or(cmp.Compare(a.state, b.state), a.m.born().Compare(b.m.born()), strings.Compare(a.m.ID, b.m.ID))
+}
+
+// staleRoom is how many machines on an old release may be ended now, before the cap. A release whose machines cannot
+// hibernate must not drain the pool that works, so the pool is only turned over as the new release proves itself:
+//   - none while the breaker is open, or no machine of the pool has gone to sleep since it last opened (hibProven): the
+//     refill that would replace them is held or limited to a probe;
+//   - until a machine of the current release is asleep, no more than hibProbe of them are alive in the pool or on their way,
+//     counting the slots left open for them, which is the probe a new release is given;
+//   - then the cap alone.
+//
+// A machine past its age is not held by any of this. The caller holds the lock.
+func (st *DispatchSet) staleRoom(now time.Time) int {
+	if now.Before(st.breakerUntil) || !st.hibProven {
+		return 0
 	}
+	alive := 0
+	for _, k := range st.backReserved {
+		alive += k // launched for the pool, not yet seen: of the current release
+	}
+	for _, m := range st.machines {
+		if m.back && m.phase != mEnding && st.staleRelease(m) == "" {
+			if m.phase == mHibernated {
+				return len(st.machines)
+			}
+			alive++
+		}
+	}
+	// The slots an ending opens are the probe too, until the refill takes them: two endings in one tick are not one slot.
+	return max(0, hibProbe-alive-max(0, st.backTarget()-st.backLive()))
 }
 
 // expireAsleep ends the machines asleep that are past their age or on an old release, at most hibExpireCap in any minute
-// of this set: the most overdue first, those past their age before those on an old release. The rest wait for the next
-// tick, asleep, and Draw leaves a past-age one alone meanwhile. The caller holds the lock.
+// of this set: the most overdue first, those past their age before those on an old release (as far as staleRoom lets).
+// The rest wait for the next tick, asleep, and Draw leaves a past-age one alone meanwhile. A set ends none in its first
+// minute (hibStartHold). The caller holds the lock.
 func (st *DispatchSet) expireAsleep(now time.Time) {
-	if !st.ready() {
+	if !st.ready() || now.Sub(st.started) < hibStartHold {
 		return
 	}
 	type due struct {
@@ -217,11 +264,25 @@ func (st *DispatchSet) expireAsleep(now time.Time) {
 		return
 	}
 	st.endedAt = slices.DeleteFunc(st.endedAt, func(at time.Time) bool { return now.Sub(at) >= time.Minute })
-	room := min(max(0, hibExpireCap(st.hibernated)-len(st.endedAt)), len(over))
+	room := max(0, hibExpireCap(st.hibernated)-len(st.endedAt))
 	slices.SortFunc(over, func(a, b due) int {
 		return cmp.Or(cmp.Compare(b.state, a.state), cmp.Compare(b.over, a.over), strings.Compare(a.m.ID, b.m.ID))
 	})
-	for _, d := range over[:room] {
+	staleLeft := 0
+	if slices.ContainsFunc(over, func(d due) bool { return d.state == hibStale }) {
+		staleLeft = st.staleRoom(now)
+	}
+	for _, d := range over {
+		if room <= 0 {
+			break
+		}
+		if d.state == hibStale {
+			if staleLeft <= 0 {
+				continue
+			}
+			staleLeft--
+		}
+		room--
 		st.endedAt = append(st.endedAt, now)
 		if d.state == hibPastAge {
 			st.counts.ExpiredAge++

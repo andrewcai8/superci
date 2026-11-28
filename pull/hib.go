@@ -627,17 +627,20 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	if n -= st.owed; n <= 0 {
 		return nil
 	}
-	var sleeping []*dmachine
+	var sleeping []hibCand
 	for _, m := range st.machines {
 		// One past its age is never resumed, even while the ending cap keeps it a minute more (hibage.go): its ending is
 		// expireAsleep's alone, so the age bound is one rule with one reason, one count and one cap.
-		if m.back && m.phase == mHibernated && st.sleptTooLong(m, now) != hibPastAge {
-			sleeping = append(sleeping, m)
+		if m.back && m.phase == mHibernated {
+			if s := st.sleptTooLong(m, now); s != hibPastAge {
+				sleeping = append(sleeping, hibCand{m, s})
+			}
 		}
 	}
-	slices.SortFunc(sleeping, drawOrder(st, now))
+	slices.SortFunc(sleeping, drawOrder)
 	var out []*Machine
-	for _, m := range sleeping[:min(n, len(sleeping))] {
+	for _, c := range sleeping[:min(n, len(sleeping))] {
+		m := c.m
 		m.back, m.phase, m.since, m.resumed = false, mResuming, now, now
 		out = append(out, m.Machine)
 	}

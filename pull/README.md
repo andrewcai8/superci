@@ -590,12 +590,17 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
 - **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, is ended ("it slept past its maximum
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'
   `BlockDeviceMappings`), which a stop and a start do not move, so it is the first launch's whether this process launched
-  the machine or adopted it after a restart. Each machine's limit is its own, between 7 h and 8 h, from a hash of its
-  instance id, so a pool filled at once does not end at once. With `max_age_hours` below 8 the hour moves down to end at it
-  (a machine resumed past it would be ended idle), so none sleeps past it. At most H/30 machines of a set end a minute (at least 1).
+  the machine or adopted it after a restart. Each machine's limit is its own, from a hash of its instance id, in an hour that
+  ends 15 m 30 s under `max_age_hours` (the resume's 30 s and the agent's 900 s wait window: a machine resumed within its limit
+  is not ended idle by `Reconcile`'s `waited past its age` before it has waited that long), and no later than 8 h. With
+  `max_age_hours` 8 that is [6 h 44 m 30 s, 7 h 44 m 30 s), so a pool filled at once does not end at once. At most H/30
+  machines of a set end a minute (at least 1), and none in a set's first minute (the window is in memory).
   Only a machine asleep ends this way, never one awake or going to sleep, and `Draw` never resumes one past its age. A
   machine on an image other than the region's pin, or a launch template version older than the set's, is ended the same
   way, so a release takes the pool over in about 30 minutes; until it is ended it is still resumed, after the fresh ones.
+  A release that cannot hibernate does not drain the pool: until a machine of it is asleep at most 3 old machines are ended
+  for it (the probe, counting the slots left open), and none while the breaker is open or the pool is unproven. Machines
+  past their age end regardless.
   Metrics: `HibernatedExpired`, with `HibernatedExpiredAge` and `HibernatedExpiredImage`. The admin snapshot's `expiring`
   is the machines asleep that wait for the cap.
 - **Limits.** A machine asleep also ends past its life, but the age above comes first.
