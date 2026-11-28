@@ -10,8 +10,9 @@ import (
 
 // A size in the override replaces its built-in entry whole, so an override that only means to make a size a dispatch
 // size must repeat the rest of the entry as it is: a stale copy would undo a later change to the built-in size (#53's
-// on-demand fallback and #56's gp3 settings were nearly undone that way, Nov 27). The dispatch-only fields (dispatch, and
-// hibernated, which a size may set only when it dispatches) are the override's own and are left out of the comparison.
+// on-demand fallback and #56's gp3 settings were nearly undone that way, Nov 27). The dispatch-only fields (dispatch;
+// hibernated, which a size may set only when it dispatches; and hibernated_types, which a size may set only when it keeps a
+// hibernated pool) are the override's own and are left out of the comparison.
 func TestTheOverridesSizesAreTheirBuiltInEntriesPlusDispatch(t *testing.T) {
 	read := func(path string) map[string]map[string]any {
 		raw, err := os.ReadFile(path)
@@ -30,7 +31,7 @@ func TestTheOverridesSizesAreTheirBuiltInEntriesPlusDispatch(t *testing.T) {
 	for name, entry := range override {
 		rest := map[string]any{}
 		for k, v := range entry {
-			if k != "dispatch" && k != "hibernated" {
+			if k != "dispatch" && k != "hibernated" && k != "hibernated_types" {
 				rest[k] = v
 			}
 		}
