@@ -3785,7 +3785,7 @@ class PerShardWall(unittest.TestCase):
         self.assertIn("wall (per shard)", rows)
         self.assertNotIn("wall p50", rows)
         self.assertNotIn("wall p90", rows)
-        self.assertIn("wall (per shard)", G.ROLLBACK_ROWS)
+        self.assertNotIn("wall (per shard)", G.ROLLBACK_ROWS, "report-only in a split: queue + wall is the rollback row")
         self.assertEqual(want(rows, "wall (per shard)").status, G.PASS, want(rows, "wall (per shard)"))
         self.assertIn("over 10 shards", want(rows, "wall (per shard)").value)
 
@@ -3799,7 +3799,7 @@ class PerShardWall(unittest.TestCase):
     def test_slower_beyond_the_margin_in_every_shard_fails_and_rolls_back(self):
         rows, reasons = verdict_of(*self.halves(1.20))
         self.assertEqual(want(rows, "wall (per shard)").status, G.FAIL, want(rows, "wall (per shard)"))
-        self.assertEqual([r.split(":")[0] for r in reasons], ["wall (per shard)", "wall tail (per shard)"], "+20% everywhere is a slower tail too: " + str(reasons))
+        self.assertEqual([r.split(":")[0] for r in reasons], ["queue + wall (per shard)", "queue + wall tail (per shard)"], "+20% everywhere is a slower queue + wall, median and tail; the wall rows only report: " + str(reasons))
 
     def test_slower_but_inside_the_margin_is_not_a_failure(self):
         rows, reasons = verdict_of(*self.halves(1.04))
@@ -3816,7 +3816,7 @@ class PerShardWall(unittest.TestCase):
         self.assertEqual(r.status, G.FAIL, r)
         self.assertIn("slower than chance allows on 4cpu", r.note)
         self.assertNotIn("8cpu (", r.note)
-        self.assertEqual([x.split(":")[0] for x in reasons], ["wall (per shard)", "wall tail (per shard)"], "the slower size's tail is over its margin too: " + str(reasons))
+        self.assertEqual([x.split(":")[0] for x in reasons], ["queue + wall (per shard)", "queue + wall tail (per shard)"], "the slower size's queue + wall, median and tail, are over their margins: " + str(reasons))
 
     def test_a_size_with_too_few_shards_is_not_judged_but_the_others_are(self):
         s = split_obs([shard_job(1000 + r, i + 1, 4, "superci", 300.0) for r in range(SHARD_RUNS) for i in range(3)]
@@ -3872,11 +3872,11 @@ class PerShardWall(unittest.TestCase):
         self.assertEqual(r.status, G.NOISE, r)
 
     def test_the_verdict_counts_the_shard_row_from_its_minimum_runs_and_the_ceiling_row_from_twenty(self):
-        fail = lambda n: [G.Row("n (superci runs)", str(n), ">= 5", G.PASS), G.Row("wall (per shard)", "x", "y", G.FAIL), G.Row("wall p90 (ceiling)", "x", "y", G.FAIL)]
+        fail = lambda n: [G.Row("n (superci runs)", str(n), ">= 5", G.PASS), G.Row("wall (per shard)", "x", "y", G.FAIL), G.Row("queue + wall (per shard)", "x", "y", G.FAIL), G.Row("wall p90 (ceiling)", "x", "y", G.FAIL)]
         self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(SHARD_RUNS - 1), {})], [])
-        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(SHARD_RUNS), {})], ["wall (per shard)"])
-        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(20), {})], ["wall (per shard)", "wall p90 (ceiling)"])
-        noted = [G.Row("n (superci runs)", "9", ">= 5", G.PASS), G.Row("wall (per shard)", "x", "y", G.FAIL, "no Blacksmith runs enough to compare yet: 3, under 5")]
+        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(SHARD_RUNS), {})], ["queue + wall (per shard)"], "the wall row's FAIL is report-only")
+        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(20), {})], ["queue + wall (per shard)", "wall p90 (ceiling)"])
+        noted = [G.Row("n (superci runs)", "9", ">= 5", G.PASS), G.Row("queue + wall (per shard)", "x", "y", G.FAIL, "no Blacksmith runs enough to compare yet: 3, under 5")]
         self.assertEqual(G.canary_verdict(noted, {}), [])
 
     def test_the_ceiling_still_judges_superci_s_wall_p90_on_its_own(self):
@@ -3906,7 +3906,7 @@ class FalseRollbackAndPower(unittest.TestCase):
         rolled = sorted(s for s, reasons in got.items() if reasons)
         self.assertLessEqual(len(rolled) / len(self.SEEDS), 0.02, f"{len(rolled)} of {len(self.SEEDS)} seeds rolled back: {rolled[:10]} {got[rolled[0]] if rolled else ''}")
 
-    def test_a_twenty_percent_regression_on_the_same_shards_rolls_back_on_the_shard_row_within_twenty_runs(self):
+    def test_a_twenty_percent_regression_on_the_same_shards_rolls_back_on_the_queue_plus_wall_row_within_twenty_runs(self):
         for seed in range(20):
             S, B = simulated_halves(seed, 20, regression=1.20)
             first = None
@@ -3917,7 +3917,7 @@ class FalseRollbackAndPower(unittest.TestCase):
                     first = n
                     break
             self.assertIsNotNone(first, f"seed {seed}: no rollback by 20 runs a side")
-            self.assertTrue(reasons[0].startswith("wall (per shard)"), (seed, reasons))
+            self.assertTrue(reasons[0].startswith("queue + wall"), "the first row to roll it back is the median or the tail of queue + wall, never a wall row: " + str((seed, reasons)))
 
     def test_the_old_pooled_p50_row_failed_most_of_those_same_halves(self):
         over = 0
@@ -3944,13 +3944,16 @@ class TailPerShard(unittest.TestCase):
         return split_obs(s), split_obs(b)
 
     def test_a_split_has_a_tail_row_that_rolls_back_and_a_job_that_is_not_split_has_none(self):
-        self.assertIn("wall tail (per shard)", G.ROLLBACK_ROWS)
+        self.assertIn("queue + wall tail (per shard)", G.ROLLBACK_ROWS)
+        self.assertNotIn("wall tail (per shard)", G.ROLLBACK_ROWS, "report-only in a split")
         S, B = self.halves(0)
         rows, reasons = verdict_of(S, B)
-        r = want(rows, "wall tail (per shard)")
-        self.assertEqual((r.status, reasons), (G.PASS, []), r)
-        self.assertIn("8cpu 1.000x over 10", r.value)
-        self.assertNotIn("wall tail (per shard)", rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10)), "a job that is not split keeps wall p90 and has no tail row")
+        for name in ("wall tail (per shard)", "queue + wall tail (per shard)"):
+            r = want(rows, name)
+            self.assertEqual((r.status, reasons), (G.PASS, []), r)
+            self.assertIn("8cpu 1.000x over 10", r.value)
+        for name in ("wall tail (per shard)", "queue + wall tail (per shard)"):
+            self.assertNotIn(name, rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10)), "a job that is not split keeps wall p90 and has no tail row")
 
     def test_two_cold_legs_of_ten_in_every_shard_fail_the_tail_and_leave_the_median_row_passing(self):
         rows, reasons = verdict_of(*self.halves(2))
@@ -3958,7 +3961,10 @@ class TailPerShard(unittest.TestCase):
         r = want(rows, "wall tail (per shard)")
         self.assertEqual(r.status, G.FAIL, r)
         self.assertIn("slower than chance allows on 8cpu (1.500x", r.note)
-        self.assertEqual([x.split(":")[0] for x in reasons], ["wall tail (per shard)"], reasons)
+        self.assertIn("report-only in a split", r.note, "the wall tail row reports")
+        self.assertEqual(want(rows, "queue + wall (per shard)").status, G.PASS, "every shard's median queue + wall is where it was")
+        self.assertEqual(want(rows, "queue + wall tail (per shard)").status, G.FAIL)
+        self.assertEqual([x.split(":")[0] for x in reasons], ["queue + wall tail (per shard)"], reasons)
         self.assertRegex(r.detail[1], r"= 1\.500x$")
 
     def test_one_cold_leg_of_ten_is_not_a_tail(self):
@@ -4004,9 +4010,9 @@ class TailPerShard(unittest.TestCase):
         self.assertEqual(want(rows, "wall (per shard)").status, G.PASS)
 
     def test_the_verdict_counts_the_tail_row_from_the_shard_row_s_minimum_runs(self):
-        fail = lambda n: [G.Row("n (superci runs)", str(n), ">= 5", G.PASS), G.Row("wall tail (per shard)", "x", "y", G.FAIL)]
+        fail = lambda n: [G.Row("n (superci runs)", str(n), ">= 5", G.PASS), G.Row("queue + wall (per shard)", "x", "y", G.PASS), G.Row("queue + wall tail (per shard)", "x", "y", G.FAIL)]
         self.assertEqual(G.canary_verdict(fail(SHARD_RUNS - 1), {}), [])
-        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(SHARD_RUNS), {})], ["wall tail (per shard)"])
+        self.assertEqual([r.split(":")[0] for r in G.canary_verdict(fail(SHARD_RUNS), {})], ["queue + wall tail (per shard)"])
 
     def test_the_halves_with_no_wall_at_all_fail_the_tail_row_as_they_fail_the_shard_row(self):
         rows = rows_by_name(G.evaluate_job([], [], 165.0, [0.5] * 10, split=True))
@@ -4035,7 +4041,7 @@ class TailFalseRollbackAndPower(unittest.TestCase):
             failed_median += want(rows, "wall (per shard)").status == G.FAIL
             if reasons:
                 rolled += 1
-                self.assertTrue(all(r.startswith("wall tail (per shard)") for r in reasons), reasons)
+                self.assertTrue(all(r.startswith("queue + wall tail (per shard)") for r in reasons), reasons)
         self.assertEqual(failed_median, 0, "a tail leaves the median row where it was")
         self.assertGreaterEqual(rolled / len(seeds), 0.80, f"{rolled} of {len(seeds)} seeds rolled back at 24 runs a half")
 
@@ -4051,7 +4057,7 @@ class TailFalseRollbackAndPower(unittest.TestCase):
             self.assertEqual(r.status, G.FAIL, (seed, r))
             self.assertIn("on 4cpu (", r.note)
             self.assertNotIn("8cpu (", r.note, "the clean size is not named")
-            self.assertEqual([x.split(":")[0] for x in reasons], ["wall tail (per shard)"], (seed, reasons))
+            self.assertEqual([x.split(":")[0] for x in reasons], ["queue + wall tail (per shard)"], (seed, reasons))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -4180,7 +4186,7 @@ class RealWindowOfNov28(unittest.TestCase):
     def test_most_of_the_shards_are_paired_and_the_detail_names_the_worst(self):
         code, out = self.replay()
         detail = [l.strip() for l in out.splitlines() if l.strip().startswith("unit-tests (") and "/ Blacksmith" in l]
-        self.assertEqual(len(detail), 10, out)
+        self.assertEqual(len(detail), 20, "the median row's ten worst shards and the queue + wall row's ten (the tail row had no shard with legs enough)")
         self.assertRegex(detail[0], r"unit-tests \(25, 8\):.* = 1\.9\d\dx$")
 
 
@@ -4242,6 +4248,7 @@ class RecordsWallNotGitHubs(unittest.TestCase):
 # Ramp readiness (RAMP_ROW): unit-tests@50 goes to full only when each machine size on superci's half has been judged, on the median and on the tail, and not
 # failed either. The row is report-only: it is in no ROLLBACK_ROWS, and a split's canary line carries it.
 RAMP = "ramp readiness"
+E2E, E2E_TAIL = "queue + wall (per shard)", "queue + wall tail (per shard)"
 
 
 def slowed(S, cpus, factor):
@@ -4267,10 +4274,10 @@ class RampReadiness(unittest.TestCase):
 
     def test_both_sizes_judged_and_passing_on_both_rows_are_ready(self):
         rows = self.rows(*simulated_halves(3, 24))
-        self.assertEqual((rows[G.SHARD_ROW].status, rows[G.TAIL_ROW].status), (G.PASS, G.PASS), "the window itself passes both rows")
+        self.assertEqual((rows[E2E].status, rows[E2E_TAIL].status), (G.PASS, G.PASS), "the window itself passes both rows")
         r = want(rows, RAMP)
         self.assertEqual((r.status, r.note), (G.PASS, ""))
-        self.assertEqual(r.value, "4cpu: median PASS, tail PASS; 8cpu: median PASS, tail PASS")
+        self.assertEqual(r.value, "4cpu: queue + wall PASS, queue + wall tail PASS; 8cpu: queue + wall PASS, queue + wall tail PASS")
 
     def test_the_row_is_report_only(self):
         self.assertNotIn(RAMP, G.ROLLBACK_ROWS)
@@ -4283,12 +4290,12 @@ class RampReadiness(unittest.TestCase):
         S, B = simulated_halves(3, 24)
         B = thin_tail(B, 4, keep={1, 2, 3})
         rows = self.rows(S, B)
-        self.assertEqual(rows[G.TAIL_ROW].status, G.PASS, "the tail row judges 8cpu and does not fail 4cpu: it is not judged")
-        self.assertEqual(rows[G.SHARD_ROW].status, G.PASS)
+        self.assertEqual(rows[E2E_TAIL].status, G.PASS, "the tail row judges 8cpu and does not fail 4cpu: it is not judged")
+        self.assertEqual(rows[E2E].status, G.PASS)
         r = want(rows, RAMP)
         self.assertEqual(r.status, G.NOISE)
-        self.assertEqual(r.note, f"not ready: 4cpu tail not judged (3 of {G.MIN_PAIRED_SHARDS} shards with {G.MIN_TAIL_LEGS} legs a half); 8cpu ready")
-        self.assertEqual(r.value, "4cpu: median PASS, tail not judged; 8cpu: median PASS, tail PASS")
+        self.assertEqual(r.note, f"not ready: 4cpu queue + wall tail not judged (3 of {G.MIN_PAIRED_SHARDS} shards with {G.MIN_TAIL_LEGS} legs a half); 8cpu ready")
+        self.assertEqual(r.value, "4cpu: queue + wall PASS, queue + wall tail not judged; 8cpu: queue + wall PASS, queue + wall tail PASS")
         self.assertEqual(G.canary_verdict(list(rows.values()), {}), [], "no rollback")
 
     def test_the_canary_line_says_ready_or_not_ready(self):
@@ -4299,29 +4306,38 @@ class RampReadiness(unittest.TestCase):
         self.assertEqual(line, "canary unit-tests@50: KEEP   [ramp: ready]")
         thin = self.rows(S, thin_tail(B, 4, keep={1, 2, 3}))
         line = G.canary_line("unit-tests", 50, [], [], [], list(thin.values()))
-        self.assertEqual(line, f"canary unit-tests@50: KEEP   [ramp: not ready: 4cpu tail not judged (3 of {G.MIN_PAIRED_SHARDS} shards with {G.MIN_TAIL_LEGS} legs a half); 8cpu ready]")
+        self.assertEqual(line, f"canary unit-tests@50: KEEP   [ramp: not ready: 4cpu queue + wall tail not judged (3 of {G.MIN_PAIRED_SHARDS} shards with {G.MIN_TAIL_LEGS} legs a half); 8cpu ready]")
         self.assertRegex(line, r"^canary ", "canary.sh's grep")
         self.assertEqual(G.canary_line("unit-tests", 50, ["x"], ["a"], ["b"], list(ready.values())),
                          "canary unit-tests@50: ROLL BACK (x)   [paging, no rollback: ['a']]   [split, no rollback: b]   [ramp: ready]")
 
-    def test_a_size_that_fails_the_median_row_is_named_and_the_canary_still_rolls_back_through_it(self):
+    def test_a_size_that_fails_the_queue_plus_wall_row_is_named_and_the_canary_still_rolls_back_through_it(self):
         S, B = simulated_halves(3, 24)
         rows = self.rows(slowed(S, 4, 1.3), B)
-        self.assertEqual(rows[G.SHARD_ROW].status, G.FAIL)
+        self.assertEqual((rows[E2E].status, rows[G.SHARD_ROW].status), (G.FAIL, G.FAIL))
         r = want(rows, RAMP)
         self.assertEqual(r.status, G.NOISE)
-        self.assertRegex(r.note, r"^not ready: 4cpu median FAIL")
+        self.assertRegex(r.note, r"^not ready: 4cpu queue \+ wall FAIL")
         self.assertIn("8cpu ready", r.note)
-        self.assertRegex(r.value, r"^4cpu: median FAIL, tail \w+.*; 8cpu: median PASS, tail PASS$")
+        self.assertRegex(r.value, r"^4cpu: queue \+ wall FAIL, queue \+ wall tail \w+.*; 8cpu: queue \+ wall PASS, queue \+ wall tail PASS$")
         reasons = G.canary_verdict(list(rows.values()), {})
-        self.assertTrue(any(x.startswith(G.SHARD_ROW) for x in reasons), reasons)
+        self.assertTrue(any(x.startswith(E2E) for x in reasons), reasons)
+        self.assertFalse(any(x.startswith(G.SHARD_ROW) for x in reasons), "the wall row reports")
         self.assertFalse(any(RAMP in x for x in reasons))
+
+    def test_a_size_that_fails_only_the_report_only_wall_rows_is_still_ready(self):
+        # superci's wall +8% on every leg, its queue 2 s shorter than Blacksmith's... 60 s legs: 1.08 x 60 = 64.8 s against 60: the wall row's 5% margin is passed
+        # over, the queue + wall row's 10% is not
+        S, B = simulated_halves(3, 24)
+        rows = self.rows(slowed(S, 4, 1.08), B)
+        self.assertEqual((rows[G.SHARD_ROW].status, rows[E2E].status), (G.FAIL, G.PASS), (rows[G.SHARD_ROW].value, rows[E2E].value))
+        self.assertEqual((want(rows, RAMP).status, want(rows, RAMP).note), (G.PASS, ""))
 
     def test_a_split_without_enough_runs_a_half_is_not_ready_on_either_row(self):
         rows = self.rows(*simulated_halves(3, 8))
         r = want(rows, RAMP)
         self.assertEqual(r.status, G.NOISE)
-        self.assertRegex(r.note, r"4cpu median not judged .*; 8cpu median not judged")
+        self.assertRegex(r.note, r"4cpu queue \+ wall not judged .*; 8cpu queue \+ wall not judged")
 
     def test_a_job_that_is_not_split_has_no_ramp_row_and_its_rows_are_as_they_were(self):
         S = [obs(60.0 + i % 3, run=i, fleet="superci") for i in range(12)]
@@ -4345,11 +4361,11 @@ class RampOnTheRealWindow(unittest.TestCase):
         self.assertEqual(code, G.KEEP, out)
         row = self.line(out, "  NOISE ramp readiness")
         self.assertTrue(row, out)
-        self.assertRegex(row, r"4cpu: median \w+.*8cpu: median", row)
-        self.assertRegex(row, r"not ready: .*(median|tail) not judged", row)
+        self.assertRegex(row, r"4cpu: queue \+ wall \w+.*8cpu: queue \+ wall", row)
+        self.assertRegex(row, r"not ready: .*queue \+ wall (tail )?not judged", row)
         canary = self.line(out, "canary ")
         self.assertTrue(canary.startswith("canary unit-tests@50: KEEP"), canary)
-        self.assertRegex(canary, r"\[ramp: not ready: .*(median|tail) not judged.*\]$")
+        self.assertRegex(canary, r"\[ramp: not ready: .*queue \+ wall (tail )?not judged.*\]$")
 
     def test_a_job_that_is_not_split_prints_no_ramp_row(self):
         runs = self.runs("superci", 6, 100) + self.runs("blacksmith", 6, 200)
@@ -4440,8 +4456,8 @@ class SizeRunFloor(unittest.TestCase):
         self.assertNotIn("(p ", row.value.split(", 8cpu")[0], "no p for a size that is not judged")
         ramp = want(rows, RAMP)
         self.assertEqual(ramp.status, G.NOISE, ramp.note)
-        self.assertIn("4cpu median not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half)", ramp.note)
-        self.assertRegex(ramp.value, r"^4cpu: median not judged, tail not judged; 8cpu: median PASS, tail ")
+        self.assertIn("4cpu queue + wall not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half)", ramp.note)
+        self.assertRegex(ramp.value, r"^4cpu: queue \+ wall not judged, queue \+ wall tail not judged; 8cpu: queue \+ wall PASS, queue \+ wall tail ")
         self.assertEqual(G.canary_verdict(list(rows.values()), {}), [], "no rollback")
 
     def test_the_readiness_row_names_the_short_size_and_how_many_runs_each_half_has_on_both_rows(self):
@@ -4449,14 +4465,14 @@ class SizeRunFloor(unittest.TestCase):
         # row both see 4cpu in 4 runs a half, and 8cpu (the 10 PR runs, 10 legs a shard) judged on both.
         S, B = (with_reruns(h) for h in size_mix_halves(0, 14, 4))
         rows = self.rows(S, B)
-        for name in (G.SHARD_ROW, G.TAIL_ROW):
+        for name in (G.SHARD_ROW, G.TAIL_ROW, E2E, E2E_TAIL):
             self.assertEqual(size_state(rows[name], "4cpu").short_runs, (4, 4, G.MIN_SHARD_RUNS), name)
             self.assertTrue(size_state(rows[name], "8cpu").judged, name)
         ramp = want(rows, RAMP)
         self.assertEqual(ramp.status, G.NOISE)
-        self.assertEqual(ramp.value, "4cpu: median not judged, tail not judged; 8cpu: median PASS, tail PASS")
-        self.assertEqual(ramp.note, "not ready: 4cpu median not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), "
-                                    "tail not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half); 8cpu ready")
+        self.assertEqual(ramp.value, "4cpu: queue + wall not judged, queue + wall tail not judged; 8cpu: queue + wall PASS, queue + wall tail PASS")
+        self.assertEqual(ramp.note, "not ready: 4cpu queue + wall not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), "
+                                    "queue + wall tail not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half); 8cpu ready")
 
     def test_the_tail_row_has_the_same_floor_and_is_noise_when_no_size_has_the_runs(self):
         S, B = (with_reruns(h) for h in size_mix_halves(0, 12, 4))
@@ -4534,6 +4550,429 @@ class SizeRunFloorMet(unittest.TestCase):
             wall, tail = G.shard_wall_row(S, B, 165.0), G.tail_row(S, B, 165.0)
             caught += wall.status == G.FAIL or tail.status == G.FAIL
         self.assertGreaterEqual(caught, 98, f"{caught} of 100")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A split's speed end to end (E2E_ROW). superci runs near-zero warm pools with a hibernated reserve that resumes in about 13 s: its queue alone reads worse than
+# Blacksmith's, and queue + wall is what a job waits for. The row judges the per-shard median of queue + wall, superci's over Blacksmith's, against 1 + 10%, with the
+# wall row's statistics; the two queue rows stay in the output and are report-only in a split.
+# ---------------------------------------------------------------------------------------------------------------------
+
+QUEUE_ROWS = ("queue wait p50", "queue wait p90")
+
+
+def e2e_halves(runs, s_queue, s_wall_factor, b_queue=1.0, wall=100.0, shards=10, cpus=4):
+    """(S, B): `shards` shards of one size, `runs` runs a half. Every leg of Blacksmith waits `b_queue` s and runs `wall` x the run's weight; superci's waits
+    `s_queue` s and runs `s_wall_factor` times Blacksmith's wall."""
+    s = [shard_job(1000 + r, i + 1, cpus, "superci", wall * s_wall_factor * rw(r), queue=s_queue) for r in range(runs) for i in range(shards)]
+    b = [shard_job(2000 + r, i + 1, cpus, "blacksmith", wall * rw(r), queue=b_queue) for r in range(runs) for i in range(shards)]
+    return split_obs(s), split_obs(b)
+
+
+def reasons_of(reasons):
+    return [r.split(":")[0] for r in reasons]
+
+
+class QueuePlusWall(unittest.TestCase):
+    def test_a_queue_13_s_slower_per_leg_with_a_wall_10_percent_faster_is_inside_the_margin_and_keeps(self):
+        S, B = e2e_halves(20, s_queue=14.0, s_wall_factor=0.9)  # 14 + 90 = 104 s against 1 + 100 = 101 s: 1.03x
+        rows, reasons = verdict_of(S, B)
+        self.assertEqual(reasons, [], "the queue rows alone no longer send a split back (on 3730a3c: `queue wait p50` and `queue wait p90`)")
+        r = want(rows, E2E)
+        self.assertEqual(r.status, G.PASS, r)
+        self.assertRegex(r.value, r"4cpu 1\.0[23]\dx over 10 \(")
+        self.assertEqual(want(rows, E2E_TAIL).status, G.PASS)
+        self.assertEqual((want(rows, G.SHARD_ROW).status, want(rows, G.TAIL_ROW).status), (G.PASS, G.PASS))
+        for name in QUEUE_ROWS:
+            self.assertEqual(want(rows, name).status, G.FAIL, f"{name} still reads and still fails: it is printed")
+            self.assertIn("report-only in a split, no rollback", want(rows, name).note)
+        self.assertNotIn("queue wait p90", "; ".join(reasons))
+        self.assertEqual(reasons, [], "the queue rows alone no longer send a split back")
+        rows_list = G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True)
+        self.assertEqual(G.canary_line("unit-tests", 50, G.canary_verdict(rows_list, {}), [], [], rows_list)[:27], "canary unit-tests@50: KEEP ")
+
+    def test_a_wall_8_percent_slower_per_shard_with_the_queue_within_2_s_is_inside_10_percent_end_to_end_and_keeps_with_the_wall_rows_reported(self):
+        # simulated_halves: superci's every wall x1.08, its queue 1.5 s against Blacksmith's 1 s: queue + wall is about 1.08x, inside the 10% margin; the wall row's own 5%
+        # margin is passed, in 11 of the first 20 windows at 24 runs a half (the five first of them are asserted): on 3730a3c each of those rolled back on `wall (per shard)`.
+        for seed in range(20):
+            S, B = simulated_halves(seed, 24, regression=1.08)
+            S = [dataclasses.replace(o, queue=1.5) for o in S]
+            rows, reasons = verdict_of(S, B)
+            self.assertEqual(reasons, [], (seed, reasons))
+            for name in (E2E, E2E_TAIL):
+                self.assertEqual(want(rows, name).status, G.PASS, (seed, name))
+            if seed in (0, 1, 3, 5, 7):
+                wall = want(rows, G.SHARD_ROW)
+                self.assertEqual(wall.status, G.FAIL, (seed, wall.value))
+                self.assertIn("report-only in a split, no rollback", wall.note)
+                rows_list = G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True)
+                self.assertTrue(G.canary_line("unit-tests", 50, G.canary_verdict(rows_list, {}), [], [], rows_list).startswith("canary unit-tests@50: KEEP"))
+        self.assertIn("report-only in a split", want(rows, G.TAIL_ROW).note)
+        self.assertNotIn(G.SHARD_ROW, G.ROLLBACK_ROWS)
+        self.assertNotIn(G.TAIL_ROW, G.ROLLBACK_ROWS)
+
+    def test_a_split_15_percent_slower_end_to_end_rolls_back(self):
+        for seed in range(20):
+            S, B = simulated_halves(seed, 30, regression=1.15)
+            S = [dataclasses.replace(o, queue=1.5) for o in S]
+            rows, reasons = verdict_of(S, B)
+            self.assertTrue(reasons and set(reasons_of(reasons)) <= {E2E, E2E_TAIL}, (seed, reasons, [(r.name, r.value) for r in rows.values() if r.name in (E2E, E2E_TAIL)]))
+        self.assertTrue(G.canary_line("unit-tests", 50, reasons, [], [], G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True)).startswith("canary unit-tests@50: ROLL BACK (queue + wall"))
+
+    def test_the_ceiling_and_failures_rows_still_roll_a_split_back_and_a_job_that_is_not_split_is_unchanged(self):
+        S, B = PerShardWall("test_a_split_has_one_wall_row_per_shard_and_no_pooled_wall_rows").halves(1.0, runs=20)
+        rows, reasons = verdict_of(S, B, ceiling=59.0)
+        self.assertEqual(reasons_of(reasons), ["wall p90 (ceiling)"])
+        for name in ("wall p50", "wall p90", "failures (superci)", "wall p90 (ceiling)"):
+            self.assertIn(name, G.ROLLBACK_ROWS)
+
+    def test_the_queue_rows_are_in_the_rollback_rows_of_a_job_that_is_not_split_and_the_new_row_only_of_a_split(self):
+        self.assertIn(E2E, G.ROLLBACK_ROWS)
+        self.assertEqual(G.QUEUE_ROWS, QUEUE_ROWS)
+        self.assertTrue(set(QUEUE_ROWS) <= set(G.ROLLBACK_ROWS), "a plain job still rolls back on its queue rows")
+        S, B = e2e_halves(20, s_queue=14.0, s_wall_factor=0.9)
+        rows = G.evaluate_job(S, B, 165.0, [0.5] * 10)  # not split: pooled rows, no new row
+        self.assertNotIn(E2E, [r.name for r in rows])
+        self.assertEqual(sorted(reasons_of(G.canary_verdict(rows, {}))), ["queue wait p50", "queue wait p90"])
+
+    def test_a_split_that_is_20_percent_slower_overall_fails_the_new_row_and_rolls_back_on_it_alone(self):
+        S, B = e2e_halves(20, s_queue=21.0, s_wall_factor=1.0)  # 21 + 100 = 121 s against 101 s: 1.20x, every wall the same
+        rows, reasons = verdict_of(S, B)
+        r = want(rows, E2E)
+        self.assertEqual(r.status, G.FAIL, r)
+        self.assertIn("superci's queue + wall is slower than chance allows on 4cpu", r.note)
+        self.assertEqual((want(rows, G.SHARD_ROW).status, want(rows, G.TAIL_ROW).status), (G.PASS, G.PASS), "the machine is as fast")
+        self.assertEqual(reasons_of(reasons), [E2E, E2E_TAIL], "the median and the tail of queue + wall are both 20% over: " + str(reasons))
+
+    def test_the_row_is_judged_from_the_run_floor_as_the_wall_row_is(self):
+        S, B = size_mix_halves(0, 12, 4, r4=1.0)
+        S = [dataclasses.replace(o, queue=o.queue + 30.0) if G.shard_size(o.name) == "4cpu" else o for o in S]  # 4cpu: +30 s on 100 s: 1.3x, but in 4 runs a half
+        rows = {r.name: r for r in G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True)}
+        row = want(rows, E2E)
+        self.assertFalse(size_state(row, "4cpu").judged, row.value)
+        self.assertEqual(size_state(row, "4cpu").short_runs, (4, 4, G.MIN_SHARD_RUNS))
+        self.assertTrue(size_state(row, "8cpu").judged, row.value)
+        self.assertEqual(row.status, G.PASS, "the judged size passes and the one short of runs cannot fail")
+        self.assertRegex(row.value, r"4cpu \d\.\d{3}x over 24 \(4 and 4 runs with 4cpu legs, under 10 a half: not judged\)")
+        self.assertEqual(G.canary_verdict(list(rows.values()), {}), [])
+
+    def test_a_size_with_the_floor_of_runs_is_judged_and_fails_and_one_run_under_it_is_not_judged(self):
+        for queue_runs, judged in ((G.MIN_SHARD_RUNS - 1, False), (G.MIN_SHARD_RUNS, True)):
+            S, B = size_mix_halves(0, 24, queue_runs)
+            S = [dataclasses.replace(o, queue=o.queue + 30.0) if G.shard_size(o.name) == "4cpu" else o for o in S]
+            row = G.e2e_row(S, B, 165.0)
+            self.assertEqual(size_state(row, "4cpu").judged, judged, f"{queue_runs} runs a half with 4cpu legs: {row.value}")
+            self.assertEqual(row.status, G.FAIL if judged else G.PASS, row.value)
+
+    def test_with_no_size_judged_the_row_is_noise_and_sends_nothing_back(self):
+        S, B = size_mix_halves(0, 12, 4)
+        S, B = ([o for o in h if not o.name.endswith(", 1)")] for h in (S, B))
+        row = G.e2e_row([dataclasses.replace(o, queue=o.queue + 60.0) for o in S], B, 165.0)
+        self.assertEqual(row.status, G.NOISE, row.value)
+        self.assertEqual(row.note, "not enough runs yet: no size has 10 runs a half with its legs (4cpu: 4 and 4, 8cpu: 8 and 8)")
+        self.assertEqual(G.canary_verdict([row], {}), [])
+
+    def test_a_run_whose_4cpu_legs_are_all_reruns_has_no_queue_wait_and_is_not_a_run_of_the_size_for_the_new_row(self):
+        # 24 runs a half with 10 queue copies each, so 4cpu has its 10 runs. Three of superci's copies are rerun attempts (queue None): the wall row still has their
+        # wall, so it has the 10 runs, and the queue + wall row has 7: it is not judged for 4cpu, and says so.
+        S, B = size_mix_halves(0, 24, 10)
+        queue = sorted({o.run_id for o in S if G.shard_size(o.name) == "4cpu"})
+        again = set(queue[:3])
+        S = [dataclasses.replace(o, attempt=2, queue=None) if o.run_id in again and G.shard_size(o.name) == "4cpu" else o for o in S]
+        self.assertTrue(size_state(G.shard_wall_row(S, B, 165.0), "4cpu").judged, "a rerun's wall is a wall")
+        row = G.e2e_row(S, B, 165.0)
+        self.assertFalse(size_state(row, "4cpu").judged, row.value)
+        self.assertEqual(size_state(row, "4cpu").short_runs, (7, 10, G.MIN_SHARD_RUNS))
+
+
+class QueuePlusWallSample(unittest.TestCase):
+    """What a leg contributes to the queue + wall row, and why."""
+
+    def one(self, **kw):
+        base = dict(job_id=1, run_id=1, sha="", branch="", fleet="superci", ok=True, queue=5.0, wall=60.0)
+        base.update(kw)
+        return G.Obs(**base)
+
+    def test_a_success_is_its_queue_plus_its_wall(self):
+        self.assertEqual(G.e2e_sample([self.one()], 200.0), [65.0])
+
+    def test_a_rerun_attempt_has_no_real_queue_wait_and_is_not_a_sample(self):
+        self.assertEqual(G.e2e_sample([self.one(attempt=2, queue=None)], 200.0), [], "wall alone would time a different span than every other sample")
+        self.assertEqual(G.wall_sample([self.one(attempt=2, queue=None)], 200.0), [60.0], "the wall row still counts it")
+
+    def test_a_job_cancelled_after_it_started_is_a_lower_bound_of_queue_plus_wall(self):
+        self.assertEqual(G.e2e_sample([self.one(ok=False, cancelled=True, wall=30.0)], 200.0), [35.0])
+
+    def test_a_job_cancelled_in_the_queue_has_no_end_to_end_time_and_is_not_a_sample(self):
+        gone = self.one(ok=False, cancelled=True, wall=None, queue=300.0)
+        self.assertEqual(G.e2e_sample([gone], 200.0), [])
+        self.assertEqual(G.queue_sample([gone]), [300.0], "the report-only queue rows still count it, as a lower bound")
+
+    def test_a_timed_out_job_is_raised_to_the_ceiling_after_its_queue_and_a_plain_failure_is_nothing(self):
+        self.assertEqual(G.e2e_sample([self.one(ok=False, timed_out=True, wall=150.0)], 200.0), [205.0])
+        self.assertEqual(G.e2e_sample([self.one(ok=False, timed_out=True, wall=250.0)], 200.0), [255.0])
+        self.assertEqual(G.e2e_sample([self.one(ok=False)], 200.0), [])
+
+    def test_a_cancelled_run_is_a_sample_for_the_floor_only_when_it_ran(self):
+        S, B = size_mix_halves(0, 12, G.MIN_SHARD_RUNS)
+        keys = {k: None for k in {G.shard_key(o.name) for o in S if G.shard_size(o.name) == "4cpu"}}
+        ran = [dataclasses.replace(o, ok=False, cancelled=True) if G.shard_size(o.name) == "4cpu" else o for o in S]
+        self.assertEqual(G.size_runs(ran, B, 165.0, {"4cpu": [(k,) for k in keys]}, G.e2e_sample)["4cpu"], (G.MIN_SHARD_RUNS, G.MIN_SHARD_RUNS))
+        never = [dataclasses.replace(o, ok=False, cancelled=True, wall=None) if G.shard_size(o.name) == "4cpu" else o for o in S]
+        self.assertEqual(G.size_runs(never, B, 165.0, {"4cpu": [(k,) for k in keys]}, G.e2e_sample)["4cpu"], (0, G.MIN_SHARD_RUNS))
+
+
+class QueuePlusWallBothSources(unittest.TestCase):
+    """A superci leg reads the same from GitHub, matched to the window's records, as from the records alone."""
+
+    def both(self, rec, gh):
+        from_records = G.is_obs(G.synth_job(rec), {})
+        (matched,) = G.with_record_walls([gh], [rec])
+        from_github = G.is_obs(matched, {}, record_wall=True)
+        return from_records, from_github
+
+    def test_a_dispatched_leg_cancelled_while_it_waited_for_a_machine_is_cancelled_in_the_queue_read_either_way(self):
+        # created at 0, its identity accepted it at +2 s (GitHub's runner_name and started_at), cancelled at +40 s before any machine began it: no record wall
+        rec = record("c1", 40, None, "cancelled")
+        gh = gh_job(1, 7, 1, "cancelled", 1_000_000.0, 1_000_002.0, 1_000_040.0)
+        r, g = self.both(rec, gh)
+        self.assertEqual((r.queue, r.wall), (40.0, None))
+        self.assertEqual((g.queue, g.wall), (40.0, None), "on db54a3dc GitHub's read was queue 2 s and wall 38 s, a 40 s sample")
+        self.assertEqual((G.e2e_sample([r], 200.0), G.e2e_sample([g], 200.0)), ([], []))
+        self.assertEqual(G.queue_sample([g]), [40.0], "the report-only queue rows still count it, as a lower bound")
+
+    def test_a_leg_cancelled_after_its_machine_began_it_is_the_same_lower_bound_read_either_way(self):
+        rec = record("c2", 5, 30, "cancelled")
+        gh = dict(gh_job(2, 7, 1, "cancelled", 1_000_000.0, 1_000_001.0, 1_000_035.0), runner_name=rec["runner"])
+        r, g = self.both(rec, gh)
+        self.assertEqual(((r.queue, r.wall), (g.queue, g.wall)), ((5.0, 30.0), (5.0, 30.0)))
+        self.assertEqual(G.e2e_sample([g], 200.0), [35.0])
+
+    def test_a_window_with_no_records_marks_nothing(self):
+        gh = gh_job(3, 7, 1, "cancelled", 1_000_000.0, 1_000_002.0, 1_000_040.0)
+        self.assertEqual(G.with_record_walls([gh], []), [gh], "with no records read, GitHub's own times stay, and the check says where its wall came from")
+
+
+class QueuePlusWallReadiness(unittest.TestCase):
+    def rows(self, S, B):
+        return rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True))
+
+    def test_the_readiness_row_names_the_new_row_and_a_size_that_fails_only_it_is_not_ready(self):
+        S, B = size_mix_halves(0, 24, 10)
+        clean = self.rows(S, B)
+        self.assertEqual(want(clean, RAMP).value, "4cpu: queue + wall PASS, queue + wall tail PASS; 8cpu: queue + wall PASS, queue + wall tail PASS")
+        slow = self.rows([dataclasses.replace(o, queue=o.queue + 40.0) if G.shard_size(o.name) == "4cpu" else o for o in S], B)
+        self.assertEqual((slow[G.SHARD_ROW].status, slow[G.TAIL_ROW].status, slow[E2E].status), (G.PASS, G.PASS, G.FAIL))
+        r = want(slow, RAMP)
+        self.assertEqual(r.status, G.NOISE)
+        self.assertEqual(r.value, "4cpu: queue + wall FAIL, queue + wall tail FAIL; 8cpu: queue + wall PASS, queue + wall tail PASS")
+        self.assertEqual(r.note, "not ready: 4cpu queue + wall FAIL, queue + wall tail FAIL; 8cpu ready")
+        self.assertIn("queue + wall", G.canary_line("unit-tests", 50, [], [], [], list(slow.values())))
+        self.assertEqual(reasons_of(G.canary_verdict(list(slow.values()), {})), [E2E, E2E_TAIL])
+
+    def test_a_size_judged_on_the_median_and_not_on_queue_plus_wall_is_not_ready_and_says_why(self):
+        S, B = size_mix_halves(0, 24, 10)
+        again = set(sorted({o.run_id for o in S if G.shard_size(o.name) == "4cpu"})[:3])
+        S = [dataclasses.replace(o, attempt=2, queue=None) if o.run_id in again and G.shard_size(o.name) == "4cpu" else o for o in S]
+        r = want(self.rows(S, B), RAMP)
+        self.assertEqual(r.status, G.NOISE)
+        self.assertEqual(r.note, "not ready: 4cpu queue + wall not judged (7 superci and 10 Blacksmith runs with 4cpu legs, under 10 a half), queue + wall tail not judged (0 of 8 shards with 10 legs a half); 8cpu ready")
+
+    def test_the_row_is_still_report_only(self):
+        self.assertNotIn(RAMP, G.ROLLBACK_ROWS)
+
+
+def noisy_queues(obs, seed, mean):
+    """`obs` with every leg's queue wait 1 s plus an exponential of mean `mean`: the waits of a plane, which a fixed 1 s hides."""
+    rnd = random.Random(seed)
+    return [dataclasses.replace(o, queue=1.0 + rnd.expovariate(1 / mean)) for o in obs]
+
+
+class QueuePlusWallFalseRollbackAndPower(unittest.TestCase):
+    """Equal halves with 10% of the runs 1.3x slower in every leg, as RunLevelTail, now with the new row and with queue waits that vary."""
+    SEEDS = range(300)
+
+    def rates(self, runs, queue_mean=None):
+        e2e = anyrow = 0
+        for seed in self.SEEDS:
+            S, B = simulated_halves(seed, runs, run_tail_share=0.10)
+            if queue_mean:
+                S, B = noisy_queues(S, seed, queue_mean), noisy_queues(B, 10_000 + seed, queue_mean)
+            rows, reasons = verdict_of(S, B)
+            e2e += G.FAIL in (want(rows, E2E).status, want(rows, E2E_TAIL).status)
+            anyrow += bool(reasons)
+        return e2e, anyrow
+
+    def test_equal_halves_with_a_run_level_tail_roll_back_in_at_most_2_percent_of_300_seeds_at_10_12_and_24_runs_a_half(self):
+        for runs in (10, 12, 24):
+            for queue_mean in (None, 3.0):
+                e2e, anyrow = self.rates(runs, queue_mean)
+                self.assertLessEqual(e2e / len(self.SEEDS), 0.02, f"{runs} runs a half, queue {queue_mean}: a new row (median or tail) failed {e2e} of {len(self.SEEDS)}")
+                self.assertLessEqual(anyrow / len(self.SEEDS), 0.02, f"{runs} runs a half, queue {queue_mean}: {anyrow} of {len(self.SEEDS)} rolled back on some row")
+
+    def test_the_halves_of_the_run_level_tail_are_judged_not_noise_on_the_new_row(self):
+        rows = verdict_of(*simulated_halves(0, 10, run_tail_share=0.10))[0]
+        self.assertEqual((want(rows, E2E).status, want(rows, E2E_TAIL).status), (G.PASS, G.PASS))
+
+    def caught(self, queue_share, wall_factor, seeds=range(100), runs=24):
+        """How many of `seeds` windows of `runs` runs a half the new row FAILs: superci's queue + wall is +25% = `queue_share` of Blacksmith's leg as extra queue wait
+        and `wall_factor` on the wall. 4cpu is judged (10 queue copies a half)."""
+        got = 0
+        for seed in seeds:
+            S, B = size_mix_halves(seed, runs, 10, r4=wall_factor, r8=wall_factor)
+            S = [dataclasses.replace(o, queue=o.queue + queue_share * o.wall) for o in S]
+            got += G.e2e_row(S, B, 165.0).status == G.FAIL
+        return got
+
+    def test_a_real_plus_25_percent_of_queue_plus_wall_is_caught_in_at_least_98_of_100_windows_at_24_runs_a_half(self):
+        # superci's wall the same and its queue wait a quarter of a leg longer: the wall rows pass and only the new row can see it
+        self.assertGreaterEqual(self.caught(0.25, 1.0), 98)
+        # the same +25% with the wall slower too (wall +25%, queue as it was)
+        self.assertGreaterEqual(self.caught(0.0, 1.25), 98)
+
+
+class QueuePlusWallOnTheRealWindows(unittest.TestCase):
+    """The 09:24Z window of Nov 28 (unit-tests@50, 11 superci runs of 12 and 18 Blacksmith) and the same window through both sources."""
+    job, workflow = SplitWindow.job, SplitWindow.workflow
+    setUp = SplitWindow.setUp
+    run_gate = SplitWindow.run_gate
+    line = SplitWindow.line
+
+    def test_the_09_24z_window_keeps_as_it_did_and_the_new_row_does_not_fail(self):
+        rest, records, since, now = load_split_fixture()
+        code, out = self.run_gate(rest, records=records, now=now, extra=["--since", since])
+        self.assertEqual(code, G.KEEP, out)
+        self.assertTrue(self.line(out, "canary ").startswith("canary unit-tests@50: KEEP"), self.line(out, "canary "))
+        self.assertTrue(self.line(out, "  PASS  queue + wall (per shard)"), out)
+        self.assertRegex(self.line(out, "  PASS  queue + wall (per shard)"), r"8cpu 0\.9\d\dx over 30 \(p > 0\.01, stopped at \d+ of 2000 draws\)")
+        self.assertRegex(self.line(out, "  NOISE queue wait p90"), r"no Blacksmith runs enough to compare yet: the split's Blacksmith half has 18, under 20",
+                         "the queue rows did not decide this window: p90 was NOISE (a Blacksmith half under 20 runs) and p50 passed")
+        self.assertTrue(self.line(out, "  PASS  queue wait p50"), out)
+
+    def test_the_09_24z_window_has_the_new_row_on_the_median_and_the_8cpu_size_is_judged(self):
+        rest, records, since, now = load_split_fixture()
+        s = [o for o in (G.is_obs(G.synth_job(e), {}) for e in records) if o]
+        b = [o for o in (G.is_obs(j, {}) for rid, br, c, js in rest for j in js if G.fleet_or_label(j) == "blacksmith") if o]
+        row = G.e2e_row(s, b, 165.0)
+        self.assertEqual(row.status, G.PASS, row.value)
+        self.assertTrue(size_state(row, "8cpu").judged)
+        self.assertFalse(size_state(row, "4cpu").judged)
+
+    def test_a_dispatched_window_reads_the_same_queue_plus_wall_from_the_records_and_from_github(self):
+        # RecordsWallNotGitHubs.window: superci's legs wait 30 s for an identity and 2 s for a machine, then run the same 60 s as Blacksmith's, which waited 2 s.
+        # GitHub's `started_at` of a dispatched job is when its identity accepted it, a second after created_at: read from GitHub, the wait for the machine
+        # must come from the record's start, not vanish between the queue and the wall.
+        fixture = RecordsWallNotGitHubs
+        fixture.setUp = SplitWindow.setUp
+        window = fixture("test_a_dispatched_legs_wall_is_the_records_so_equal_halves_keep")
+        window.setUp()
+        runs, records = window.window()
+        for source in ([], ["--superci-source", "github"]):
+            code, out = window.run_gate(runs, records=records, extra=source)
+            row = window.line(out, "  FAIL  queue + wall (per shard)")
+            self.assertTrue(row, (source, out))
+            self.assertRegex(row, r"8cpu 1\.[45]\d\dx over 10 \(p = ", (source, row))
+            self.assertEqual(code, G.ROLLBACK, (source, window.line(out, "canary ")))
+            self.assertIn("queue + wall (per shard)", window.line(out, "canary "))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A size the name does not carry. unit-tests names its legs `unit-tests (3, superci-8cpu, 8)`; mind-snapshot and verify-tools do not (`mind-snapshot (3)`), and their
+# first @50 check read `KEEP [ramp: not ready: no superci leg with a machine size in the window]`: a key whose legs name no size was never judged per size. The size
+# is then the one of the leg's runner label (superci-<n>cpu, blacksmith-<n>vcpu-*), from the listener's record for superci's and GitHub's job for Blacksmith's.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def unsized_halves(runs, s_factor=1.0, s_queue_extra=0.0, shards=10, base=60.0):
+    """(S, B): `shards` shards named `mind-snapshot (<k>)`, `runs` runs a half, on 4cpu labels on both fleets (gh_job's): no size in a name."""
+    mk = lambda fleet_name, first, f, q: split_obs([gh_job(next(_jids), first + r, 1, "success", 1_000_000.0 + first + r, 1_000_000.0 + first + r + q, 1_000_000.0 + first + r + q + base * f * rw(r),
+                                                          fleet=fleet_name, name=f"mind-snapshot ({k + 1})") for r in range(runs) for k in range(shards)])
+    return mk("superci", 1000, s_factor, 1.0 + s_queue_extra), mk("blacksmith", 2000, 1.0, 1.0)
+
+
+class SizeFromTheLabel(unittest.TestCase):
+    def rows(self, S, B):
+        return rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True))
+
+    def test_a_split_of_legs_whose_names_carry_no_size_is_judged_as_4cpu_on_the_median_the_tail_and_queue_plus_wall(self):
+        rows = self.rows(*unsized_halves(20))
+        for name in (G.SHARD_ROW, G.TAIL_ROW, E2E, E2E_TAIL):
+            row = want(rows, name)
+            self.assertEqual(row.status, G.PASS, row)
+            self.assertEqual([(x.size, x.judged) for x in row.sizes], [("4cpu", True)], row.value)
+            self.assertRegex(row.value, r"4cpu \d\.\d{3}x over 10 \(p ", name)
+            self.assertNotIn("unsized", row.value)
+
+    def test_ramp_readiness_names_4cpu_and_is_ready(self):
+        r = want(self.rows(*unsized_halves(20)), RAMP)
+        self.assertEqual((r.status, r.note), (G.PASS, ""))
+        self.assertEqual(r.value, "4cpu: queue + wall PASS, queue + wall tail PASS")
+
+    def test_a_slow_4cpu_is_named_and_judged_on_every_row(self):
+        rows = self.rows(*unsized_halves(20, s_factor=1.3))
+        for name in (G.SHARD_ROW, G.TAIL_ROW, E2E, E2E_TAIL):
+            self.assertEqual(want(rows, name).status, G.FAIL, name)
+            self.assertIn("slower than chance allows on 4cpu (", want(rows, name).note)
+        self.assertEqual(want(rows, RAMP).status, G.NOISE)
+        self.assertRegex(want(rows, RAMP).note, r"^not ready: 4cpu queue \+ wall FAIL")
+
+    def test_the_listeners_record_labels_place_superci_s_legs_and_githubs_job_labels_place_blacksmith_s(self):
+        S = [o for o in (G.is_obs(G.synth_job(record(f"j{r}-{k}", 1.0, 60.0 * rw(r), name=f"mind-snapshot ({k})", run=100 + r, queued_at=1_000_000.0 + r)), {})
+                         for r in range(20) for k in range(1, 11)) if o]
+        _, B = unsized_halves(20)
+        self.assertEqual({o.size for o in S}, {"4cpu"}, "record's labels: superci-4cpu")
+        self.assertEqual({o.size for o in B}, {"4cpu"}, "GitHub's job labels: blacksmith-4vcpu-ubuntu-2404")
+        for name in (G.SHARD_ROW, G.E2E_ROW):
+            self.assertEqual([x.size for x in self.rows(S, B)[name].sizes], ["4cpu"], name)
+
+    def test_the_size_in_a_name_wins_over_the_label_and_no_size_anywhere_is_still_unsized(self):
+        # gh_job labels every superci leg superci-4cpu: unit-tests' names say 8cpu and are 8cpu
+        S, B = run_halves([1.0] * 12, [1.0] * 12, cpus=8)
+        self.assertEqual({G.shard_size(o.name) for o in S + B}, {"8cpu"})
+        self.assertEqual([x.size for x in G.shard_wall_row(S, B, 165.0).sizes], ["8cpu"])
+        bare = lambda obs: [dataclasses.replace(o, size="") for o in obs]
+        S, B = unsized_halves(12)
+        row = G.shard_wall_row(bare(S), bare(B), 165.0)
+        self.assertEqual([x.size for x in row.sizes], [""], "no size in the name and none in the label: one unsized group, as before")
+        self.assertIn("unsized", row.value)
+
+    def test_the_label_size_of_a_leg(self):
+        self.assertEqual(G.label_size(["superci-4cpu"]), "4cpu")
+        self.assertEqual(G.label_size(["blacksmith-4vcpu-ubuntu-2404"]), "4cpu")
+        self.assertEqual(G.label_size(["self-hosted", "superci-16cpu"]), "16cpu")
+        self.assertEqual(G.label_size(["superci-4cpu-2"]), "4cpu", "a split set's label")
+        self.assertEqual(G.label_size(["ubuntu-latest"]), "")
+        self.assertEqual(G.label_size(None), "")
+
+
+class NonSplitIsByteIdentical(unittest.TestCase):
+    """Rows, verdicts and the printed table of a job that is not split, over a fixed set of windows, hashed on 3730a3c: the split's new row and its report-only queue rows
+    touch nothing else."""
+
+    def test_the_rows_the_verdicts_and_the_printed_table_are_what_they_were(self):
+        import hashlib
+        rnd = random.Random(5)
+
+        def mk(fleet, walls, queues, ok=None, start=1):
+            return [G.Obs(start + i, start + i, "a", "x", fleet, ok is None or ok[i], q, w, False, 1, False, "") for i, (w, q) in enumerate(zip(walls, queues))]
+        base = mk("blacksmith", [100 + rnd.gauss(0, 8) for _ in range(60)], [3 + rnd.random() for _ in range(60)], start=1000)
+        blob = ""
+        for wf, qf, fails in ((0.8, 0.3, 0), (1.0, 1.0, 0), (1.3, 1.0, 0), (0.95, 4.0, 3), (1.0, 1.0, 5)):
+            S = mk("superci", [wf * (100 + rnd.gauss(0, 8)) for _ in range(30)], [qf * (3 + rnd.random()) for _ in range(30)], ok=[i >= fails for i in range(30)])
+            for ceiling in (200.0, None):
+                rows = G.evaluate_job(S, base, ceiling, [0.5] * 10)
+                blob += repr(rows) + repr(G.canary_verdict(rows, {})) + repr(G.canary_verdict(rows, {"superci-pull-listener-down": "ALARM"}))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    G.print_rows("t", rows, "v")
+                blob += buf.getvalue()
+        self.assertEqual((hashlib.sha256(blob.encode()).hexdigest(), len(blob)), ("e236873851683368a5baa7822fe9d80b33cca8580ed2a66f63b4f627f5687553", 20486))
+
+    def test_a_job_that_is_not_split_has_no_new_row_and_its_queue_rows_carry_no_report_only_note(self):
+        S, B = e2e_halves(20, s_queue=14.0, s_wall_factor=0.9)
+        rows = rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10))
+        self.assertNotIn(E2E, rows)
+        for name in QUEUE_ROWS:
+            self.assertNotIn("report-only", rows[name].note)
 
 
 if __name__ == "__main__":

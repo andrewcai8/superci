@@ -191,25 +191,49 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   distinct non-cancelled runs with at least one leg of that size among its paired shards, so a size short of runs reads `4cpu 0.979x over 24 (4 and 4 runs with 4cpu legs, under 10 a half: not judged)`.
   megpt-mono gives 4cpu legs to merge-queue copies and non-PR runs alone (a PR run has 28 legs, all 8cpu): a window of 12 runs a half with 4 queue copies a half has 8 runs of 4cpu, C(8, 4) = 70
   assignments and a least p of 0.014, over the 0.005 the size fails at, so 4cpu could only PASS. The judged sizes share the alpha (the Bonferroni divisor counts them alone); the row is NOISE while none is judged.
-  The detail lines under the row give the shards paired and the worst 10 ratios. The row's rollback is `canary_verdict`'s from `MIN_SHARD_RUNS` runs. **`wall p90 (ceiling)`** stays as `wall p90` had it: superci's own p90 within the job's ceiling in `ci-limits.tsv` (no row without a ceiling),
+  The detail lines under the row give the shards paired and the worst 10 ratios. The row is **report-only** in a split (below: `queue + wall (per shard)` is the rollback row); it still says how fast the machine is. **`wall p90 (ceiling)`** stays as `wall p90` had it: superci's own p90 within the job's ceiling in `ci-limits.tsv` (no row without a ceiling),
   counted from 20 runs.
 - **`wall tail (per shard)`** (a split only) is the tail check the pooled `wall p90` gave: a per-shard median does not see 15% of superci's legs on cold machines at 1.5x.
   For each shard with at least `MIN_TAIL_LEGS` (10) legs on both halves (a p90 of fewer is its one or two largest legs) the ratio is superci's p90 wall over Blacksmith's;
   per size, exactly as the median row (the same run-permutation test, on each shard's p90), the row FAILs when the mean of the logs of those ratios is above
   `log(1 + TAIL_MARGIN)` at `FALSE_ROLLBACK_RATE` divided by the sizes judged. `TAIL_MARGIN` is 0.10, the `P90_FACTOR` of the pooled rows: a shard's p90 of 10 to 20 legs is noisier than its median, and at 0.05 equal halves rolled
   back 1.7% of 300 seeds at 10 runs a half (0.10: none of 1800). It is NOISE until a size has `MIN_PAIRED_SHARDS` shards with enough legs and each half has `MIN_SHARD_RUNS`
-  runs with legs of the size (the same per-size floor as the median row's), and counts toward a rollback from `MIN_SHARD_RUNS` runs. A cold tail of 15% at 1.5x on every shard rolls back in 93% of simulated windows at 24 runs a half, 98% at 30 and 40% at 12 (300 seeds each; the signed-rank rows: 84%, 92%, 40%),
+  runs with legs of the size (the same per-size floor as the median row's), and is report-only (the queue + wall tail row is the one that rolls back). A cold tail of 15% at 1.5x on every shard rolls back in 93% of simulated windows at 24 runs a half, 98% at 30 and 40% at 12 (300 seeds each; the signed-rank rows: 84%, 92%, 40%),
   with the median row passing throughout. The shards of a window of 10 to 15 runs have few legs on one half, so the row is often NOISE early in a canary.
+- **`queue + wall (per shard)`** and **`queue + wall tail (per shard)`** (a split only; `E2E_ROW`, `E2E_TAIL_ROW`) judge speed end to end, the time from GitHub's `created_at` to the end
+  of the leg, which is what a developer waits for. They are the median and tail rows' rules on that sample, size by size and with the same run-permutation test, per-size run
+  floor, Bonferroni divisor, early stop and NOISE rules: the statistic is the mean over the paired shards of the log of superci's median (or p90, from `MIN_TAIL_LEGS`
+  legs) of queue + wall over Blacksmith's, and a row FAILs when that is beyond chance above `log(1 + E2E_MARGIN)` (0.10). **They are the split's rollback rows for speed**
+  (counted from `MIN_SHARD_RUNS` runs). They exist because superci runs near-zero warm pools with a hibernated reserve that resumes in about 13 s: queue alone reads
+  worse than Blacksmith's (p90 6 s) while queue + wall stays within about 8% of it (superci's 8cpu wall is 0.91x Blacksmith's), and "same speed-ish" is about the
+  whole wait. **`wall (per shard)`, `wall tail (per shard)`, `queue wait p50` and `queue wait p90` are report-only in a split**: still printed, with a note that says so, and a
+  FAIL of them rolls nothing back (a wall is inside queue + wall, so a slower machine passes while the whole stays within 10%: a wall 8% slower per shard with the queue
+  within 2 s is KEEP). `canary_verdict` knows a split by the queue + wall row. The failures row and the ceiling row (`wall p90 (ceiling)`, the job's timeout guard) are
+  unchanged, and the per-set wait and stall alarms still guard a starved queue. A job that is not split keeps its rows and rollback rows byte for byte. The tail row is a
+  rollback row too, so a share of legs that wait for a cold machine, or a reserve that resumes slowly, fails the split once it moves the p90 of queue + wall by 10%. A superci
+  leg's queue wait runs from GitHub's `created_at` (found by `dispatched wait from GitHub` for a dispatched record) to the record's start, so the wait for an identity
+  and for a machine is in it; read from GitHub, the record matched to a leg also sets its `record_start`, which ends the queue wait there instead of at the
+  identity's acceptance. What counts as a sample: a success, a timed-out leg (its wall raised to the ceiling, after its queue wait) and a leg cancelled after it
+  started (queue + the time it ran, a lower bound), each with a real queue wait. **A rerun attempt is not a sample**: it keeps its first attempt's `created_at`, so
+  its queue wait is not real, its wall alone would time a different span than every other sample's and a queue taken as 0 would read fast; the wall and
+  failures rows still count it, but a size's run floor here does not (a run whose legs of the size are all reruns is not a run of it). **A leg cancelled in the queue is
+  not a sample**: it never ran, so no end-to-end time exists, and its queue alone would pull its half's median down; the report-only queue rows count it as a lower bound.
+
+- **A leg's machine size** is the one its name carries (`unit-tests (3, superci-8cpu, 8)`), else the one of its runner label, `superci-<n>cpu` or
+  `blacksmith-<n>vcpu-*` as `<n>cpu` (the record's `labels` for superci's legs, GitHub's job `labels` for Blacksmith's), so that mind-snapshot and verify-tools, whose names
+  carry none, are judged per size and ready to ramp as `4cpu`, not `unsized`. Shards are still paired on the name with the fleet label left out; a shard is of the size of
+  its first leg, superci's half first. A leg with neither is `unsized`, as before.
 - **`ramp readiness`** (a split only, **report-only**, in no `ROLLBACK_ROWS`) says whether the job may go from its share to the whole: every machine size with a superci leg
-  in the window is *ready* when `wall (per shard)` judged it (`MIN_PAIRED_SHARDS` shards, `MIN_SHARD_RUNS` runs a half that carry legs of that size) and did not FAIL it, and `wall tail (per shard)` did the same.
-  PASS when every size is ready; else NOISE, and the note names each size and what it lacks (`not ready: 4cpu tail not judged (3 of 8 shards with 10 legs a half); 8cpu ready`, or `not ready: 4cpu median not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), tail not judged (...); 8cpu ready`;
-  a size a row FAILs is named too, though the rollback acts on that row). The value is each size's state (`4cpu: median PASS, tail not judged; 8cpu: median PASS, tail PASS`). The
-  canary line ends with `[ramp: ready]` or `[ramp: not ready: ...]`. It reads what the two rows concluded for each size (`Row.sizes`) and tests nothing again.
+  in the window is *ready* when `queue + wall (per shard)` judged it (`MIN_PAIRED_SHARDS` shards, `MIN_SHARD_RUNS` runs a half that carry legs of that size) and did not FAIL it, and `queue + wall tail (per shard)` did the same;
+  the report-only wall rows do not gate it.
+  PASS when every size is ready; else NOISE, and the note names each size and what it lacks (`not ready: 4cpu queue + wall tail not judged (3 of 8 shards with 10 legs a half); 8cpu ready`, or `not ready: 4cpu queue + wall not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), queue + wall tail not judged (...); 8cpu ready`;
+  a size a row FAILs is named too, though the rollback acts on that row). The value is each size's state (`4cpu: queue + wall PASS, queue + wall tail not judged; 8cpu: queue + wall PASS, queue + wall tail PASS`). The
+  canary line ends with `[ramp: ready]` or `[ramp: not ready: ...]`. It reads what the two queue + wall rows concluded for each size (`Row.sizes`) and tests nothing again.
 - **Superci's wall is the listener's `wall_ms`**, never GitHub's started to completed: GitHub marks a dispatched job started when its identity accepts it, so that
   interval holds the wait for a machine (up to 24 s on a size short of identities). With `--superci-source events` (the canary's) the superci jobs are the records,
   whose start and finish are `wall_ms`; with `github` the window's records are read as well and matched to the GitHub legs (run, name, runner, finish within 2 min), and the output
   says when none was found and GitHub's wall stays.
-- **Unchanged.** Queue wait stays pooled (it does not depend on the shard), with its p50/p90 rows and the Blacksmith half's size gating; so do the failures row with its per-run
+- **Unchanged.** Queue wait stays pooled (it does not depend on the shard), with its p50/p90 rows (report-only in a split, see above) and the Blacksmith half's size gating; so do the failures row with its per-run
   Fisher bound, `MIN_RUNS`, the same-commit excuse and `canary_verdict`. The bound's Blacksmith rate is now the B half's rate in the same window; early ticks have few B runs,
   so the floor of one failed run and `MIN_RUNS` carry more of the weight. Without `--split` nothing changes.
 - **Red on Blacksmith main** (`gather_tests`) is read from the same window's B half: the red main runs are the ordinary main runs of `[--since, now]` that ran on
@@ -221,7 +245,7 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
 `gate job <job> --canary` prints the rows, then `canary <job>: KEEP` (exit 0) or `ROLL BACK (reasons)` (exit 3) (`canary <job>@N` with `--split`). A canary rolls
 back on harm to superci's own jobs, judged against Blacksmith over the same window, and on nothing else:
 
-- a FAIL of wall p50, wall p90 (a split: wall (per shard), wall tail (per shard) and wall p90 (ceiling)), queue wait p50, queue wait p90 or failures. A p50 row counts once n passes (5 runs; a split's two per-shard rows at 10) and a
+- a FAIL of wall p50, wall p90 (a split: queue + wall (per shard), queue + wall tail (per shard) and wall p90 (ceiling)), queue wait p50, queue wait p90 or failures; in a split the rollback rows are queue + wall (per shard), queue + wall tail (per shard), wall p90 (ceiling) and failures, and the wall per-shard rows and the queue rows are report-only. A p50 row counts once n passes (5 runs; a split's two per-shard rows at 10) and a
   p90 row at 20 runs, since a p90 of six runs is one job; the failures row counts from the first run. NOISE asks for runs
   and a row with no Blacksmith runs to compare has no verdict: neither rolls anything back;
 - `superci-pull-listener-down` or `superci-pull-spend-capped` in ALARM: each stops every set, so it sends back every job listed;
