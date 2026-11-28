@@ -4722,6 +4722,37 @@ class QueuePlusWallSample(unittest.TestCase):
         self.assertEqual(G.size_runs(never, B, 165.0, {"4cpu": [(k,) for k in keys]}, G.e2e_sample)["4cpu"], (0, G.MIN_SHARD_RUNS))
 
 
+class QueuePlusWallBothSources(unittest.TestCase):
+    """A superci leg reads the same from GitHub, matched to the window's records, as from the records alone."""
+
+    def both(self, rec, gh):
+        from_records = G.is_obs(G.synth_job(rec), {})
+        (matched,) = G.with_record_walls([gh], [rec])
+        from_github = G.is_obs(matched, {}, record_wall=True)
+        return from_records, from_github
+
+    def test_a_dispatched_leg_cancelled_while_it_waited_for_a_machine_is_cancelled_in_the_queue_read_either_way(self):
+        # created at 0, its identity accepted it at +2 s (GitHub's runner_name and started_at), cancelled at +40 s before any machine began it: no record wall
+        rec = record("c1", 40, None, "cancelled")
+        gh = gh_job(1, 7, 1, "cancelled", 1_000_000.0, 1_000_002.0, 1_000_040.0)
+        r, g = self.both(rec, gh)
+        self.assertEqual((r.queue, r.wall), (40.0, None))
+        self.assertEqual((g.queue, g.wall), (40.0, None), "on db54a3dc GitHub's read was queue 2 s and wall 38 s, a 40 s sample")
+        self.assertEqual((G.e2e_sample([r], 200.0), G.e2e_sample([g], 200.0)), ([], []))
+        self.assertEqual(G.queue_sample([g]), [40.0], "the report-only queue rows still count it, as a lower bound")
+
+    def test_a_leg_cancelled_after_its_machine_began_it_is_the_same_lower_bound_read_either_way(self):
+        rec = record("c2", 5, 30, "cancelled")
+        gh = dict(gh_job(2, 7, 1, "cancelled", 1_000_000.0, 1_000_001.0, 1_000_035.0), runner_name=rec["runner"])
+        r, g = self.both(rec, gh)
+        self.assertEqual(((r.queue, r.wall), (g.queue, g.wall)), ((5.0, 30.0), (5.0, 30.0)))
+        self.assertEqual(G.e2e_sample([g], 200.0), [35.0])
+
+    def test_a_window_with_no_records_marks_nothing(self):
+        gh = gh_job(3, 7, 1, "cancelled", 1_000_000.0, 1_000_002.0, 1_000_040.0)
+        self.assertEqual(G.with_record_walls([gh], []), [gh], "with no records read, GitHub's own times stay, and the check says where its wall came from")
+
+
 class QueuePlusWallReadiness(unittest.TestCase):
     def rows(self, S, B):
         return rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True))

@@ -217,13 +217,17 @@ def is_obs(job, run, record_wall=False):
     runner took it (no runner_name): GitHub sets its started_at to its created_at, so started_at cannot tell. Both fleets get this rule, whatever
     cancelled the job (a newer push superseding the run is not distinguishable from any other cancel in the jobs listing, and
     the same rule on both fleets keeps the p50 and p90 comparison fair). A lower bound can only under-report, so a row that fails
-    on lower bounds fails on the real times too; a cancelled job is never a failure and never counts as a run."""
+    on lower bounds fails on the real times too; a cancelled job is never a failure and never counts as a run.
+
+    A split's superci job read from GitHub that no record in the window matched (with_record_walls marks it `no_record`) and that GitHub cancelled was cancelled
+    in the queue too: GitHub gives a dispatched job a runner_name and started_at when its identity accepts it, before any machine has it, and the listener records a
+    wall once a machine began the job. synth_job reads the same job from the records this way."""
     attempt = job.get("run_attempt") or 1
     cancelled = job.get("conclusion") == "cancelled"
     if not job.get("completed_at") or (job.get("conclusion") not in OUTCOMES and not cancelled) or (not job.get("started_at") and not cancelled):
         return None
     created, completed = T.ts(job["created_at"]), T.ts(job["completed_at"])
-    queued_cancel = cancelled and not job.get("runner_name")
+    queued_cancel = cancelled and (not job.get("runner_name") or (record_wall and job.get("no_record")))
     started = T.ts(job["started_at"]) if job.get("started_at") and not queued_cancel else None
     if started is None:
         queue, wall = (max(0.0, completed - created) if attempt == 1 else None), None  # GitHub's second-granular stamps can put completed_at a second early
@@ -537,7 +541,7 @@ def shard_wall_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, n
 def e2e_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS):
     """The split's queue + wall row (E2E_ROW): shard_wall_row's rule (per machine size, a one-sided run-permutation test of the per-shard median ratios, the size's run
     floor, Bonferroni over the sizes judged, NOISE until some size is judged) on the time from GitHub's created_at to the end of the leg, queue wait plus wall
-    (e2e_sample), against 1 + E2E_MARGIN. A tail version is not added: the p90 of a shard's queue + wall is the queue's own tail, which the per-set alarms watch."""
+    (e2e_sample), against 1 + E2E_MARGIN. Its tail is e2e_tail_row, the same sample's per-shard p90."""
     return shard_wall_row(S, B, ceiling, min_runs, e2e_sample, E2E_ROW, E2E_MARGIN, "queue + wall", "superci's queue + wall is")
 
 
@@ -1434,7 +1438,8 @@ def with_record_walls(jobs, recs):
     runner that finished nearest the job's completed_at, within MATCH_S. A jobs listing reads a dispatched job as started when its identity accepted it,
     so its started to completed holds the wait for a machine, which the record's wall does not. A job no record matches keeps GitHub's wall. The record's
     `start_time` is set as `record_start`, where the machine began the job: is_obs ends the queue wait there, so queue + wall of a GitHub read holds the wait for a
-    machine once, in the queue, as a read of the records does."""
+    machine once, in the queue, as a read of the records does. When the window has records, a job none of them matches is marked `no_record`: is_obs reads
+    one GitHub cancelled as cancelled in the queue, since no machine began it."""
     by = collections.defaultdict(list)
     for e in recs:
         if e.get("wall_ms") and e.get("finish_time"):
@@ -1443,7 +1448,7 @@ def with_record_walls(jobs, recs):
     for j in jobs:
         near = [e for e in by.get((j.get("run_id"), j.get("name") or "", j.get("runner_name") or ""), []) if j.get("completed_at") and abs(T.ts(e["finish_time"]) - T.ts(j["completed_at"])) <= MATCH_S]
         if not near:
-            out.append(j)
+            out.append(dict(j, no_record=True) if recs else j)
             continue
         e = min(near, key=lambda e: abs(T.ts(e["finish_time"]) - T.ts(j["completed_at"])))
         out.append(dict(j, wall_ms=e["wall_ms"], **({"record_start": e["start_time"]} if e.get("start_time") else {})))
