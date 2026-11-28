@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 )
 
 // templates is EC2's launch templates as ensureTemplate uses them: each template keeps its versions, a default and a
@@ -16,16 +17,28 @@ import (
 type templates struct {
 	byName map[string]*fakeTemplate
 	wrote  []string
+	// missingIsAnError makes a template that does not exist an error (InvalidLaunchTemplateName.NotFoundException), as EC2 answers a
+	// name that is not there, not an empty list.
+	missingIsAnError bool
+	// reportsInstanceProfileByName makes EC2 report back an instance profile by its name alone, without the ARN sameData reads: a
+	// shape of the stored data that differs from what was asked for, the kind a comparison field by field cannot tell from a change.
+	reportsInstanceProfileByName bool
 }
 
 type fakeTemplate struct {
 	id       string
 	versions []*ec2types.ResponseLaunchTemplateData // version n is versions[n-1]
+	descs    []string                               // version n's VersionDescription is descs[n-1]
 	def      int64
+	// failDescribe makes DescribeLaunchTemplateVersions fail (a throttle, a timeout) while it is set.
+	failDescribe error
 }
 
 func (m *templates) DescribeLaunchTemplates(_ context.Context, in *ec2.DescribeLaunchTemplatesInput, _ ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
 	out := &ec2.DescribeLaunchTemplatesOutput{}
+	if m.byName[in.LaunchTemplateNames[0]] == nil && m.missingIsAnError {
+		return nil, &smithy.GenericAPIError{Code: "InvalidLaunchTemplateName.NotFoundException", Message: "At least one of the launch templates specified in the request does not exist."}
+	}
 	if t := m.byName[in.LaunchTemplateNames[0]]; t != nil {
 		out.LaunchTemplates = []ec2types.LaunchTemplate{{LaunchTemplateId: aws.String(t.id), LaunchTemplateName: aws.String(in.LaunchTemplateNames[0]),
 			DefaultVersionNumber: aws.Int64(t.def), LatestVersionNumber: aws.Int64(int64(len(t.versions)))}}
@@ -44,11 +57,26 @@ func (m *templates) byID(id string) *fakeTemplate {
 
 func (m *templates) DescribeLaunchTemplateVersions(_ context.Context, in *ec2.DescribeLaunchTemplateVersionsInput, _ ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplateVersionsOutput, error) {
 	t := m.byID(aws.ToString(in.LaunchTemplateId))
-	if len(in.Versions) != 1 || in.Versions[0] != "$Latest" {
-		panic(fmt.Sprintf("versions %v: the fake answers $Latest only", in.Versions))
+	if t.failDescribe != nil {
+		return nil, t.failDescribe
 	}
-	n := len(t.versions)
-	return &ec2.DescribeLaunchTemplateVersionsOutput{LaunchTemplateVersions: []ec2types.LaunchTemplateVersion{{VersionNumber: aws.Int64(int64(n)), LaunchTemplateData: t.versions[n-1]}}}, nil
+	n := int64(len(t.versions))
+	lo, hi := int64(1), n
+	switch {
+	case len(in.Versions) == 1 && in.Versions[0] == "$Latest":
+		lo = n
+	case len(in.Versions) == 0 && in.MinVersion != nil && in.MaxVersion != nil:
+		fmt.Sscan(aws.ToString(in.MinVersion), &lo)
+		fmt.Sscan(aws.ToString(in.MaxVersion), &hi)
+	default:
+		panic(fmt.Sprintf("versions %v: the fake answers $Latest, or a range of versions", in.Versions))
+	}
+	out := &ec2.DescribeLaunchTemplateVersionsOutput{}
+	for v := max(lo, 1); v <= min(hi, n); v++ {
+		out.LaunchTemplateVersions = append(out.LaunchTemplateVersions, ec2types.LaunchTemplateVersion{VersionNumber: aws.Int64(v), LaunchTemplateData: t.versions[v-1],
+			VersionDescription: aws.String(t.descs[v-1])})
+	}
+	return out, nil
 }
 
 // responseOf is what EC2 keeps of a request's data (the fields sameData reads).
@@ -65,16 +93,26 @@ func responseOf(r *ec2types.RequestLaunchTemplateData) *ec2types.ResponseLaunchT
 			Ebs: &ec2types.LaunchTemplateEbsBlockDevice{VolumeSize: d.Ebs.VolumeSize, Throughput: d.Ebs.Throughput, Iops: d.Ebs.Iops, Encrypted: d.Ebs.Encrypted}}}}
 }
 
+// stored is what EC2 keeps of a request's data.
+func (m *templates) stored(r *ec2types.RequestLaunchTemplateData) *ec2types.ResponseLaunchTemplateData {
+	d := responseOf(r)
+	if m.reportsInstanceProfileByName {
+		d.IamInstanceProfile = &ec2types.LaunchTemplateIamInstanceProfileSpecification{Name: r.IamInstanceProfile.Name}
+	}
+	return d
+}
+
 func (m *templates) CreateLaunchTemplate(_ context.Context, in *ec2.CreateLaunchTemplateInput, _ ...func(*ec2.Options)) (*ec2.CreateLaunchTemplateOutput, error) {
 	name := aws.ToString(in.LaunchTemplateName)
 	m.wrote = append(m.wrote, "create "+name)
-	m.byName[name] = &fakeTemplate{id: "lt-" + name, versions: []*ec2types.ResponseLaunchTemplateData{responseOf(in.LaunchTemplateData)}, def: 1}
+	m.byName[name] = &fakeTemplate{id: "lt-" + name, versions: []*ec2types.ResponseLaunchTemplateData{m.stored(in.LaunchTemplateData)}, descs: []string{aws.ToString(in.VersionDescription)}, def: 1}
 	return &ec2.CreateLaunchTemplateOutput{LaunchTemplate: &ec2types.LaunchTemplate{LaunchTemplateId: aws.String("lt-" + name), LatestVersionNumber: aws.Int64(1), DefaultVersionNumber: aws.Int64(1)}}, nil
 }
 
 func (m *templates) CreateLaunchTemplateVersion(_ context.Context, in *ec2.CreateLaunchTemplateVersionInput, _ ...func(*ec2.Options)) (*ec2.CreateLaunchTemplateVersionOutput, error) {
 	t := m.byID(aws.ToString(in.LaunchTemplateId))
-	t.versions = append(t.versions, responseOf(in.LaunchTemplateData))
+	t.versions = append(t.versions, m.stored(in.LaunchTemplateData))
+	t.descs = append(t.descs, aws.ToString(in.VersionDescription))
 	m.wrote = append(m.wrote, fmt.Sprintf("version %d of %s", len(t.versions), t.id))
 	return &ec2.CreateLaunchTemplateVersionOutput{LaunchTemplateVersion: &ec2types.LaunchTemplateVersion{VersionNumber: aws.Int64(int64(len(t.versions)))}}, nil
 }

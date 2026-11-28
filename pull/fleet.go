@@ -169,6 +169,8 @@ type SetFleet struct {
 
 type setRegion struct {
 	template, version string
+	hash              string            // what the data of version boots (bootHash)
+	versions          map[string]string // the template's newest versions by number, and what each boots (bootdata.go)
 	pools             []ec2types.FleetLaunchTemplateOverridesRequest
 	hib               map[string]hibTemplate // by type: the template a hibernated pool's machines of it launch from (hib.go)
 }
@@ -294,31 +296,50 @@ func (sr *setRegion) ensureTemplate(ctx context.Context, api templateAPI, r *Reg
 	return sr.ensureData(ctx, api, name, templateData(r, userData, group, diskGB, spec, tags), tags)
 }
 
-// ensureData is ensureTemplate for the data given.
+// ensureData is ensureTemplate for the data given. A version is made only when no recent version boots what the data does:
+//   - A version this listener made says what it boots in its VersionDescription (bootdata.go), so a start finds the version
+//     that holds its data by hash, among the newest versionWindow, not only if the latest one compares equal field by field
+//     with what EC2 reports back (sameData, for the versions made before the description).
+//   - A read that fails is an error. A start made a version for data it may hold already when the read of $Latest failed
+//     (the error was dropped into the branch that makes one), and one made for each failed read of a throttled start.
 func (sr *setRegion) ensureData(ctx context.Context, api templateAPI, name string, data *ec2types.RequestLaunchTemplateData, tags []ec2types.Tag) error {
+	want := bootHash(data)
+	desc := aws.String(bootDescription(want))
 	got, err := api.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{LaunchTemplateNames: []string{name}})
+	if err != nil && !templateMissing(err) {
+		return fmt.Errorf("describe launch template %s: %w", name, err)
+	}
 	if err == nil && len(got.LaunchTemplates) == 1 {
 		sr.template = aws.ToString(got.LaunchTemplates[0].LaunchTemplateId)
-		// A start makes a version only when the machines' data changed (a template keeps at most 10,000).
-		latest, err := api.DescribeLaunchTemplateVersions(ctx, &ec2.DescribeLaunchTemplateVersionsInput{LaunchTemplateId: aws.String(sr.template), Versions: []string{"$Latest"}})
-		if err == nil && len(latest.LaunchTemplateVersions) == 1 && sameData(latest.LaunchTemplateVersions[0].LaunchTemplateData, data) {
-			sr.version = fmt.Sprint(aws.ToInt64(latest.LaunchTemplateVersions[0].VersionNumber))
-		} else {
-			v, err := api.CreateLaunchTemplateVersion(ctx, &ec2.CreateLaunchTemplateVersionInput{LaunchTemplateId: aws.String(sr.template), LaunchTemplateData: data})
+		latest, hashes, err := templateVersions(ctx, api, sr.template, data, want)
+		if err != nil {
+			return fmt.Errorf("read the versions of launch template %s: %w", name, err)
+		}
+		n := newestHolding(hashes, want)
+		if n == 0 {
+			why := "it has no version"
+			if latest != nil {
+				why = fmt.Sprintf("version %d: %s", aws.ToInt64(latest.VersionNumber), latestWhy(latest, data))
+			}
+			v, err := api.CreateLaunchTemplateVersion(ctx, &ec2.CreateLaunchTemplateVersionInput{LaunchTemplateId: aws.String(sr.template), LaunchTemplateData: data, VersionDescription: desc})
 			if err != nil {
 				return err
 			}
-			sr.version = fmt.Sprint(aws.ToInt64(v.LaunchTemplateVersion.VersionNumber))
+			n = aws.ToInt64(v.LaunchTemplateVersion.VersionNumber)
+			hashes[n] = want
+			slog.Info("launch template version made: no recent version boots this data", "template", name, "version", n, "hash", want[:12], "latest", why)
 		}
+		sr.version, sr.hash, sr.versions = strconv.FormatInt(n, 10), want, versionMap(hashes)
 		return sr.makeDefault(ctx, api, name, aws.ToInt64(got.LaunchTemplates[0].DefaultVersionNumber))
 	}
-	made, err := api.CreateLaunchTemplate(ctx, &ec2.CreateLaunchTemplateInput{LaunchTemplateName: aws.String(name), LaunchTemplateData: data,
+	made, err := api.CreateLaunchTemplate(ctx, &ec2.CreateLaunchTemplateInput{LaunchTemplateName: aws.String(name), LaunchTemplateData: data, VersionDescription: desc,
 		TagSpecifications: []ec2types.TagSpecification{{ResourceType: ec2types.ResourceTypeLaunchTemplate, Tags: tags}}})
 	if err != nil {
 		return err
 	}
 	sr.template = aws.ToString(made.LaunchTemplate.LaunchTemplateId)
-	sr.version = fmt.Sprint(aws.ToInt64(made.LaunchTemplate.LatestVersionNumber)) // a new template's first version is its default
+	n := aws.ToInt64(made.LaunchTemplate.LatestVersionNumber) // a new template's first version is its default
+	sr.version, sr.hash, sr.versions = strconv.FormatInt(n, 10), want, map[string]string{strconv.FormatInt(n, 10): want}
 	return nil
 }
 
@@ -339,23 +360,7 @@ func (sr *setRegion) makeDefault(ctx context.Context, api templateAPI, name stri
 // cache's instance profile, disk and metadata options. User data is compared as the script it holds, so a version made
 // before the data was zipped, or by another gzip, is the same when the script is.
 func sameData(have *ec2types.ResponseLaunchTemplateData, want *ec2types.RequestLaunchTemplateData) bool {
-	if have == nil || have.MetadataOptions == nil || len(have.BlockDeviceMappings) != 1 || have.BlockDeviceMappings[0].Ebs == nil {
-		return false
-	}
-	h, w := have.BlockDeviceMappings[0], want.BlockDeviceMappings[0]
-	haveScript, ok := userDataScript(aws.ToString(have.UserData))
-	if wantScript, wok := userDataScript(aws.ToString(want.UserData)); !ok || !wok || haveScript != wantScript {
-		return false
-	}
-	return aws.ToString(have.ImageId) == aws.ToString(want.ImageId) &&
-		slices.Equal(have.SecurityGroupIds, want.SecurityGroupIds) &&
-		have.IamInstanceProfile != nil && strings.HasSuffix(aws.ToString(have.IamInstanceProfile.Arn), "/superci-pull-cache-machine") &&
-		aws.ToString(h.DeviceName) == aws.ToString(w.DeviceName) &&
-		aws.ToInt32(h.Ebs.VolumeSize) == aws.ToInt32(w.Ebs.VolumeSize) && aws.ToInt32(h.Ebs.Throughput) == aws.ToInt32(w.Ebs.Throughput) &&
-		aws.ToInt32(h.Ebs.Iops) == aws.ToInt32(w.Ebs.Iops) && aws.ToBool(h.Ebs.Encrypted) == aws.ToBool(w.Ebs.Encrypted) &&
-		hibernates(have.HibernationOptions) == (want.HibernationOptions != nil && aws.ToBool(want.HibernationOptions.Configured)) &&
-		aws.ToInt32(have.MetadataOptions.HttpPutResponseHopLimit) == aws.ToInt32(want.MetadataOptions.HttpPutResponseHopLimit) &&
-		string(have.MetadataOptions.HttpTokens) == string(want.MetadataOptions.HttpTokens)
+	return dataDiff(have, want) == ""
 }
 
 // hibernates says whether a template version's machines are launched able to hibernate.

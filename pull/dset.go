@@ -62,6 +62,9 @@ type DispatchSet struct {
 	pins    func(region, typ string) (image, version string)
 	maxAge  func() time.Duration // max_age_hours: no machine sleeps past it (hibLimitWithin); nil is 8 h
 	endedAt []time.Time
+	// boots says whether a machine of a launch template version boots what the set launches now, and whether the version is
+	// known (bootdata.go): a sleeper is stale by what it boots, not by its version number.
+	boots func(region, typ, version string) (same, known bool)
 	// The hibernation breaker (hib.go, BackDeficit): failed hibernations since the last done, when it is open until and
 	// why, and whether a machine of the pool has gone to sleep since it last opened.
 	parkFails    []time.Time
@@ -137,7 +140,7 @@ func NewDispatchSet(spec SetSpec, fleet *SetFleet, regions []string, now time.Ti
 		max: spec.Max, listings: map[string]time.Time{}, machines: map[string]*dmachine{}, reserved: map[string]int{},
 		pairs: map[string]*session{}, byJob: map[string]*session{}, ended: map[string]time.Time{}, hibernated: spec.Hibernated, backReserved: map[string]int{}}
 	if fleet != nil {
-		st.pins = fleet.pins
+		st.pins, st.boots = fleet.pins, fleet.boots
 	}
 	for _, r := range regions {
 		st.listings[r] = time.Time{}

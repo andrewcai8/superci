@@ -409,6 +409,7 @@ func TestOnlyTheHibernatedPoolsTemplatesHaveTheEncryptedFastRootAndHibernation(t
 	}
 	tpl := api.byName["superci-pull-superci-8cpu-hib-m8a.2xlarge"]
 	tpl.versions[0].BlockDeviceMappings[0].Ebs.Encrypted, tpl.versions[0].HibernationOptions = nil, nil
+	tpl.descs[0] = "" // a version made before the listener wrote the hash of its data (bootdata.go): it is read for what it holds
 	if err := sr.ensureHibTemplates(context.Background(), api, types, rootImage(30), r, "superci-pull", testBoot, "sg-1", spec, tags); err != nil {
 		t.Fatal(err)
 	}
