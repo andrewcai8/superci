@@ -128,6 +128,9 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 				d("HibernatedExpiredImage", float64(c.ExpiredImage), cwtypes.StandardUnitCount, set))
 			data = append(data, histogram("ResumeLatency", m.ResumeWaits[s.Set], at, []cwtypes.Dimension{set})...)
 		}
+		if s.Auto { // an autoscaled set (autoscale.go): the reserve it keeps this minute
+			data = append(data, d("ReserveTarget", float64(s.Reserve), cwtypes.StandardUnitCount, set))
+		}
 		machines += s.Machines
 		od += s.OnDemand
 		if m.OnDemandFirst[s.Set] {

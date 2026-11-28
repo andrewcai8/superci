@@ -605,6 +605,50 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   is the machines asleep that wait for the cap.
 - **Limits.** A machine asleep also ends past its life, but the age above comes first.
 
+### Autoscaling
+
+`autoscale.sizes` names the dispatch sizes the listener sizes from their own jobs instead of a pin (`autoscale.go`). It ships
+empty: every size runs as before, and a size it does not name is untouched. Turning it on is a config change
+(`deploy/override.json`: `"autoscale": {"sizes": ["superci-8cpu", "superci-4cpu"]}`, and for superci-8cpu
+`"hibernated_mbps": 250`).
+
+- **The profile.** Every `refresh_minutes` (60) and at start the listener reads its own metrics for the last `days` (7): the
+  minute's `Heartbeat` and each set's `QueueWait` `SampleCount` (one a job handed out) at 60 s (`cloudwatch:GetMetricData`, in
+  `deploy/listener-policy.json`). A minute with a heartbeat and no `QueueWait` handed out none; a minute without one is not
+  known. For each hour of the day, each day gives the share-weighted quantile of its 60 minutes (the count `c` such that
+  `floor_quantile` of the hour's jobs came in minutes of at most `c`: 13 legs that arrive together meet a burst of 13, though
+  most minutes hand out one or none). The hour's floor is the median of the days' values at `floor_quantile` (0.67): a typical
+  day, which one day's merge-queue storm does not set. Its reserve is the largest at `reserve_quantile` (0.99): a burst any day
+  saw, since a sleeper costs its volume only. With fewer days of data the profile uses the days it has; an hour no day was
+  published in keeps the static config (`pools.<label>.floor`, `hibernated`). A read that fails keeps the last profile, and
+  before the first one every hour is static. The admin snapshot shows the profile; the log prints it on each read.
+- **The running pool** is PoolRule's burst within the hour's floor and cap, as before, with each known hour's floor the
+  profile's (at most that hour's cap), and the next hour's within `lead_minutes`. No job in the window is still a pool of 0.
+- **The reserve** (the hibernated pool) is the profile's for the hour, within lead the next hour's too, at most `hibernated`,
+  and none once the set has had no job for `quiet_minutes` (120, timed from the start after a restart). `ReserveTarget` is
+  published each minute. `hibernated` is now the reserve's cap.
+- **A resume is for a job that would wait.** Plan draws sleepers only for the jobs waiting that no machine reaches sooner than
+  a resume (one on `/work`, resuming, or booting and due within 20 s by the set's launch time); the running pool's own
+  replacements launch cold. With autoscale off every deficit draws a sleeper, as before. Each draw launches a refill that boots,
+  waits for EC2 to take its hibernation and hibernates, about 158 s of an on-demand machine (Nov 28 16:47-17:05Z: 24 pool
+  machines awake on average for 9.2 refills a minute), where a cold replacement only boots.
+- **Idle machines end; they do not go back to sleep.** A running machine past the pool ends within 20 s (surplus), as before.
+  The replay put a resumed machine back in the reserve instead while it was short, and it never was: the reserve refills
+  in minutes and the pool shrinks only after its 5-minute hold. Launching the running pool from the `-hib-` templates so every
+  machine could sleep cost about 9 USD a day more for that. A running pool that sleeps between bursts misses Blacksmith's
+  queue wait on a quiet day (p90 6 s, Nov 28; a resume is 10.6 to 21 s).
+- **The reserve's disk.** `hibernated_mbps` (125 to 1,000; 0 is 1,000, with 4,000 IOPS; below it 3,000 IOPS) is the
+  reserve's root throughput. At 250 a resume takes about 21 s, not 10.6, and a sleeper of superci-8cpu costs 0.021 USD an
+  hour, not 0.069. The replay moved no day's p90 and about 80 USD a day (superci-8cpu) came off; only quiet hours' p90, whose
+  legs wait for a resume at either speed, rose from about 13 to 23 s. superci-8cpu's jobs run on 250 MiB/s anyway; superci-4cpu
+  keeps 1,000, which its jobs need (The root volume, below).
+- **Pins** stay: `/override?set=&pool=` sets an autoscaled set's running pool until the config changes, and not its reserve.
+- **Replay** (Nov 27 and 28, both sets, @50 and 100%; `v4/prauto/PROOF.md`): against today's pins (60 and 90) the week of 5
+  Fridays and 2 Saturdays costs 26% less at @50 and 9% less at 100%, and 28% and 23% less than the #98 sizing, with p50 and p90
+  within 1 s of Blacksmith's every day. It is still 5 to 8 times Blacksmith's billed $/job: one on-demand m8azn.3xlarge
+  boot and job alone is 1.9 times what Blacksmith bills for the job, and Blacksmith's quiet-day p90 of 6 s takes a ready
+  pool, not a reserve.
+
 ## Hydration
 
 A machine idles in its set's pool until GitHub hands it its one job. With a manifest for its label, it spends part
