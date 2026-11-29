@@ -52,7 +52,9 @@ Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so eac
 
 At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
   - Each key is judged against its own workflow and job: keys.json (keymap.py, built from megpt-mono's workflows) gives canary.sh the workflow,
-    job id and leg name. A key the map does not resolve is not checked or promoted: each due tick is a tick with no check that says why.
+    job id and leg name. A key whose job is in a reusable workflow with several callers, or that also runs on its own, is judged over the runs of
+    all those workflows (keymap.py `legs`; gate.py --also-leg, from GATE_ALSO_LEGS). A key the map does not resolve is not checked or promoted:
+    each due tick is a tick with no check that says why.
   - A tick checks its due keys workflow by workflow, and every check of a tick shares one listing of each workflow and each finished run's jobs
     (gate.py --share-tick, through GATE_CACHE). A key is due every readmodel.cadence(N) seconds for N listed keys: EVERY, and 30 s more a key past 30.
   - Before each check the tick asks GitHub's rate limit (no budget counts that ask) and checks nothing more under FLOOR + 50 core reads; gate.py
@@ -816,6 +818,8 @@ def run_check(key, k, result, log, tick_at=0):
     t = k.get("target") or {}
     if t:  # the key's own workflow and job (keymap.py), the tick it shares its reads in, the window it judges
         env.update(WORKFLOW=t["workflow"], GATE_JOB=t["job"], GATE_JOB_NAME=t["name"], GATE_SHARE_TICK=str(int(tick_at)), GATE_WINDOW_HOURS=WINDOW_HOURS)
+        env["GATE_ALSO_LEGS"] = "\n".join(f"{wf}={name}" for wf, name in keymap.legs(t)[1:])
+        env["GATE_BARE_NAME"] = t.get("bare", "") if len(keymap.legs(t)) > 1 else ""  # a job whose legs are in several workflows' runs: the gate lists them all
     env.pop("ON_ROLLBACK", None)
     env.pop("STOP_ON_ROLLBACK", None)
     argv = ["bash", CANARY_SH, k["since"], iso(now() + e), k["entry"]]
@@ -1091,7 +1095,9 @@ def status(state, as_json=False):
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
         print(f"  next check: {nxt}; ticks with no check: {k['nocheck']}{'; a check is running since ' + k['inflight']['at'] if k.get('inflight') else ''}")
         if k.get("target"):
-            print(f"  judged as {k['target']['workflow']} job {k['target']['job']} (legs named {k['target']['name']})")
+            ls = keymap.legs(k['target'])
+            print(f"  judged as {k['target']['workflow']} job {k['target']['job']} (legs named {k['target']['name']})" if len(ls) == 1 else
+                  f"  judged as job {k['target']['job']} over {len(keymap.workflows(k['target']))} workflows (legs " + "; ".join(f"{wf}: {name}" for wf, name in ls) + ")")
         for pr in k.get("promotions", []):
             print(f"  PROMOTED {pr['at']}: {pr['entry']} -> {pr['entry'].split('@')[0]} on {pr['verdict'][:200]}")
         for rb in k["rollbacks"]:

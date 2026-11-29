@@ -55,6 +55,8 @@
 #   ONCE=1                  one tick, then exit 0 (or 3 under STOP_ON_ROLLBACK), however far UNTIL is: canaryd.py keeps the schedule itself.
 #   GATE_CACHE=<dir>        gate.py's --cache, its cache of GitHub answers (canaryd.py gives it a directory it prunes); unset, gate.py's default.
 #   GATE_JOB, GATE_JOB_NAME  the job id and the GitHub name of its legs the gate judges (canaryd.py takes both, and WORKFLOW, from keymap.py); unset, the JOB's key.
+#   GATE_BARE_NAME           with GATE_ALSO_LEGS: the job's name in its own workflow (gate.py --bare-name).
+#   GATE_ALSO_LEGS           more legs of the job, one `WORKFLOW=PATTERN` a line, when the job's legs are in several workflows' runs (keymap.py's `legs`; gate.py --also-leg).
 #   GATE_SHARE_TICK=<epoch>  the canaryd tick this check is one of: the gate shares the tick's listing of the workflow and judges finished runs (gate.py --share-tick).
 #   GATE_WINDOW_HOURS=<h>   judge at most the last h hours (gate.py --window-hours).
 # A re-route by hand uses the same token and the same fallback, with no watch, no aws and no actions token:
@@ -282,6 +284,8 @@ while [ "$(date -u +%s)" -lt "$until_s" ]; do
     # canaryd.py names the key's own workflow, job and leg name (keymap.py), the tick its reads are shared in, and the window it judges; the gate stops reading at the floor too
     gargs=(job "${GATE_JOB:-${job%%@*}}" --workflow "${WORKFLOW:-lint-test-backend.yml}" ${GATE_JOB_NAME:+--job-name "$GATE_JOB_NAME"} ${GATE_SHARE_TICK:+--share-tick "$GATE_SHARE_TICK"}
       ${GATE_WINDOW_HOURS:+--window-hours "$GATE_WINDOW_HOURS"} --min-remaining 1500 --branch-glob '*' --since "$since")
+    gargs+=(${GATE_BARE_NAME:+--bare-name "$GATE_BARE_NAME"})
+    while IFS= read -r leg; do [ -n "$leg" ] && gargs+=(--also-leg "$leg"); done <<<"${GATE_ALSO_LEGS:-}"
     if [ "${job%%@*}" = "$job" ]; then gargs+=(--baseline-until "$since"); else gargs+=(--split "${job#*@}"); fi # a split has one window and no earlier baseline
     python3 -B "$here/gate.py" --profile ci-runners ${pt[@]+"${pt[@]}"} ${GATE_CACHE:+--cache "$GATE_CACHE"} "${gargs[@]}" --canary ${LIMITS:+--limits "$LIMITS"} >"$out" 2>&1
     code=$?

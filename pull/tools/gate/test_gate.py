@@ -5384,6 +5384,181 @@ class CostIsReportOnly(unittest.TestCase):
 
 # GitHub for gate.py run as the canary runs it: a world file of runs and their jobs, the App's core budget (START less each read), and a log of
 # each read with the budget left before it. GET /rate_limit is no read, as on GitHub.
+class KeyInSeveralWorkflows(unittest.TestCase):
+    """A job whose legs are in the runs of several workflows (keymap.py's `legs`: a reusable workflow's callers, and its own runs) is judged on the legs of
+    all of them, as a split: gate.py job --split 50 --workflow A --job-name PATTERN-A --also-leg B=PATTERN-B --bare-name NAME. LIB is the called workflow
+    (its own runs, bare name), A and B its callers (`<caller job> / <name>`)."""
+    LIB, A, B = "lib.yml", "caller-a.yml", "caller-b.yml"
+    LEG = {LIB: "verify-tools", A: "a-job / verify-tools", B: "b-job / verify-tools"}
+    OPTS = ("--split", "50", "--bare-name", "verify-tools", "--workflow", A, "--job-name", LEG[A], "--also-leg", f"{B}={LEG[B]}")
+
+    def world(self, now, workflows=(A, B), noise=True, failing=()):
+        """Each workflow's runs, 8 of them in the window, the even ones on superci and the odd on Blacksmith, each with its leg and a job that is no leg; with
+        `noise` the other caller's leg name and the bare name in a caller's first run too, failing. `failing`: (workflow, index) of superci legs that fail."""
+        self.runs, FakeGitHub.runs_jobs, rid, self.rid = {w: [] for w in workflows}, {}, 100, {}
+        other = {self.A: self.B, self.B: self.A}
+        for wf in workflows:
+            for i in range(8):
+                rid += 1
+                fl = "superci" if i % 2 == 0 else "blacksmith"
+                made = now - 3000 + 10 * rid
+                end = made + (81 if fl == "superci" else 103)
+                bad = "failure" if (wf, i) in failing else "success"
+                jobs = [gh_job(rid * 10 + 1, rid, 1, bad, made, made + (1 if fl == "superci" else 3), end, fleet=fl, name=self.LEG[wf]),
+                        gh_job(rid * 10 + 2, rid, 1, "success", made, made + 1, made + 11, fleet=fl, name="lint")]
+                if noise and i == 0 and wf in other:
+                    jobs += [gh_job(rid * 10 + k, rid, 1, "failure", made, made + 1, made + 11, fleet=fl, name=name) for k, name in ((3, self.LEG[other[wf]]), (4, "verify-tools"))]
+                FakeGitHub.runs_jobs[rid] = jobs
+                self.rid[(wf, i)] = rid
+                self.runs[wf].append({"id": rid, "created_at": jobs[0]["created_at"], "head_branch": "ci/load-1", "status": "completed", "event": "push"})
+
+    def run_gate(self, now, extra=(), records=None):
+        """cmd_job over the world: (exit code, stdout); an argument gate.py does not know is a refusal (code "refused", its message), not an error. records: the
+        listener's job records, read as superci's side (--superci-source events) instead of GitHub's."""
+        saved = (G.T.GitHub, G.runs_of, G.T.gather, G.T.build, G.T.listener_events, G.alarm_states)
+        self.listed = []
+        G.T.GitHub = FakeGitHub
+        G.runs_of = lambda gh, wf, lo, hi: (self.listed.append(wf), [r for r in self.runs.get(wf, []) if lo <= T.ts(r["created_at"]) <= hi])[1]
+        G.T.gather = lambda *a, **k: {}
+        G.T.build = lambda j, ev: type("TL", (), {"wall": 1.0, "unexplained": 0.5})()
+        G.T.listener_events = lambda profile, lo, hi, where=None: records or []
+        G.alarm_states = lambda *a, **k: {}
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                limits = os.path.join(d, "limits.tsv")
+                with open(limits, "w") as fh:
+                    fh.write("lint-test-backend.yml\tverify-tools\t200\tx\n")
+                err = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err):
+                        a = G.build_parser().parse_args(["--cache", d, "job", "verify-tools", "--branch-glob", "ci/*", "--limits", limits, "--since", T.iso(now - 7200),
+                                                         "--superci-source", "events" if records is not None else "github", *extra])
+                except SystemExit:
+                    return "refused", err.getvalue()[-300:]
+                buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf):
+                        code = a.fn(a)
+                except SystemExit as e:  # the command's own refusal
+                    return ("refused-by-gate" if isinstance(e, getattr(G, "Refused", ())) else "exit"), str(e.code)
+                return code, buf.getvalue()
+        finally:
+            G.T.GitHub, G.runs_of, G.T.gather, G.T.build, G.T.listener_events, G.alarm_states = saved
+
+    def test_the_legs_of_both_callers_runs_are_judged_and_each_workflow_is_listed_once(self):
+        now = time.time()
+        self.world(now, noise=False)
+        code, out = self.run_gate(now, self.OPTS)
+        self.assertIn(code, (0, 1), out)
+        self.assertRegex(out, r"failures \(superci\)\s+0 of 8", "4 superci runs of each caller's workflow")
+        self.assertEqual(sorted(self.listed), [self.A, self.B], "one listing of each workflow")
+        self.assertIn(f"workflow {self.A}, {self.B}", out)
+
+    def test_a_job_is_a_leg_only_by_the_name_its_own_workflow_gives_it(self):
+        now = time.time()
+        self.world(now)  # the other caller's leg name, the bare name and `lint` are in the runs too, failing or not
+        code, out = self.run_gate(now, self.OPTS)
+        self.assertIn(code, (0, 1), out)
+        self.assertRegex(out, r"failures \(superci\)\s+0 of 8", "a failing job named as the other caller's leg, or bare, is no leg of this workflow")
+
+    def test_a_failing_leg_in_the_second_callers_runs_is_counted(self):
+        now = time.time()
+        self.world(now, noise=False, failing={(self.B, 0), (self.B, 2)})
+        code, out = self.run_gate(now, self.OPTS)
+        self.assertRegex(out, r"failures \(superci\)\s+2 of 8")
+
+    def test_a_canary_line_never_says_such_a_key_is_ready_to_ramp(self):
+        now = time.time()
+        self.world(now, noise=False)
+        code, out = self.run_gate(now, self.OPTS + ("--canary",))
+        line = next((l for l in out.splitlines() if l.startswith("canary ")), out)
+        self.assertIn("[ramp: no, a key judged over several workflows is judged only as a split]", line, "a promotion would leave it with no check: the whole job is refused")
+        self.assertNotIn("[ramp: ready]", line)
+
+    def test_a_whole_job_with_legs_in_several_workflows_is_refused_not_pooled_across_callers(self):
+        now = time.time()
+        self.world(now)
+        code, out = self.run_gate(now, ("--workflow", self.A, "--job-name", self.LEG[self.A], "--also-leg", f"{self.B}={self.LEG[self.B]}"))
+        self.assertEqual(code, "refused-by-gate", out)
+        self.assertIn("is judged only as a split", out)
+        self.assertEqual(self.listed, [], "and nothing is read")
+
+    def test_an_also_leg_that_is_not_a_workflow_and_a_pattern_is_refused(self):
+        now = time.time()
+        self.world(now)
+        code, out = self.run_gate(now, ("--split", "50", "--workflow", self.A, "--also-leg", "caller-b.yml"))
+        self.assertEqual(code, "exit", out)
+        self.assertIn("--also-leg 'caller-b.yml' is not WORKFLOW=PATTERN", out)
+
+    def test_each_leg_is_named_as_its_shard_in_its_callers_runs(self):
+        self.assertTrue(hasattr(G, "leg_namer"), "the gate names each leg of a key in several workflows")
+        leg_of = G.leg_namer([(self.LIB, "verify-tools"), (self.A, "a-job / verify-tools"), (self.B, "page * / verify-tools")], "verify-tools")
+        self.assertEqual(leg_of(self.LIB, "verify-tools (2)"), ("verify-tools (2)", None), "the own run's leg: its name")
+        self.assertEqual(leg_of(self.A, "verify-tools (2)", True), ("a-job / verify-tools (2)", None), "a record's bare name in a caller's run: REST's name")
+        self.assertEqual(leg_of(self.A, "verify-tools (2)"), (None, "no"), "REST's never is bare there: that is another job")
+        self.assertEqual(leg_of(self.A, "a-job / verify-tools (2)"), ("a-job / verify-tools (2)", None), "REST's name: as it is")
+        self.assertEqual(leg_of(self.B, "verify-tools (2)", True), ("page * / verify-tools (2)", None), "a caller named by an expression: the record cannot tell the page")
+        self.assertEqual(leg_of(self.B, "page 7 / verify-tools (2)"), ("page * / verify-tools (2)", None), "so REST's name is the same shard")
+        self.assertEqual(leg_of(self.A, "b-job / verify-tools"), (None, "no"))
+        self.assertEqual(leg_of("other.yml", "verify-tools"), (None, "no"))
+        two = G.leg_namer([(self.A, "one / verify-tools"), (self.A, "two / verify-tools")], "verify-tools")
+        self.assertEqual(two(self.A, "verify-tools", True), (None, "ambiguous"), "two caller jobs of one workflow: a bare name does not tell")
+        self.assertEqual(two(self.A, "two / verify-tools"), ("two / verify-tools", None))
+
+
+class KeyInSeveralWorkflowsRecords(unittest.TestCase):
+    """The same key judged from the listener's job records, superci's side of production's gate. The listener writes a record with the workflow of the CALLED
+    file (`JobWorkflowRef`) and the job's name from its message, without the caller's prefix; a dispatched job's record has the CALLER's file instead
+    (`github.workflow_ref` of the job request). Either way the caller is the workflow of the run the record belongs to."""
+    LIB, A, B = KeyInSeveralWorkflows.LIB, KeyInSeveralWorkflows.A, KeyInSeveralWorkflows.B
+    LEG, OPTS = KeyInSeveralWorkflows.LEG, KeyInSeveralWorkflows.OPTS
+
+    def check(self, shape, extra_records=(), failing=()):
+        """(code, output, the gate's observations by fleet): superci's 4 runs of each caller are records of `shape` (called: workflow_ref the called file and the bare name; dispatch: the
+        caller's file, `dispatch`, the bare name too), Blacksmith's 4 runs of each are REST."""
+        now = time.time()
+        host = KeyInSeveralWorkflows()
+        host.world(now, workflows=(self.A, self.B), noise=False)
+        recs = []
+        for wf in (self.A, self.B):
+            for i in range(0, 8, 2):
+                rid = host.rid[(wf, i)]
+                made = now - 3000 + 10 * rid
+                e = record(f"{wf[:8]}{i}", 1, 81, "failure" if (wf, i) in failing else "success", queued_at=made, name="verify-tools", run=rid, branch="ci/load-1",
+                           workflow=self.LIB if shape == "called" else wf)
+                recs.append(dict(e, runner="superci-i-1", **({"dispatch": True} if shape == "dispatch" else {})))
+        code, out = host.run_gate(now, self.OPTS, records=recs + list(extra_records))
+        return code, out, host
+
+    def test_records_of_the_called_file_are_the_callers_legs_and_pair_with_blacksmiths(self):
+        code, out, host = self.check("called")
+        self.assertIn(code, (0, 1), out)
+        self.assertRegex(out, r"failures \(superci\)\s+0 of 8", out)
+        self.assertRegex(out, r"8 jobs from the listener's job records", "4 records of each caller's runs: the run's workflow, not the record's, says the caller")
+        self.assertIn("2 shards paired of 2 seen (0 on superci only, 0 on Blacksmith only)", out, "a record's leg pairs with Blacksmith's in its own caller's runs")
+        self.assertIn("a-job / verify-tools: superci 81.0 s (4 legs) / Blacksmith 100.0 s (4 legs)", out)
+        self.assertIn("b-job / verify-tools: superci 81.0 s (4 legs) / Blacksmith 100.0 s (4 legs)", out)
+        self.assertIn("0 named like a leg whose run the listing lacks", out)
+
+    def test_a_dispatched_records_caller_file_and_its_rest_job_name_match_the_same_leg(self):
+        code, out, host = self.check("dispatch")
+        self.assertIn(code, (0, 1), out)
+        self.assertRegex(out, r"8 jobs from the listener's job records \(GitHub read for the created_at of 8 dispatched jobs\)", out)
+        self.assertRegex(out, r"PASS\s+dispatched wait from GitHub\s+8 of 8", "each dispatched record is found among its run's REST jobs, by the leg's name")
+        self.assertIn("2 shards paired of 2 seen", out)
+
+    def test_a_record_whose_run_is_not_listed_is_left_out_and_counted_not_guessed(self):
+        stray = record("stray", 1, 81, run=999999, queued_at=time.time() - 1800, name="verify-tools", workflow=self.LIB)
+        other = record("other", 1, 81, run=999998, queued_at=time.time() - 1800, name="something else", workflow=self.LIB)
+        code, out, host = self.check("called", extra_records=[stray, other])
+        self.assertRegex(out, r"8 jobs from the listener's job records", "the stray is not a leg")
+        self.assertIn("1 named like a leg whose run the listing lacks", out)
+
+    def test_a_failing_record_in_the_second_callers_run_is_counted(self):
+        code, out, host = self.check("called", failing={(self.B, 0), (self.B, 2)})
+        self.assertRegex(out, r"failures \(superci\)\s+2 of 8", out)
+
+
 WORLD_GH = r'''#!/usr/bin/env python3
 import fcntl, json, os, re, sys
 from datetime import datetime, timezone
@@ -5401,7 +5576,8 @@ lock.close()
 ts = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 m = re.search(r"actions/workflows/([^/]+)/runs\?created=([^.]+)\.\.([^&]+)&per_page=(\d+)(?:&page=(\d+))?", path)
 if m:
-    runs = [r for r in w["runs"] if ts(m.group(2)) <= ts(r["created_at"]) <= ts(m.group(3))]
+    ids = w.get("by_workflow", {}).get(m.group(1))  # a world of several workflows lists each one's runs; else every workflow lists them all
+    runs = [r for r in w["runs"] if (ids is None or r["id"] in ids) and ts(m.group(2)) <= ts(r["created_at"]) <= ts(m.group(3))]
     per, page = int(m.group(4)), int(m.group(5) or 1)
     print(json.dumps({"total_count": len(runs), "workflow_runs": runs[(page - 1) * per: page * per]})); sys.exit(0)
 m = re.search(r"actions/runs/(\d+)/jobs", path)
@@ -5428,7 +5604,7 @@ class CanaryReads(unittest.TestCase):
             fh.write("lint-test-backend.yml\tverify-tools\t200\tx\n")
         self.now = time.time()
 
-    def set_world(self, runs, start=4000, done=lambda r: True):
+    def set_world(self, runs, start=4000, done=lambda r: True, by_workflow=None):
         jobs = {}
         for r in runs:
             t = T.iso(T.ts(r["created_at"]) + 5)
@@ -5437,7 +5613,7 @@ class CanaryReads(unittest.TestCase):
                                   for k, name in enumerate(("verify-tools", "mind-snapshot"))]
             r["status"] = "completed" if done(r) else "in_progress"
         with open(self.world, "w") as fh:
-            json.dump({"start": start, "runs": runs, "jobs": jobs}, fh)
+            json.dump({"start": start, "runs": runs, "jobs": jobs, "by_workflow": by_workflow or {}}, fh)
 
     def runs(self, n):
         return [{"id": 100 + i, "created_at": T.iso(self.now - 7000 + 20 * i), "head_branch": "main", "head_sha": f"s{i}", "event": "pull_request"} for i in range(n)]
@@ -5497,6 +5673,18 @@ class CanaryReads(unittest.TestCase):
                 self.assertTrue(any(T.iso(self.now - 28 * 3600)[:13] in p for p in listings), f"the baseline's own window is listed ({listings})")
             else:
                 self.assertEqual(len(listings), 2, f"the next tick lists only the runs since the last listing ({listings})")
+    def test_a_key_in_two_workflows_lists_each_once_for_every_key_of_the_tick(self):
+        a, b = self.runs(4), [dict(r, id=r["id"] + 100) for r in self.runs(4)]
+        self.set_world(a + b, by_workflow={"caller-a.yml": [r["id"] for r in a], "caller-b.yml": [r["id"] for r in b]})
+        tick = str(int(self.now))
+        p = self.gate("verify-tools", "--workflow", "caller-a.yml", "--also-leg", "caller-b.yml=mind-snapshot", "--split", "50", "--share-tick", tick, "--min-remaining", "1500")
+        first = [path for _, path in self.reads()]
+        listed = collections.Counter(path.split("/workflows/")[1].split("/")[0] for path in first if "/workflows/" in path)
+        self.assertEqual(dict(listed), {"caller-a.yml": 2, "caller-b.yml": 2}, f"each workflow's runs listed once (its total, then its one page): {first} {p.stderr[-300:]}")
+        self.assertEqual(sorted(int(path.split("runs/")[1].split("/")[0]) for path in first if "/jobs" in path), sorted(r["id"] for r in a + b), "the jobs of every run of both")
+        self.gate("mind-snapshot", "--workflow", "caller-b.yml", "--split", "50", "--share-tick", tick, "--min-remaining", "1500")
+        self.assertEqual(self.reads(), [], "a second key of one of the workflows, in the same tick, reads nothing: the listing and the jobs are shared")
+
 
 if __name__ == "__main__":
     unittest.main()

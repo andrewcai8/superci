@@ -75,7 +75,8 @@ def keys_by_workflow(keymap, sizes=(4, 8)):
     out = {}
     for key, t in sorted(keymap["keys"].items()):
         if "unresolved" not in t and set(t["sizes"]) & set(sizes):
-            out.setdefault(t["workflow"], []).append(key)
+            for wf in dict.fromkeys(l["workflow"] for l in t["legs"]) if t.get("legs") else [t["workflow"]]:  # each workflow a key's legs are in is listed for it
+                out.setdefault(wf, []).append(key)
     return out
 
 

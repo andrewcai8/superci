@@ -301,7 +301,7 @@ def run_key(key, window, a, outdir):
         run.error = f"keymap.py does not resolve it, so its runs are unknown: {why}"
         return run
     argv = ["--profile", a.profile, "--cache", a.cache] + (["--personal-token"] if a.personal_token else []) + [
-        "job", target["job"], "--workflow", target["workflow"], "--job-name", target["name"], "--branch-glob", "*", "--since", T.iso(since),
+        "job", target["job"], *keymap.gate_args(target), "--branch-glob", "*", "--since", T.iso(since),
         "--min-remaining", str(SR.MIN_REMAINING)] + (["--until", T.iso(until)] if until else ["--share-tick", str(int(getattr(a, "tick", 0) or time.time()))]) + (
         ["--window-hours", f"{a.window_hours:g}"] if a.window_hours else []) + (
         ["--split", pct] if pct else ["--baseline-until", T.iso(since)]) + (["--limits", a.limits] if a.limits else [])
@@ -753,7 +753,7 @@ def judge(a, keys, windows, now, readers=None, run_key_fn=None, stall_fn=None, o
         gates += [not_read("stalls", f"region {r}", "no key has a window") for r in regions]
     else:
         try:
-            workflows = sorted({t["workflow"] for t in (target_of(k, a)[0] for k in keys) if t})
+            workflows = sorted({wf for t in (target_of(k, a)[0] for k in keys) if t for wf in keymap.workflows(t)})
             decisions = stall_fn(a, plane, regions) if stall_fn else stall_round(a, plane, regions, gh, workflows)
             gates += stall_gates(decisions, regions)
         except SR.ReadFloor as e:
@@ -806,8 +806,9 @@ def read_plan(a, keys, windows, client, now):
             continue
         hi = w[1] or now
         lo = max(w[0], hi - 3600 * a.window_hours) if a.window_hours else w[0]
-        old = spans.get((target["workflow"], w[1] is None))
-        spans[(target["workflow"], w[1] is None)] = (min(lo, old[0]), max(hi, old[1])) if old else (lo, hi)
+        for wf in keymap.workflows(target):  # a key whose legs are in several workflows' runs reads each of them
+            old = spans.get((wf, w[1] is None))
+            spans[(wf, w[1] is None)] = (min(lo, old[0]), max(hi, old[1])) if old else (lo, hi)
     out = []
     for (wf, live), (lo, hi) in sorted(spans.items()):
         runs = G.listed_runs(client, a.cache, wf, lo, hi, a.tick) if live else G.runs_of(client, wf, lo, hi)

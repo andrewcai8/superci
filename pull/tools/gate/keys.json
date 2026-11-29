@@ -1,13 +1,64 @@
 {
  "keys": {
   "acid-ci": {
-   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "acid-ci",
+   "job": "acid-ci",
+   "legs": [
+    {
+     "name": "acid-ci",
+     "workflow": "acid-ci.yml"
+    },
+    {
+     "name": "checks / acid-ci",
+     "workflow": "acid-runtime.yml"
+    }
+   ],
+   "name": "acid-ci",
+   "sizes": [
+    2
+   ],
+   "via": "acid-ci.yml, on its own (pull_request) and called by acid-runtime.yml:checks",
+   "workflow": "acid-ci.yml"
   },
   "acid-ci/changes": {
-   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "changes",
+   "job": "changes",
+   "legs": [
+    {
+     "name": "changes",
+     "workflow": "acid-ci.yml"
+    },
+    {
+     "name": "checks / changes",
+     "workflow": "acid-runtime.yml"
+    }
+   ],
+   "name": "changes",
+   "sizes": [
+    2
+   ],
+   "via": "acid-ci.yml, on its own (pull_request) and called by acid-runtime.yml:checks",
+   "workflow": "acid-ci.yml"
   },
   "acid-ci/checks": {
-   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "checks",
+   "job": "checks",
+   "legs": [
+    {
+     "name": "checks",
+     "workflow": "acid-ci.yml"
+    },
+    {
+     "name": "checks / checks",
+     "workflow": "acid-runtime.yml"
+    }
+   ],
+   "name": "checks",
+   "sizes": [
+    4
+   ],
+   "via": "acid-ci.yml, on its own (pull_request) and called by acid-runtime.yml:checks",
+   "workflow": "acid-ci.yml"
   },
   "acid-runtime/maintain": {
    "job": "maintain",
@@ -216,6 +267,9 @@
    ],
    "workflow": "ci-cache-warm.yml"
   },
+  "check": {
+   "unresolved": "queue-admission.yml:check is named by an expression alone (${{ matrix.check }}): its legs cannot be told from the workflow's other jobs"
+  },
   "claimed": {
    "job": "claimed",
    "name": "claimed",
@@ -303,6 +357,14 @@
     4
    ],
    "workflow": "lint-test-backend.yml"
+  },
+  "deploy-download/publish": {
+   "job": "publish",
+   "name": "publish",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-download.yml"
   },
   "deploy-infra/build": {
    "job": "build",
@@ -415,6 +477,30 @@
     4
    ],
    "workflow": "deploy-t3-host.yml"
+  },
+  "deploy-tool/build": {
+   "job": "build",
+   "name": "build",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-tool.yml"
+  },
+  "deploy-tool/publish": {
+   "job": "publish",
+   "name": "publish",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-tool.yml"
+  },
+  "dispatch": {
+   "job": "dispatch",
+   "name": "dispatch",
+   "sizes": [
+    2
+   ],
+   "workflow": "main-full.yml"
   },
   "docker": {
    "job": "docker",
@@ -698,7 +784,24 @@
    "workflow": "lint-test-backend.yml"
   },
   "main-health": {
-   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "main health",
+   "job": "main-health",
+   "legs": [
+    {
+     "name": "main health",
+     "workflow": "selected-backend-tests.yml"
+    },
+    {
+     "name": "page * / main health",
+     "workflow": "lint-test-backend.yml"
+    }
+   ],
+   "name": "main health",
+   "sizes": [
+    2
+   ],
+   "via": "selected-backend-tests.yml, on its own (schedule, workflow_dispatch) and called by lint-test-backend.yml:integrations",
+   "workflow": "selected-backend-tests.yml"
   },
   "main-only": {
    "job": "main-only",
@@ -760,15 +863,28 @@
    "unresolved": "mind-system-prompt.yml:report is named by an expression alone (${{ github.event.action == 'edited' && !github.event.changes.base.ref && 'Mind prompt metadata edit' || 'Mind system prompt diff' }}): its legs cannot be told from the workflow's other jobs"
   },
   "no-gel-gate": {
-   "unresolved": "no-gel-gate.yml runs on its own (workflow_dispatch) and when 2 jobs call it: its legs are in more than one workflow's runs"
-  },
-  "no-gel-verdict": {
-   "job": "no-gel-verdict",
-   "name": "no-gel-verdict",
-   "sizes": [
-    2
+   "bare": "Plain world no-Gel gate *",
+   "job": "no-gel-gate",
+   "legs": [
+    {
+     "name": "Plain world no-Gel gate *",
+     "workflow": "no-gel-gate.yml"
+    },
+    {
+     "name": "no-gel-gate / Plain world no-Gel gate *",
+     "workflow": "lint-test-backend.yml"
+    },
+    {
+     "name": "no-gel-gate / Plain world no-Gel gate *",
+     "workflow": "plain-world-bake.yml"
+    }
    ],
-   "workflow": "lint-test-backend.yml"
+   "name": "Plain world no-Gel gate *",
+   "sizes": [
+    4
+   ],
+   "via": "no-gel-gate.yml, on its own (workflow_dispatch) and called by lint-test-backend.yml:no-gel-gate, plain-world-bake.yml:no-gel-gate",
+   "workflow": "no-gel-gate.yml"
   },
   "owed-input": {
    "job": "owed-input",
@@ -869,7 +985,24 @@
    "workflow": "evals-qualify.yml"
   },
   "queue-head/queue": {
-   "unresolved": "queue-head.yml runs only when another workflow calls it, and 2 jobs do (main-doctor.yml:queue, trunk-impacted-targets.yml:queue): its legs are in more than one workflow's runs"
+   "bare": "Queue head",
+   "job": "queue",
+   "legs": [
+    {
+     "name": "queue / Queue head",
+     "workflow": "main-doctor.yml"
+    },
+    {
+     "name": "queue / Queue head",
+     "workflow": "trunk-impacted-targets.yml"
+    }
+   ],
+   "name": "queue / Queue head",
+   "sizes": [
+    2
+   ],
+   "via": "queue-head.yml called by main-doctor.yml:queue, trunk-impacted-targets.yml:queue",
+   "workflow": "main-doctor.yml"
   },
   "queue-mirrors": {
    "job": "queue-mirrors",
@@ -972,7 +1105,48 @@
    "workflow": "council-runner-ci.yml"
   },
   "seal": {
-   "unresolved": "world-receipt.yml runs only when another workflow calls it, and 9 jobs do (verify-archive-return.yml:receipt, verify-backend.yml:receipt, verify-extsync-v4.yml:receipt, verify-extsync-v4.yml:receipt-all, verify-no-instant.yml:receipt, verify-one-database.yml:receipt, verify-one-database.yml:receipt-all, verify-owner-fence.yml:receipt, verify-snapchat.yml:receipt): its legs are in more than one workflow's runs"
+   "bare": "Seal *'s receipt",
+   "job": "seal",
+   "legs": [
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-archive-return.yml"
+    },
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-backend.yml"
+    },
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-extsync-v4.yml"
+    },
+    {
+     "name": "Receipt (all) / Seal *'s receipt",
+     "workflow": "verify-extsync-v4.yml"
+    },
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-one-database.yml"
+    },
+    {
+     "name": "Receipt (all) / Seal *'s receipt",
+     "workflow": "verify-one-database.yml"
+    },
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-owner-fence.yml"
+    },
+    {
+     "name": "Receipt / Seal *'s receipt",
+     "workflow": "verify-snapchat.yml"
+    }
+   ],
+   "name": "Receipt / Seal *'s receipt",
+   "sizes": [
+    2
+   ],
+   "via": "world-receipt.yml called by verify-archive-return.yml:receipt, verify-backend.yml:receipt, verify-extsync-v4.yml:receipt, verify-extsync-v4.yml:receipt-all, verify-one-database.yml:receipt, verify-one-database.yml:receipt-all, verify-owner-fence.yml:receipt, verify-snapchat.yml:receipt",
+   "workflow": "verify-archive-return.yml"
   },
   "secret-scan": {
    "job": "secret-scan",
@@ -983,10 +1157,45 @@
    "workflow": "secret-scan.yml"
   },
   "selected-backend-tests/select": {
-   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "select",
+   "job": "select",
+   "legs": [
+    {
+     "name": "select",
+     "workflow": "selected-backend-tests.yml"
+    },
+    {
+     "name": "page * / select",
+     "workflow": "lint-test-backend.yml"
+    }
+   ],
+   "name": "select",
+   "sizes": [
+    2
+   ],
+   "via": "selected-backend-tests.yml, on its own (schedule, workflow_dispatch) and called by lint-test-backend.yml:integrations",
+   "workflow": "selected-backend-tests.yml"
   },
   "selected-backend-tests/test": {
-   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "selected * (*)",
+   "job": "test",
+   "legs": [
+    {
+     "name": "selected * (*)",
+     "workflow": "selected-backend-tests.yml"
+    },
+    {
+     "name": "page * / selected * (*)",
+     "workflow": "lint-test-backend.yml"
+    }
+   ],
+   "name": "selected * (*)",
+   "sizes": [
+    4,
+    8
+   ],
+   "via": "selected-backend-tests.yml, on its own (schedule, workflow_dispatch) and called by lint-test-backend.yml:integrations",
+   "workflow": "selected-backend-tests.yml"
   },
   "selected-integrations": {
    "job": "selected-integrations",
@@ -1117,7 +1326,24 @@
    "workflow": "testflight.yml"
   },
   "tests": {
-   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+   "bare": "tests",
+   "job": "tests",
+   "legs": [
+    {
+     "name": "tests",
+     "workflow": "acid-ci.yml"
+    },
+    {
+     "name": "checks / tests",
+     "workflow": "acid-runtime.yml"
+    }
+   ],
+   "name": "tests",
+   "sizes": [
+    4
+   ],
+   "via": "acid-ci.yml, on its own (pull_request) and called by acid-runtime.yml:checks",
+   "workflow": "acid-ci.yml"
   },
   "tool-e2e": {
    "job": "tool-e2e",
@@ -1221,6 +1447,14 @@
    "sizes": [
     4,
     8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-verdict": {
+   "job": "unit-verdict",
+   "name": "unit-verdict",
+   "sizes": [
+    2
    ],
    "workflow": "lint-test-backend.yml"
   },
@@ -1343,38 +1577,6 @@
     2
    ],
    "workflow": "verify-no-gel.yml"
-  },
-  "verify-no-instant/journey": {
-   "job": "journey",
-   "name": "journey",
-   "sizes": [
-    4
-   ],
-   "workflow": "verify-no-instant.yml"
-  },
-  "verify-no-instant/pin": {
-   "job": "pin",
-   "name": "pin",
-   "sizes": [
-    4
-   ],
-   "workflow": "verify-no-instant.yml"
-  },
-  "verify-no-instant/plan": {
-   "job": "plan",
-   "name": "plan",
-   "sizes": [
-    2
-   ],
-   "workflow": "verify-no-instant.yml"
-  },
-  "verify-no-instant/verdict": {
-   "job": "verdict",
-   "name": "verdict",
-   "sizes": [
-    2
-   ],
-   "workflow": "verify-no-instant.yml"
   },
   "verify-one-database/all-result": {
    "job": "all-result",
@@ -1505,5 +1707,5 @@
    "workflow": "lint-test-backend.yml"
   }
  },
- "megpt": "8d0b3f124ce4ba42ae170f57962194ebab285456"
+ "megpt": "c3c880167aa127cf1d68b03d94089723c6590021"
 }

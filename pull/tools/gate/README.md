@@ -52,6 +52,10 @@ tool reads, so every row below is decided by one code path. What differs from re
   path. Any other partial record (a completion after a listener restart, start unknown) is left out.
 - A job in a reusable workflow carries the called workflow's file in `workflow_ref`, so `--workflow` must name that file, not the caller's, and the
   job's name is the message's, which may lack the `caller / ` prefix REST names carry. Neither is checked against live messages yet.
+  A job whose legs are in several workflows' runs (`--also-leg`, keymap.py's `legs`) does not read either: the caller of a record is the workflow of the run it
+  belongs to (a dispatched job's record names the caller's file, any other the called file), its name is taken bare or prefixed and renamed to the leg's name
+  in that caller's runs, and a record named like a leg whose run is not in the listing, or whose caller job a bare name does not tell, is left out and counted.
+  Such a key is judged only as a split (`--split`): a whole job is refused, and its canary line never says `[ramp: ready]`.
 - Unexplained time is accounted to the moment the job's runner took it (a record has no steps); the row is about the plane's time.
 - A window from before the first record (the listener writes them from the release that carried them) has none: `auto` reads GitHub there.
   Force one with `--superci-source events` or `github`.
@@ -401,7 +405,8 @@ ready.py --keys unit-tests@50 --window unit-tests@50=2026-11-29T10:00:00Z       
 | identity target (report-only) | size | how far the size is from `IDENTITY_TARGET`, what to top up towards: the list's peaks / 0.7 (identity-starved fires at 70%) plus headroom, 4cpu 700 and 8cpu 500. Printed as `INFO`, never blocks |
 | cost (report-only) | plane | `../cost/costline.py`'s rolling 7-day list-priced $/job, with Blacksmith's billed $/job for the same jobs, each set's line and the last 24 h's split under it. Printed as `INFO` in every run, kept in the JSON (`cost`) and in canaryd's hourly row; never makes a key or the plane NOT READY, and nothing is held or rolled back on cost (the listener's spend caps are the runaway guard) |
 
-GitHub reads: a key is judged against its own workflow, job and legs (`keymap.py`), over at most the last `--window-hours` (canaryd's 24) of its window,
+GitHub reads: a key is judged against its own workflow, job and legs (`keymap.py`; a job of a reusable workflow with several callers, or one that also runs on its own,
+against the legs in every one of those workflows' runs, one shared listing of each workflow), over at most the last `--window-hours` (canaryd's 24) of its window,
 from one listing of each workflow shared by every key and the stall round of the run (`gate.py --share-tick`), and each finished run's jobs read once into
 `--cache`. On the listener `canaryd.py ready` passes `GATE_CACHE`, which the canary's ticks have filled for the same window, so a run adds about one listing
 a workflow and the logs of slow setup steps (for the 60 routed keys over 23 workflows at peak: 58 listing reads; the jobs of runs finished since the last tick
