@@ -25,7 +25,7 @@
     "superci-4cpu": {
       "cpu": 4,
       "split": 1,
-      "max": 400,
+      "max": 800,
       "disk_gb": 60,
       "disk_mbps": 1000,
       "disk_iops": 4000,
@@ -35,7 +35,7 @@
     "superci-8cpu": {
       "cpu": 8,
       "split": 1,
-      "max": 600,
+      "max": 900,
       "disk_gb": 80,
       "types": ["m8a.2xlarge"],
       "on_demand": true
@@ -123,8 +123,8 @@
     "workflow_refs": ["/ci-cache-warm\\.yml@"],
     "jobs": []
   },
-  "daily_usd": 3000,
-  "monthly_usd": 45000,
+  "daily_usd": 5000,
+  "monthly_usd": 152000,
   "on_demand_share": 0.1,
   "job_minutes": 360,
   "margin_minutes": 30,
