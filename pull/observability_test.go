@@ -383,7 +383,7 @@ func TestSpotPricesAreFetchedForTheDispatchSetsTypesToo(t *testing.T) {
 		}
 	}
 	got := l.priceTypes()
-	for _, want := range []string{"m8a.2xlarge", "m8azn.xlarge", "c8a.large"} {
+	for _, want := range []string{"m8a.2xlarge", "m8azn.xlarge", "m8a.large"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("spot prices are fetched for %v, without %s", got, want)
 		}

@@ -192,8 +192,8 @@ func TestAWeightChangeAppliesToTheNextLaunches(t *testing.T) {
 // last region the rest, and a region's shortfall asked of the other.
 func TestSpotStillSplitsByTheWeightsWithOrWithoutTheSwitch(t *testing.T) {
 	for _, on := range []bool{false, true} {
-		spot := map[string]int{"c8a.large/spot": 1000}
-		sf := odSet(t, "superci-2cpu", 2, 1, on, spot, maps(spot))
+		spot := map[string]int{"c8a.4xlarge/spot": 1000}
+		sf := odSet(t, "superci-16cpu", 2, 1, on, spot, maps(spot))
 		got := inRegion(sf.Launch(context.Background(), "s1", 9, 0))
 		if got["us-east-1"] != 6 || got["us-east-2"] != 3 {
 			t.Fatalf("switch %v: 9 spot machines at 2:1 started as %v, want 6 and 3", on, got)
@@ -202,7 +202,7 @@ func TestSpotStillSplitsByTheWeightsWithOrWithoutTheSwitch(t *testing.T) {
 		if got := inRegion(sf.Launch(context.Background(), "s2", 1, 0)); got["us-east-2"] != 1 {
 			t.Fatalf("switch %v: 1 spot machine at 2:1 started as %v, want it in us-east-2 as the floors leave it", on, got)
 		}
-		sf = odSet(t, "superci-2cpu", 2, 1, on, spot, map[string]int{})
+		sf = odSet(t, "superci-16cpu", 2, 1, on, spot, map[string]int{})
 		if got := inRegion(sf.Launch(context.Background(), "s3", 9, 0)); got["us-east-2"] != 0 || got["us-east-1"] != 9 {
 			t.Fatalf("switch %v: with us-east-2 out of spot, 9 started as %v, want all 9 in us-east-1", on, got)
 		}

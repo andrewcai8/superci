@@ -287,13 +287,13 @@ A push's jobs arrive together, so it is warm more often than independent jobs wo
 
 | Label | Types | Max machines | Disk |
 | --- | --- | --- | --- |
-| superci-2cpu | 18 `.large` of c5, c5a, c6a, c6i, c7a, c7i, c7i-flex, c8a, c8i, m5, m5a, m6a, m6i, m7a, m7i, m7i-flex, m8a, m8i | 600 | 40 GB |
+| superci-2cpu | m8a.large (2 vCPU, 8 GiB), then r8a.large, on demand | 600 | 40 GB |
 | superci-4cpu | m8azn.xlarge (5 GHz), m8a.xlarge, r8a.xlarge | 1,200 | 60 GB |
 | superci-8cpu | m8a.2xlarge (8 vCPU, 32 GiB) alone, on demand: the 8 vCPU instance-type trial (it was m8azn.3xlarge, then m8a.2xlarge) | 600 | 80 GB |
 | superci-16cpu | `.4xlarge` | 100 | 120 GB |
 | superci-32cpu | 17 `.8xlarge` (no c5) | 50 | 150 GB |
 
-Memory is 2 GiB per vCPU (c families), 4 (m) or 8 (r); the 4 and 8 vCPU sizes have 4 or more, as Blacksmith's runners do, since a unit-test leg needs 11 GB on 4 vCPUs. The root grows to the disk at boot: the image's own cloud-init does not grow it. One set hands out about 15 jobs a second; `"split": K`
+Memory is 2 GiB per vCPU (c families), 4 (m) or 8 (r); the 2, 4 and 8 vCPU sizes have 4 or more, as Blacksmith's runners do, since a unit-test leg needs 11 GB on 4 vCPUs. On 2 vCPUs (Nov 29 lab, megpt-mono's 2 vCPU job commands run by hand on the pinned image, each in a cgroup of its own): the most a job held was lint-test-backend's unit plan, 1,775 MiB anonymous, which left a c8a.large (4 GiB) 1.4 GiB available with no runner on it; t3-environment-ci's pnpm install ran 42 s there against 22 s on an m8a.large, the same CPU, its writes held to the smaller page cache. The root grows to the disk at boot: the image's own cloud-init does not grow it. One set hands out about 15 jobs a second; `"split": K`
 runs a size as K sets (`superci-4cpu`, `superci-4cpu-2`, …), each carrying the size's label, and GitHub spreads the
 label's jobs across them (measured below). A split changes at the next start. A set the config no longer has is
 drained first: its session asks for no job (max 0), its machines end as their jobs complete or as idle supply, and

@@ -9,6 +9,7 @@ var onDemandListPrice = map[string]float64{
 	"m8azn.xlarge":  0.41292,
 	"m8azn.3xlarge": 1.23876,
 	"r8a.xlarge":    0.31952,
+	"r8a.large":     0.15976,
 
 	"c8a.large":   0.10777,
 	"c8a.xlarge":  0.21554,

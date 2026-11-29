@@ -19,7 +19,8 @@
       "split": 1,
       "max": 600,
       "disk_gb": 40,
-      "types": ["c8a.large", "m8a.large", "c8i.large", "m8i.large", "c7a.large", "m7a.large", "c7i.large", "m7i.large", "c6i.large", "m6i.large", "c6a.large", "m6a.large"]
+      "types": ["m8a.large", "r8a.large"],
+      "on_demand": true
     },
     "superci-4cpu": {
       "cpu": 4,
