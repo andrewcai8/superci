@@ -16,10 +16,27 @@
 #   superci-pull-listener        the version its Auto Scaling group launches names an image that exists and is available
 #                                (Amazon's AL2023, not the pin); its DeprecationTime is printed as a note
 #   another deployment's         (tagged superci-pull-deployment=<other>: a dev listener's) is noted, not checked
-#   any other                    is retired: fails, with the delete-launch-template line to run by hand. Never deleted here.
+#   any other                    is retired: fails, with the delete-launch-template line to run by hand. `check` never deletes it;
+#                                `retire` (below) deletes the hibernated pool's of a type that left its size.
 # Prints a line per check and exits 1 when any fails.
 #
 #   pull/deploy/templates.sh check [--pre-upload] [--commit <rev>]
+#   pull/deploy/templates.sh retire [--dry-run] [--commit <rev>]
+#
+# retire deletes the launch templates `check` calls retired, and only the ones that are the release's own to retire, judged by the
+# released commit's config alone: it refuses before any EC2 call (exit 1, one line) with no --commit, a commit whose pull/config.json
+# cannot be read, or one from before the pin, and never falls back to this checkout's config as `check` does. A
+# type that left a size leaves its hibernated template behind (the listener makes templates and never deletes one; the release that
+# drops a type is the one that must clean up, or verify-release.sh fails on it for ever). release.sh runs it after the listener's
+# restart and before verify-release.sh. For each retired template it reads its id and name again, and deletes it only when all hold:
+#   - the name starts with superci-pull- (a template of another name, found by its purpose tag alone, is refused);
+#   - the name is <deployment>-<size>-hib-<type> of a size of the release's own config (config.json under override.json);
+#   - <type> is not one that size launches now: a template of a type the set still uses, hibernated or running, is refused, so a size
+#     whose pool is turned off keeps its templates (the listener's next turn-on reuses them) and a dispatch template, another size's
+#     template, an identity host's and the listener's are never candidates.
+# Each delete and each refusal is a line (`deleted`, `refused`); --dry-run prints `would delete` and deletes nothing. Exit 1 when a
+# delete fails (the template stays, and verify-release.sh then fails on it with its by-hand line), else 0: a refusal is the template
+# left for a person, and verify-release.sh says so.
 #
 # --pre-upload checks the commit's pin and the identity and listener templates only: a dispatch template names the pin once
 # the listener this release starts has made its next version, and a hibernated pool's templates are the listener's to make
@@ -32,14 +49,17 @@
 # (no "image" in its config.json) has none: its dispatch templates need only an image that exists and is available, and the
 # regions and sizes are this checkout's. A commit whose config.json cannot be read is checked by this checkout's config (a note says so).
 set -uo pipefail
-[ "${1:-}" = check ] || { echo "usage: templates.sh check [--pre-upload] [--commit <rev>]" >&2; exit 2; }
+USAGE="usage: templates.sh check [--pre-upload] [--commit <rev>] | retire [--dry-run] [--commit <rev>]"
+ACT=${1:-}
+case "$ACT" in check | retire) ;; *) echo "$USAGE" >&2; exit 2 ;; esac
 shift
-SCOPE=all REV=
+SCOPE=all REV= DRY=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --pre-upload) SCOPE=pre ;;
+    --pre-upload) [ "$ACT" = check ] || { echo "$USAGE" >&2; exit 2; }; SCOPE=pre ;;
+    --dry-run) [ "$ACT" = retire ] || { echo "$USAGE" >&2; exit 2; }; DRY=1 ;;
     --commit) REV=${2:?commit}; shift ;;
-    *) echo "usage: templates.sh check [--pre-upload] [--commit <rev>]" >&2; exit 2 ;;
+    *) echo "$USAGE" >&2; exit 2 ;;
   esac
   shift
 done
@@ -51,6 +71,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp "$here/config.json" "$tmp/config.json"
 cp "$here/deploy/override.json" "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"
 MODE=pin
+# retire judges by the released commit's own config and no other: WHY says why it could not be read from $REV, and a retire with one deletes nothing.
+WHY=
+[ -n "$REV" ] || WHY="no --commit: retire deletes only by the released commit's own config.json and override.json, never this checkout's"
 if [ -n "$REV" ]; then
   if git -C "$here/.." show "$REV:pull/config.json" > "$tmp/rev-config.json" 2> /dev/null && python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp/rev-config.json" 2> /dev/null; then
     if python3 -I -c 'import json,sys; sys.exit(0 if "image" in json.load(open(sys.argv[1])) else 1)' "$tmp/rev-config.json"; then
@@ -59,21 +82,29 @@ if [ -n "$REV" ]; then
       git -C "$here/.." show "$REV:pull/deploy/override.json" > "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"
     else
       MODE=nopin
+      WHY="$REV is from before the pin (no image in its pull/config.json): its sets are not read from this checkout"
     fi
   else
     echo "note  $REV has no readable pull/config.json: its pin is read from this checkout's config.json" >&2
+    WHY="$REV has no readable pull/config.json: retire will not judge by this checkout's"
   fi
 fi
-exec python3 -I - "$tmp/config.json" "$SCOPE" "$OUR" "$MODE" "$tmp/override.json" << 'PY'
+if [ "$ACT" = retire ] && [ -n "$WHY" ]; then
+  echo "refusing: retire deletes nothing: $WHY" >&2
+  exit 1
+fi
+exec python3 -I - "$tmp/config.json" "$SCOPE" "$OUR" "$MODE" "$tmp/override.json" "$ACT" "$DRY" << 'PY'
 import json, re, subprocess, sys
 
 config, scope, our, mode = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4]
+action, dry = sys.argv[6], bool(sys.argv[7])
 try:
     override = json.load(open(sys.argv[5]))
 except ValueError:
     override = {}
 A = ["aws", "--profile", "ci-runners"]
 bad = 0
+gone = refused = 0
 
 
 def ok(msg):
@@ -237,9 +268,48 @@ def hib_of(name):
     return None
 
 
+def retire(region, t):
+    """Deletes one retired template, when it is the release's own to delete (see the header): its id and name are read again first, and the name must
+    start with superci-pull-, be a hibernated pool template of a size of this release's config, and name a type that size no longer launches."""
+    global bad, gone, refused
+    tid, listed = t["LaunchTemplateId"], t["LaunchTemplateName"]
+
+    def refuse(why):
+        global refused
+        refused += 1
+        print("refused  %s %s (%s): %s" % (region, listed, tid, why))
+
+    r = aws("ec2", "describe-launch-templates", "--region", region, "--launch-template-ids", tid)
+    now = ((r or {}).get("LaunchTemplates") or [None])[0]
+    if now is None:
+        return refuse("it could not be read again, so nothing is deleted")
+    name = now["LaunchTemplateName"]
+    if now["LaunchTemplateId"] != tid or name != listed:
+        return refuse("it is now %s (%s), not what was listed" % (name, now["LaunchTemplateId"]))
+    if not name.startswith("superci-pull-"):
+        return refuse("its name does not start with superci-pull-")
+    h = hib_of(name)
+    if not h:
+        return refuse("its name is not %s-<size>-hib-<type> of a size of this release's config" % deployment)
+    if h[1] in (merged[h[0]].get("types") or []):
+        return refuse("%s is a type its size %s still launches (hibernated or running): not retired by a release that keeps it" % (h[1], h[0]))
+    if dry:
+        gone += 1
+        print("would delete  %s %s (%s): %s is not one of the types of its size %s" % (region, name, tid, h[1], h[0]))
+        return
+    if aws("ec2", "delete-launch-template", "--region", region, "--launch-template-id", tid) is None:
+        bad = 1
+        print("FAIL  %s %s (%s): delete-launch-template failed; delete it by hand: %s ec2 delete-launch-template --region %s --launch-template-id %s"
+              % (region, name, tid, " ".join(A), region, tid))
+        return
+    gone += 1
+    print("deleted  %s %s (%s): %s is not one of the types of its size %s" % (region, name, tid, h[1], h[0]))
+
+
 for region in sorted(config["regions"]):
     pin = (config.get("image") or {}).get(region) if mode == "pin" else None
-    commit_pin(region, pin)
+    if action == "check":
+        commit_pin(region, pin)
     found = {}
     for flt in ("Name=tag:purpose,Values=superci-pull", "Name=launch-template-name,Values=superci-pull-*"):
         r = aws("ec2", "describe-launch-templates", "--region", region, "--filters", flt)
@@ -268,6 +338,10 @@ for region in sorted(config["regions"]):
             kind = "hib"
         else:
             kind = "retired"
+        if action == "retire":
+            if kind == "retired":
+                retire(region, t)
+            continue
         if kind == "retired":
             if scope == "all":
                 h = hib_of(name)
@@ -301,7 +375,7 @@ for region in sorted(config["regions"]):
             pinned(region, name, l, "$Latest", vs[l], pin)
             if kind == "hib":
                 hib(region, name, l, "$Latest", data[l])
-    if scope == "all":
+    if scope == "all" and action == "check":
         names = {t["LaunchTemplateName"] for t in found.values()}
         for s in sizes:
             if deployment + "-" + s not in names:
@@ -310,6 +384,9 @@ for region in sorted(config["regions"]):
             for ty in hib_types[s]:
                 if "%s-%s-hib-%s" % (deployment, s, ty) not in names:
                     note("%s %s-%s-hib-%s: no template yet (the listener makes it at its start, for a type the region offers and EC2 can hibernate)" % (region, deployment, s, ty))
+if action == "retire":
+    print("retire: %d %s, %d refused%s" % (gone, "would be deleted" if dry else "deleted", refused, " (dry run: nothing deleted)" if dry else ""))
+    sys.exit(bad)
 print("launch templates ok: %s" % scope if not bad else "launch templates NOT ok: %s" % scope)
 sys.exit(bad)
 PY

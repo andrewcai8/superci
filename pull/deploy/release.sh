@@ -5,7 +5,8 @@
 # RELEASE.json records why), checks the launch templates (templates.sh; TEMPLATES_SKIP=<reason> skips it and RELEASE.json
 # records why), checks the override config with the new binary on the listener, uploads the tree to the
 # release bucket from the directory (RELEASE.json last), installs the binary on the listener only if its sha256 is the
-# manifest's, restarts it, and ends with verify-release.sh listener, failing if that fails. The instance fetches the
+# manifest's, restarts it, retires the launch templates the release leaves behind (templates.sh retire: the hibernated pool's template of a type
+# that left its size; TEMPLATES_SKIP skips it), and ends with verify-release.sh listener, failing if that fails. The instance fetches the
 # same files at boot, so a replacement runs the same. A rollback is a release of an older commit of main: build.sh <dir> <commit>, then this.
 #
 #   pull/deploy/release.sh <release directory> pull/deploy/ssh.sh
@@ -62,4 +63,13 @@ echo "released $(cat "$T/bin/RELEASE.json") to $B"
 $SSH "set -e; sudo aws s3 cp --quiet $B/bin/superci-pull /usr/local/bin/superci-pull.new
 [ \"\$(sha256sum < /usr/local/bin/superci-pull.new | cut -d' ' -f1)\" = $want ] || { echo 'refusing: the bucket binary is not the one RELEASE.json names'; exit 1; }
 sudo install -m 755 /usr/local/bin/superci-pull.new /usr/local/bin/superci-pull && sudo /usr/local/bin/superci-pull-sync && sudo systemctl restart superci-pull && systemctl is-active superci-pull"
+# A type that left a size leaves its hibernated pool's template in EC2 (the listener makes templates and never deletes one), and verify-release.sh
+# fails on it as retired. The release that drops the type deletes it, here, after the restart and before verify: only a template of this commit's
+# own sets whose type no set size launches now (templates.sh retire says which, and refuses anything else). A failed delete is a warning: the
+# template stays, and verify-release.sh fails on it with the line to run by hand. A TEMPLATES_SKIP release deletes nothing.
+if [ -n "${TEMPLATES_SKIP:-}" ]; then
+  echo "retire: skipped (TEMPLATES_SKIP): no launch template is deleted"
+else
+  "$here/templates.sh" retire --commit "$commit" || echo "release: WARNING: a retired launch template could not be deleted (pull/deploy/templates.sh retire); verify-release.sh says which" >&2
+fi
 SSH=$SSH "$here/verify-release.sh" listener

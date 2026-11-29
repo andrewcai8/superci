@@ -246,6 +246,7 @@ func hibFleet(t *testing.T, z *zones) *SetFleet {
 		t.Fatal(err)
 	}
 	spec := c.Sets()[slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == "superci-8cpu" })]
+	twoTypes8cpu(&spec)
 	spec.Dispatch, spec.Hibernated = true, 120
 	sf := &SetFleet{fleet: &Fleet{regions: []*Region{{Name: "us-east-1", Weight: 1, fleets: z}}}, spec: spec, regions: map[string]*setRegion{}}
 	subnets := map[string]string{}
@@ -981,6 +982,7 @@ func TestAHibernatedPoolMachinePrereadsOnlyTheImagesRootSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := c.Sets()[slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == "superci-8cpu" })]
+	twoTypes8cpu(&spec)
 	spec.Dispatch, spec.Hibernated = true, 150
 	boot := bootDataMode(c, "https://listener.test", "sha256//pin", spec.Label, "dispatch")
 	sf := hibFleet(t, &zones{})

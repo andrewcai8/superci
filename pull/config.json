@@ -36,7 +36,7 @@
       "split": 1,
       "max": 600,
       "disk_gb": 80,
-      "types": ["m8azn.3xlarge", "m8a.2xlarge"],
+      "types": ["m8a.2xlarge"],
       "on_demand": true
     },
     "superci-16cpu": {

@@ -82,7 +82,8 @@ func hibVolumePerHour(spec SetSpec, rootGB int) float64 {
 
 // onDemandPrice is a machine's instance an hour at its type's on-demand list price. A type with no list price costs
 // onDemandPerVCPUHour for each vCPU of the set it serves (its size: a set's types all serve its vCPUs, and a size
-// name does not give them: m8azn.3xlarge serves superci-8cpu), and is logged once; a machine with no type (one not yet listed) is priced the same.
+// name does not give them: superci-8cpu's types have been 12 vCPU m8azn.3xlarge and 8 vCPU m8a.2xlarge), and is logged once; a
+// machine with no type (one not yet listed) is priced the same.
 func (s *Spend) onDemandPrice(m Machine, spec SetSpec) float64 {
 	if p, ok := onDemandListPrice[m.Type]; ok {
 		return p

@@ -70,10 +70,10 @@ cmp -s "$here/image-setup.sh" "$FAKE_AWS/setup-stdin.$B" && grep -q 'userdel -rf
 check $? "the builder is given exactly image-setup.sh, then sealed: its user, sudo rule and cloud-init's record gone"
 [ "$(state 'print(s["instances"]["'$B'"]["state"])')" = terminated ] && grep -q 'ec2 stop-instances --region us-east-1 --instance-ids '"$B"'$' "$CALLS"; check $? "and stopped before the image was made, then terminated"
 HIB=$(grep 'ec2 run-instances' "$CALLS" | grep -- '--hibernation-options Configured=true')
-[ "$(wc -l <<< "$HIB")" = 1 ] && grep -q -- '--instance-type m8azn.3xlarge' <<< "$HIB" && grep -q 'VolumeSize=128,' <<< "$HIB" && grep -q 'Encrypted=true' <<< "$HIB"
-check $? "the machine proved for hibernation is the largest hibernating type (m8azn.3xlarge: 48 GiB + superci-8cpu's 80 GB = a 128 GB encrypted root), with HibernationOptions.Configured"
+[ "$(wc -l <<< "$HIB")" = 1 ] && grep -q -- '--instance-type m8a.2xlarge' <<< "$HIB" && grep -q 'VolumeSize=112,' <<< "$HIB" && grep -q 'Encrypted=true' <<< "$HIB"
+check $? "the machine proved for hibernation is the largest hibernating type (m8a.2xlarge: 32 GiB + superci-8cpu's 80 GB = a 112 GB encrypted root), with HibernationOptions.Configured"
 PLAIN=$(grep 'ec2 run-instances' "$CALLS" | grep 'superci-pull-image-normal')
-grep -q -- '--instance-type m8azn.3xlarge' <<< "$PLAIN" && grep -q 'VolumeSize=80,' <<< "$PLAIN" && ! grep -q 'Encrypted\|hibernation' <<< "$PLAIN"
+grep -q -- '--instance-type m8a.2xlarge' <<< "$PLAIN" && grep -q 'VolumeSize=80,' <<< "$PLAIN" && ! grep -q 'Encrypted\|hibernation' <<< "$PLAIN"
 check $? "the machine proved for a normal boot is launched as the fleet's are: the set's 80 GB, unencrypted, no hibernation"
 REF=$(grep 'ec2 run-instances' "$CALLS" | grep 'superci-pull-image-reference')
 grep -q -- "--image-id $P1 " <<< "$REF" && ! grep -q 'Encrypted\|hibernation' <<< "$REF"; check $? "and beside it a machine of the pin, launched the same way, to compare with"

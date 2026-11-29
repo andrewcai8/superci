@@ -25,16 +25,11 @@
       "max": 600,
       "disk_gb": 80,
       "types": [
-        "m8azn.3xlarge",
         "m8a.2xlarge"
       ],
       "on_demand": true,
       "dispatch": true,
-      "hibernated": 120,
-      "hibernated_types": [
-        "m8azn.3xlarge",
-        "m8a.2xlarge"
-      ]
+      "hibernated": 120
     }
   }
 }

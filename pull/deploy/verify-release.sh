@@ -60,8 +60,9 @@ if [ "$PART" = listener ] || [ "$PART" = all ]; then
 fi
 if [ "$PART" = listener ] || [ "$PART" = all ]; then
   # Every launch template names an image that exists: the dispatch templates' $Default and $Latest are the pin of the
-  # commit the release is (its manifest's, not this checkout's: after a rollback they differ), a retired one is deleted by
-  # hand (templates.sh prints the line). A restarted listener makes its dispatch versions in the first seconds of its start,
+  # commit the release is (its manifest's, not this checkout's: after a rollback they differ). A retired one is deleted by
+  # release.sh's retire step (templates.sh retire) before this runs; one that is still here (refused, or its delete failed, or a release
+  # under TEMPLATES_SKIP) fails, with the line to delete it by hand (templates.sh prints it). A restarted listener makes its dispatch versions in the first seconds of its start,
   # so a failure is checked again for TEMPLATES_TRIES (18) times, 5 s apart, before it counts.
   released=
   [ -f "$tmp/listener.json" ] && released=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$tmp/listener.json" 2> /dev/null)
