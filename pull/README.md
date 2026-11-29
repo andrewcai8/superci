@@ -1123,7 +1123,11 @@ one ended, runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is
 verdict, ticks with no check and rollbacks, and the last 200 results), copied after each change to
 `s3://superci-pull-243891825325/canary-state/state.json`, from which a replaced listener starts. It sends `CanaryRun`,
 `CanaryRollback`, `CanaryRollbackFailed` and `CanaryNoCheckTicks` (dimension `Job`) to the `superci-pull` namespace; no alarm reads
-them. Read it with `python3 pull/tools/gate/canaryd.py status --s3` (no SSH), or on the listener with
+them. Each `observe` run first reads the listener's own `localhost:8080/state` (`CANARY_LISTENER_STATE`): with `spend.capped`, or any dispatch
+set `stopped`, it sends every key `SUPERCI_JOBS` lists back to Blacksmith in that run (one `canary.sh unset`, one `CanaryRollback` a key), whatever
+each key's check schedule, without waiting for the `superci-pull-spend-capped` alarm, which stays as a second route. A `/state` it cannot read
+rolls nothing back and is kept as `cap_check.error` and counted in `CanaryCapStateUnreadable`. `canaryd.py observe --dry-run --listener-state FILE`
+prints the rollback it would make and writes nothing. Read it with `python3 pull/tools/gate/canaryd.py status --s3` (no SSH), or on the listener with
 `deploy/ssh.sh 'sudo env CANARY_STATE=/var/lib/superci-canary /opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py status'`.
 A key routed before the canary first looked gets a SINCE that may be late, and its `since_by` says so: set it with
 `canaryd.py since <key> <YYYY-MM-DDTHH:MM:SSZ>` over SSH, with the same prefix as `status` (the files it writes keep the timers' owner).
