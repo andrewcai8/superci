@@ -80,6 +80,28 @@ assert s["Effect"] == "Allow" and s["Action"] == "cloudwatch:DescribeAlarms" and
 PY
 check $? "listener-policy.json's CanaryAlarms is cloudwatch:DescribeAlarms on \"*\" (a prefix listing names no alarm)"
 
+# ready.py's reads on the listener (canaryd's ready timer), each as narrow as AWS allows:
+#   CanaryReadyQuota        GetServiceQuota takes the quota's ARN: the on-demand standard vCPU quota (L-1216C47A) of the two regions ready.py judges, no other.
+#   CanaryReadyLogGroups    DescribeLogGroups is a listing: costline asks it by --log-group-name-prefix, which IAM cannot read, and a listing names no group, so
+#                           it is authorised against every log group of the account and region (log-group:*); a group's own ARN would deny it. us-east-1 only.
+#   CanaryReadyListMetrics  ListMetrics has no resource type and no condition key (cloudwatch:namespace is PutMetricData's alone), so its one Resource is "*".
+python3 -I - "$here/listener-policy.json" << 'PY'
+import json, sys
+st = {x["Sid"]: x for x in json.load(open(sys.argv[1]))["Statement"]}
+want = {
+    "CanaryReadyQuota": ("servicequotas:GetServiceQuota", ["arn:aws:servicequotas:us-east-1:243891825325:ec2/L-1216C47A", "arn:aws:servicequotas:us-east-2:243891825325:ec2/L-1216C47A"]),
+    "CanaryReadyLogGroups": ("logs:DescribeLogGroups", "arn:aws:logs:us-east-1:243891825325:log-group:*"),
+    "CanaryReadyListMetrics": ("cloudwatch:ListMetrics", "*"),
+}
+for sid, (action, resource) in want.items():
+    s = st.get(sid)
+    assert s is not None, f"no {sid} statement: {sorted(x for x in st if x.startswith('CanaryReady'))}"
+    assert (s["Effect"], s["Action"], s["Resource"], s.get("Condition")) == ("Allow", action, resource, None), s
+assert "CanaryReadyReads" not in st
+assert not [s["Sid"] for s in st.values() if s["Sid"].startswith("CanaryReady") and s["Sid"] not in want], "a new CanaryReady statement is pinned here, with why"
+PY
+check $? "listener-policy.json's CanaryReady statements: the two quotas by ARN, the log groups of us-east-1, and ListMetrics on \"*\" (it has no resource type)"
+
 # --also <Sid>: besides Canary*, a statement named on the command line may differ (the live role without MetricsRead, which up.sh was not rerun for).
 NOMR='policy["Statement"] = [s for s in policy["Statement"] if s["Sid"] != "MetricsRead"]'
 world "$NOMR"

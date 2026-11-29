@@ -41,7 +41,8 @@ SCAN_ROOTS = ("deploy", "cache", "tools", "bench", "parity")
 SCAN_TOP = ("boot.sh", "hydrate-stop.sh")
 SKIP_DIRS = {"testdata", "fixtures", "node_modules", "__pycache__", ".git"}
 SH_AWS = re.compile(r"""(?<![\w./@-])aws(?=[\s"'])|\$A\b|\$\{A\}|\breleased_object\b|\bic_retry\b""")
-PY_AWS = re.compile(r"""["']aws["']|\bboto3\b|\b(?:T|timeline)\.aws\(""")
+# timeline.insights runs Logs Insights through timeline.aws, so a tool that calls it calls AWS (stallrep.py reads only that way).
+PY_AWS = re.compile(r"""["']aws["']|\bboto3\b|\b(?:T|timeline)\.(?:aws|insights)\(""")
 
 # Operator entry points: path -> (how its guard is placed, the arguments that run it, which a foreign account must stop at sts).
 #   shell     sources deploy/account-lib.sh and calls require_ci_runners before any other AWS call
@@ -77,9 +78,16 @@ ENTRIES = {
     "tools/cost/cost.py": ("py", []),
     "bench/measure.py": ("py", ["ci/load", "2026-11-28T00:00:00Z", "2026-11-28T01:00:00Z"]),
     "bench/orphans.py": ("py", []),
+    # ready.py also runs on the listener, from canaryd's `ready` timer, under its instance role: its check passes there (the role is ci-runners')
+    # as canary.sh's does on every tick, and that run is not a boot, health or config path, so a refused or unanswered sts only ends it with no verdict.
+    "tools/gate/ready.py": ("py", ["--keys", "test-go", "--since", "2026-11-28T00:00:00Z", "--cache", TMP + "/cache", "--canary-state", TMP + "/state.json"]),
+    "tools/gate/stallrep.py": ("py", ["--since", "2026-11-28T00:00:00Z", "--cache", TMP + "/cache", "--state", TMP + "/stall"]),
+    "tools/cost/costline.py": ("py", ["--skip-split"]),
     "tools/gate/gate.py": ("delegates", ["job", "unit-tests", "--branch-glob", "main"]),
     "tools/logs/logs.py": ("delegates", ["https://github.com/Authentic-Intelligence/megpt-mono/actions/runs/1/job/2"]),
     "tools/gate/typetrial.py": ("delegates", ["--switch", "2026-11-28T19:05:00Z", "--type", "m8a.2xlarge", "--skip-gate"]),
+    # canaryd's timers (observe, tick, probe, ready) run on the listener under its role and carry no check of their own (#128's rule for machine-side
+    # code); `ready` reaches AWS only through ready.py, whose own check is above.
     "tools/gate/canaryd.py": ("canaryd", ["status", "--s3"]),
 }
 # More runs of the delegating tools: a command that reaches AWS by its own route is still stopped at sts.
@@ -346,11 +354,12 @@ class Enumeration(unittest.TestCase):
             "deploy/plain.sh": "#!/bin/bash\naws ec2 describe-instances\n",
             "tools/x/new.py": 'import subprocess\nsubprocess.run(["aws", "s3", "ls"])\n',
             "deploy/quiet.sh": "#!/bin/bash\n# aws is only named in a comment\necho hello\n",
+            "tools/x/insights.py": "import timeline as T\nrows = T.insights('ci-runners', 'us-east-1', 'g', 'q', 0, 1)\n",
         }
         for rel, body in paths.items():
             with open(os.path.join(root, rel), "w") as fh:
                 fh.write(body)
-        self.assertEqual(scan(root) - set(ENTRIES) - set(EXEMPT), {"deploy/new.sh", "deploy/plain.sh", "tools/x/new.py"})
+        self.assertEqual(scan(root) - set(ENTRIES) - set(EXEMPT), {"deploy/new.sh", "deploy/plain.sh", "tools/x/new.py", "tools/x/insights.py"})
         self.assertIn("never calls require_ci_runners", py_guard_problem(os.path.join(root, "tools/x/new.py")))
         self.assertIn("does not source account-lib.sh", shell_guard_problem(os.path.join(root, "deploy/new.sh")))
 

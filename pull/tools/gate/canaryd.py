@@ -15,8 +15,15 @@ On the listener two timers run this instead (deploy/superci-canary*.timer, insta
                            (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep).
                            canary.sh keeps every other rule: the 1,500-read floor, a rollback that takes out only that key, a split run
                            with legs on both fleets reported and not rolled back, the App's tokens.
-  canaryd.py since KEY T   an operator sets a key's SINCE by hand (a key routed before this ran, or a SINCE observe got wrong).
-  canaryd.py status        read-only: the state, each key's last verdict, next check and rollbacks, and the recent results.
+  canaryd.py ready         hourly (superci-canary-ready.timer): ready.py, the readiness check of a re-route, for CANARY_READY_KEYS (comma-separated
+                           SUPERCI_JOBS entries; unset: every key the state knows), each over its window here: SINCE to the time it left
+                           SUPERCI_JOBS (`until`), or to now while it is listed. Its verdict line, exit and output are kept as the state's `ready`
+                           (and so in S3), and published as ReadyVerdict; its cost line (report-only) is kept beside the verdict. Before ready.py it proves
+                           the capped rollback: `observe --dry-run --listener-state` on a copy of the live /state with spend.capped true, kept as
+                           `cap_proof`. It runs under its own lock, never inside a tick.
+  canaryd.py since KEY T [UNTIL]   an operator sets a key's window by hand: SINCE, and the end of a routing that is over (a key routed
+                           before this ran: its last routed window, for `ready`).
+  canaryd.py status        read-only: the state, each key's last verdict, next check and rollbacks, the last readiness verdict, and the recent results.
                            --s3 reads the copy in S3 from an operator's host (aws --profile ci-runners), --json prints it raw.
   canaryd.py health        what verify-release.sh asks on the listener: both timers active, observe ran within 180 s, a tick ran
                            within 180 s or is running now, and the probe (superci-canary-probe.service: the tick's own user and
@@ -41,6 +48,7 @@ Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so eac
   CanaryNoCheckTicks    each tick, each listed key's ticks running with no check (dimension Job); 3 is canary.sh's old notice
   CanaryCapStateUnreadable  1 for each observe that could not read the listener's /state (nothing is rolled back then)
   CanaryPromote         1 for each key a KEEP moved from its split to the whole job (dimension Job)
+  ReadyVerdict          each `ready` run that reached a verdict: 1 READY, 0 NOT READY (a run that could not start sends none, and says why in the state)
 
 At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
   - Each key is judged against its own workflow and job: keys.json (keymap.py, built from megpt-mono's workflows) gives canary.sh the workflow,
@@ -98,6 +106,8 @@ CACHE_MB = int(os.environ.get("CANARY_CACHE_MB", "2048"))  # and no more than th
 MIN_FREE_MB = int(os.environ.get("CANARY_MIN_FREE_MB", "3072"))  # under this free on the state's volume, no tick runs a check
 ACCOUNT = "243891825325"
 WINDOW_HOURS = os.environ.get("CANARY_WINDOW_HOURS", "24")  # a check judges at most the last day of its key's routing (gate.py --window-hours)
+READY_PY = os.environ.get("CANARY_READY", os.path.join(HERE, "ready.py"))
+READY_TIMEOUT = int(os.environ.get("CANARY_READY_TIMEOUT", "3600"))  # a readiness run reads every key's window; one that hangs past this is stopped
 
 
 def every():
@@ -300,6 +310,13 @@ def cancel_promotion(state, key, why):
         note(state, key=key, outcome="promote-cancelled", entry=p["entry"], text=why)
 
 
+def unlist(k):
+    """The key leaves SUPERCI_JOBS: its routing's window ends now (`until`, for `ready`), once."""
+    if k["listed"]:
+        k["until"] = iso(now())
+    k["listed"] = False
+
+
 def apply_jobs(state, entries, updated_at):
     by_key = {}
     for e in entries or []:
@@ -311,20 +328,20 @@ def apply_jobs(state, entries, updated_at):
         if k is not None and k["listed"] and k["entry"] == entry:
             continue
         if k is not None and not k["listed"] and k["last"] is None and k["since_by"].startswith("operator"):
-            k["listed"], k["entry"] = True, entry  # SINCE set by hand before observe saw the key: the operator's SINCE stands
+            k["listed"], k["entry"], k["until"] = True, entry, None  # SINCE set by hand before observe saw the key: the operator's SINCE stands
             note(state, key=key, outcome="routed", entry=entry, since=k["since"])
             continue
         if entry != key:  # the plain entry is what the promotion writes (its record may follow this observation); any other is a new routing
             cancel_promotion(state, key, f"routed anew as {entry} before its promotion was written")
         since_by = ("SUPERCI_JOBS updated_at at the first observation: later than the routing if SUPERCI_JOBS was written since; "
                     "set it with canaryd.py since") if first else "SUPERCI_JOBS updated_at: the write that listed it"
-        state["keys"][key] = {"entry": entry, "since": updated_at, "since_by": since_by, "listed": True, "last": None, "last_check": None,
+        state["keys"][key] = {"entry": entry, "since": updated_at, "since_by": since_by, "listed": True, "until": None, "last": None, "last_check": None,
                               "nocheck": 0, "inflight": (k or {}).get("inflight"), "rollbacks": (k or {}).get("rollbacks", []),
                               "promotions": (k or {}).get("promotions", [])}
         note(state, key=key, outcome="routed", entry=entry, since=updated_at)
     for key, k in state["keys"].items():
         if k["listed"] and key not in by_key:
-            k["listed"] = False
+            unlist(k)
             note(state, key=key, outcome="unrouted", entry=k["entry"])
             cancel_promotion(state, key, f"{key} left SUPERCI_JOBS before its promotion was written")
     state["jobs"] = {"value": entries, "updated_at": updated_at, "at": iso(now())}
@@ -399,7 +416,7 @@ def record_capped(state, f, how=""):
     t = iso(now())
     for key in f["keys"]:
         k = state["keys"][key]
-        k["listed"] = False
+        unlist(k)
         k["last"] = {"at": t, "outcome": "rollback", "text": f["reason"]}
         k["rollbacks"].append({"at": t, "entry": k["entry"], "line": f["reason"] + how, "before": f["before"], "after": "unset"})
         metric(state, "CanaryRollback", 1, key)
@@ -577,7 +594,7 @@ def keep(state, key, lines, fallback):
         return
     k["nocheck"] = 0
     if primary["outcome"] in ("unset", "unlisted"):
-        k["listed"] = False
+        unlist(k)
         k["last"] = {"at": t, "outcome": primary["outcome"], "text": ""}
         note(state, key=key, outcome=primary["outcome"])
         return
@@ -588,11 +605,11 @@ def keep(state, key, lines, fallback):
     k["last_check"] = check
     k["last"] = {"at": t, "outcome": outcome, "text": primary["text"]}
     if outcome == "rollback":
-        k["listed"] = False
+        unlist(k)
         k["rollbacks"].append({"at": after["at"], "entry": k["entry"], "line": after["text"], "before": after["before"], "after": after["after"]})
         metric(state, "CanaryRollback", 1, key)
     elif outcome == "gone":
-        k["listed"] = False
+        unlist(k)
     elif outcome == "rollback-failed":
         metric(state, "CanaryRollbackFailed", 1, key)
     elif outcome == "keep" and "@" in k["entry"] and promotable(primary["text"]):
@@ -798,7 +815,10 @@ def prune():
     cut = now() - OUT_DAYS * 86400
     for f in glob.glob(path("out/*")):
         if os.path.getmtime(f) < cut:
-            os.remove(f)
+            if os.path.isdir(f) and not os.path.islink(f):
+                shutil.rmtree(f, ignore_errors=True)  # a ready run's out/ready-<stamp>/
+            else:
+                os.remove(f)
     shutil.rmtree(path(".cache/superci-timeline"), ignore_errors=True)  # gate.py's default under HOME, before the cache had a place of its own
     cut, kept = now() - CACHE_DAYS * 86400, []
     with contextlib.suppress(FileNotFoundError), os.scandir(gate_cache()) as it:
@@ -887,17 +907,130 @@ def tick():
 # The operator's commands.
 # ---------------------------------------------------------------------------------------------------------------------------------
 
-def since(key, when):
+def since(key, when, until=None):
     epoch(when)  # refuses anything but YYYY-MM-DDTHH:MM:SSZ
-    key = key.split("@")[0]
+    if until is not None and epoch(until) <= epoch(when):
+        raise SystemExit(f"refusing: UNTIL {until} is not after SINCE {when}")
+    entry, key = key, key.split("@")[0]
     with transaction() as state:
         k = state["keys"].get(key)
         if k is None:
-            k = state["keys"][key] = {"entry": key, "since": when, "since_by": "", "listed": False, "last": None, "last_check": None,
+            k = state["keys"][key] = {"entry": entry, "since": when, "since_by": "", "listed": False, "until": None, "last": None, "last_check": None,
                                       "nocheck": 0, "inflight": None, "rollbacks": []}
         k["since"], k["since_by"] = when, f"operator, {iso(now())}"
-        note(state, key=key, outcome="since", since=when)
+        if until is not None:
+            k["until"] = until
+        note(state, key=key, outcome="since", since=when, **({"until": until} if until else {}))
     return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# ready: the readiness check of a re-route, hourly, its verdict kept and published.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+def ready_args(state):
+    """(keys, windows) ready.py is asked about: CANARY_READY_KEYS, else every key the state knows whose routed window is known: listed now, left
+    with an `until`, or given its SINCE by hand before observe saw it (judged to now). A key observe saw leave before `until` was kept has no known
+    end, so it is judged only when named, up to its last outcome. Each key's window is its SINCE to its `until` (the routing is over) or to now.
+    A key named that the state does not know has no window: its gates fail, said by ready.py."""
+    named = [e.strip() for e in (os.environ.get("CANARY_READY_KEYS") or "").split(",") if e.strip()]
+    known = lambda k: k["listed"] or k.get("until") or (k.get("last") is None and str(k.get("since_by", "")).startswith("operator"))
+    keys = named or [k["entry"] for _, k in sorted(state["keys"].items()) if known(k)]
+    windows = []
+    for entry in keys:
+        k = state["keys"].get(entry.split("@")[0])
+        if k is None or not k.get("since"):
+            continue
+        until = None if k["listed"] else (k.get("until") or (k.get("last") or {}).get("at"))
+        windows.append(f"{entry}={k['since']}" + (f"..{until}" if until else ""))
+    return keys, windows
+
+
+CAP_PROOF_TIMEOUT = 120  # the dry run reads /state and SUPERCI_JOBS (one GitHub read) and writes nothing
+
+
+def cap_proof():
+    """Proves the capped rollback without making one, for ready.py's capped rollback gate: a copy of the listener's live /state with spend.capped set
+    true, and `canaryd.py observe --dry-run --listener-state <that copy>` run against it as its own process. It passes when the dry run exits 0 and,
+    naming the cap, says what it would roll back (every key SUPERCI_JOBS lists) or that SUPERCI_JOBS lists nothing. Kept as state["cap_proof"]."""
+    source = os.environ.get("CANARY_LISTENER_STATE") or LISTENER_STATE
+    t, keys = iso(now()), []
+    try:
+        got = read_listener(source)
+    except RuntimeError as e:
+        ok, text = False, f"the listener's /state is unreadable, so there is no capped copy to run: {e}"
+    else:
+        f = path("cap-proof-state.json")
+        with open(f, "w") as fh:
+            json.dump(dict(got, spend=dict(got["spend"], capped=True)), fh)
+        own(f)
+        try:
+            p = subprocess.run([sys.executable, "-B", os.path.abspath(__file__), "observe", "--dry-run", "--listener-state", f],
+                               capture_output=True, text=True, timeout=CAP_PROOF_TIMEOUT)
+            said = [x.strip() for x in (p.stdout + p.stderr).splitlines() if x.strip()]
+            keys = [m.group(1) for x in said for m in [re.match(r"DRY RUN: would roll back (\S+)", x)] if m]
+            ok = p.returncode == 0 and any("spend.capped" in x for x in said) and bool(keys or any("lists nothing" in x for x in said))
+            last = next((x for x in said if "spend.capped" in x), said[-1] if said else "")
+            text = apptoken._clean((last if ok else f"exit {p.returncode}: {said[-1] if said else 'no output'}")[:250])
+        except subprocess.TimeoutExpired:
+            ok, text = False, f"the dry run ran past {CAP_PROOF_TIMEOUT} s"
+    with transaction() as state:
+        state["cap_proof"] = {"at": t, "ok": ok, "text": text, "keys": keys, "source": source}
+        note(state, outcome="cap-proof", text=("passed: " if ok else "failed: ") + text)
+    return ok
+
+
+def ready():
+    """ready.py once, under ready.lock (a second run while one runs does nothing), in its own process group, bounded by READY_TIMEOUT. The capped rollback
+    is proven first (cap_proof), so the state ready.py reads holds a fresh proof."""
+    os.makedirs(path("out"), exist_ok=True)
+    with open(path("ready.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("a readiness run is running", file=sys.stderr)
+            return 0
+        cap_proof()
+        with transaction() as state:
+            keys, windows = ready_args(state)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now()))
+        out, js = path(f"out/ready-{stamp}.txt"), path(f"out/ready-{stamp}.json")
+        if not keys:
+            code, line = None, "no key to judge: CANARY_READY_KEYS is unset and the state knows no key"
+        else:
+            argv = [sys.executable, "-B", READY_PY, "--keys", ",".join(keys), *[x for w in windows for x in ("--window", w)], "--cache", gate_cache(),
+                    "--stall-state", path("stall"), "--out", path(f"out/ready-{stamp}"), "--json", js, "--canary-state", path("state.json"),
+                    "--window-hours", WINDOW_HOURS]  # the canary's window, so the jobs its ticks read into GATE_CACHE are the ones ready.py reads
+            env = dict(os.environ, SUPERCI_TIMELINE_LEGACY="0")
+            with open(out, "w") as fh:
+                p = subprocess.Popen(argv, env=env, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    code = p.wait(timeout=READY_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                    code = None
+            with open(out) as fh:
+                tail = [x.strip() for x in fh if x.strip()]
+            verdict = next((x for x in reversed(tail) if x.startswith(("READY", "NOT READY"))), None)
+            if code is None:
+                line = f"stopped at {READY_TIMEOUT} s with no verdict ({out})"
+            elif code in (0, 1) and verdict:
+                line = verdict
+            else:
+                code, line = None, apptoken._clean(f"ready.py exited {code} with no verdict: {(tail[-1] if tail else '')[:250]} ({out})")
+        try:
+            with open(js) as fh:
+                cost = json.load(fh).get("cost")
+        except (OSError, ValueError):
+            cost = None
+        with transaction() as state:
+            state["ready"] = {"at": iso(now()), "keys": keys, "windows": windows, "exit": code, "verdict": line, "cost": cost, "out": out, "json": js}
+            note(state, outcome="ready", text=line, out=out)
+            if code in (0, 1):
+                metric(state, "ReadyVerdict", 1 if code == 0 else 0)
+        flush()
+    return 0 if code in (0, 1) else 1
 
 
 def ago(text, t):
@@ -921,10 +1054,16 @@ def status(state, as_json=False):
         print(f"state restored from {state['restored']['from']} at {state['restored']['at']}")
     if state.get("outbox"):
         print(f"{len(state['outbox'])} metric data not yet sent")
+    rd = state.get("ready")
+    print(f"readiness: {rd['verdict'][:400]} ({rd['at']}, {rd['out']})" if rd else "readiness: never run (canaryd.py ready)")
+    if rd and rd.get("cost"):
+        print(f"  cost (report-only): {rd['cost'][:300]}")
+    cp = state.get("cap_proof")
+    print(f"capped rollback dry run: {'passed' if cp['ok'] else 'FAILED'} {cp['at']}: {cp['text'][:300]}" if cp else "capped rollback dry run: never run (canaryd.py ready)")
     for key, k in sorted(state["keys"].items()):
         last, check = k.get("last") or {}, k.get("last_check") or {}
         nxt = "now" if k["listed"] and not last else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
-        print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})")
+        print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})" + (f", UNTIL {k['until']}" if k.get("until") and not k["listed"] else ""))
         print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
         print(f"  next check: {nxt}; ticks with no check: {k['nocheck']}{'; a check is running since ' + k['inflight']['at'] if k.get('inflight') else ''}")
@@ -1016,9 +1155,11 @@ def main(argv=None):
     sub.add_parser("tick")
     sub.add_parser("health")
     sub.add_parser("probe")
+    sub.add_parser("ready")
     s = sub.add_parser("since")
     s.add_argument("key")
     s.add_argument("when", help="YYYY-MM-DDTHH:MM:SSZ")
+    s.add_argument("until", nargs="?", help="YYYY-MM-DDTHH:MM:SSZ: the end of a routing that is over (its last routed window, for `ready`)")
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true")
     st.add_argument("--s3", action="store_true", help=f"read the copy in S3 ({STATE_S3 or 'CANARY_STATE_S3'}) with aws --profile {PROFILE}")
@@ -1039,8 +1180,10 @@ def run(a):
         return health()
     if a.cmd == "probe":
         return probe()
+    if a.cmd == "ready":
+        return ready()
     if a.cmd == "since":
-        return since(a.key, a.when)
+        return since(a.key, a.when, a.until)
     if a.s3:
         # An operator's host may export keys of another account; on the listener only the tick's own role is ever used, and its probe checks that.
         import timeline  # noqa: E402 (apptoken's directory, on the path above)

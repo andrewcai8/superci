@@ -24,6 +24,7 @@ import json
 import math
 import os
 import random
+import statistics
 import re
 import sys
 import threading
@@ -120,6 +121,25 @@ RAMP_ROW = "ramp readiness"
 # as judged (a size short of runs is not judged, and the ramp rule counts it not ready).
 MIN_SHARD_RUNS = 10
 MAX_SHARD_LINES = 10
+# A job with fewer shards than MIN_PAIRED_SHARDS (mind-snapshot has 4, verify-tools 3, test-go 1) could never be judged under that floor, so a job's floor is its own
+# shard count when it has fewer (shard_floor: every shard either half ran in the window, all of them paired). Fewer shards must not make a weaker test, so a size of
+# such a job is judged only once each half has the runs the run-permutation test needs to catch a true POWER_SLOWDOWN with probability POWER at the row's alpha
+# (power_need). The derivation: the row's statistic t is the mean over the size's shards of log(superci's percentile / (1 + margin) / Blacksmith's). With n_s and n_b
+# runs a half, t's spread under the null is s sqrt(1/n_s + 1/n_b), where s is the spread one run adds to it: a run's own weight is shared by its shards and leg noise
+# averages over them, so the fewer the shards, the larger s. The test rejects when t is over z(1 - alpha) of that spread, and a true slowdown D moves t by
+# d = log((1 + D) / (1 + margin)), so it is caught with probability Phi(d / (s sqrt(1/n_s + 1/n_b)) - z(1 - alpha)). With n runs a half that is at least POWER when
+#   n >= 2 (z(1 - alpha) + z(POWER))^2 s^2 / d^2,
+# the textbook size of a one-sided two-sample test, and the runs power_need asks of each half (never under MIN_SHARD_RUNS). s is measured on the window itself
+# (null_spread): each leg over its shard's median on its own half, so a real slowdown between the halves does not read as spread, then the spread of t over
+# POWER_DRAWS reassignments of those runs (the run-permutation null, which carries the percentile's own efficiency and the run weight the shards share), over
+# sqrt(1/n_s + 1/n_b). That s is itself an estimate from the window's runs, and a window judged on a spread that read low by chance would have less than POWER,
+# so power_need takes its upper POWER_CONFIDENCE bound (spread_bound: chi-square on the runs less the two halves' centres), and a size is judged only when the
+# window can be trusted to have the power. The alpha power_need is given is FALSE_ROLLBACK_RATE over every size of the row with its shards and MIN_SHARD_RUNS a half, never above the
+# alpha the test then FAILs at. The test itself is unchanged, so its false-rollback rate is FALSE_ROLLBACK_RATE as before; a size waits for more runs, never for a
+# weaker test. A job with MIN_PAIRED_SHARDS shards or more keeps the rule above unchanged (8 shards, MIN_SHARD_RUNS runs).
+POWER, POWER_SLOWDOWN = 0.95, 0.15
+POWER_DRAWS = 400
+POWER_CONFIDENCE = 0.95
 # A split's tail is judged per shard too, because a per-shard median does not see one: 15% of superci's legs on cold machines at 1.5x leave every shard's median
 # where it was, and the non-split rows had `wall p90 <= min(B p90 x P90_FACTOR, ceiling)` for exactly that. For each shard with MIN_TAIL_LEGS legs on both halves
 # the ratio is superci's p90 wall over Blacksmith's, and TAIL_ROW FAILs, size by size and at SHARD_ROW's alpha, when the mean of the logs of those ratios is
@@ -353,31 +373,15 @@ def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PER
     p <= alpha is the same as with all of them, and the p returned is the estimate from the draws made (a DrawnP, which says how many: p_text prints it as
     a bound). `stop_early=False` draws all of them. A FAIL, whose p is under alpha, always has every draw made. 1.0 when a side has no run or no shard has
     legs on both."""
-    keys = set(keys)
-    walls = [(half, o.run_id, shard_key(o.name), w[0]) for half, obs in enumerate((S, B)) for o in obs if o.name for w in [sample([o], ceiling)] if w]
-    unit_of = {u: i for i, u in enumerate(sorted({(half, run) for half, run, _, _ in walls}))}  # by half and run id, so the draws do not depend on the listing order
-    legs = collections.defaultdict(list)
-    for half, run, key, w in walls:
-        if key in keys:
-            legs[key].append((unit_of[(half, run)], w / (1 + margin) if half == 0 else w))
+    shards, unit_of = run_shards(S, B, ceiling, keys, margin, sample)
     n = len(unit_of)
     ns = {i for (half, _), i in unit_of.items() if half == 0}
     k_s = len(ns)
-    shards = [legs[k] for k in sorted(legs)]
     if not 0 < k_s < n or not shards:
         return DrawnP(1.0)
 
     def stat(in_s):
-        total = m = 0
-        for pairs in shards:
-            sv = [v for u, v in pairs if in_s[u]]
-            bv = [v for u, v in pairs if not in_s[u]]
-            if sv and bv:
-                a, b = T.q(sv, pct), T.q(bv, pct)
-                if a > 0 and b > 0:
-                    total += math.log(a / b)
-                    m += 1
-        return total / m if m else None
+        return shard_stat(shards, pct, in_s)
 
     observed = bytearray(1 if u in ns else 0 for u in range(n))
     t_obs = stat(observed)
@@ -396,6 +400,87 @@ def permutation_p(S, B, ceiling, keys, margin, pct, alpha, row, permutations=PER
             if stop_early and 1 + over > alpha * (1 + permutations):
                 break
     return DrawnP((1 + over) / (1 + done), done, permutations)
+
+
+def run_shards(S, B, ceiling, keys, margin, sample=wall_sample):
+    """permutation_p's legs: ([[(unit, wall), ...] for each shard of `keys` in key order], {(half, run id): unit}), superci's walls divided by 1 + margin."""
+    keys = set(keys)
+    walls = [(half, o.run_id, shard_key(o.name), w[0]) for half, obs in enumerate((S, B)) for o in obs if o.name for w in [sample([o], ceiling)] if w]
+    unit_of = {u: i for i, u in enumerate(sorted({(half, run) for half, run, _, _ in walls}))}  # by half and run id, so the draws do not depend on the listing order
+    legs = collections.defaultdict(list)
+    for half, run, key, w in walls:
+        if key in keys:
+            legs[key].append((unit_of[(half, run)], w / (1 + margin) if half == 0 else w))
+    return [legs[k] for k in sorted(legs)], unit_of
+
+
+def shard_stat(shards, pct, in_s):
+    """permutation_p's statistic for one assignment (in_s[unit] is 1 for superci's half): the mean over the shards with legs on both sides of log(superci's pct
+    wall / Blacksmith's), or None when no shard has."""
+    total = m = 0
+    for pairs in shards:
+        sv = [v for u, v in pairs if in_s[u]]
+        bv = [v for u, v in pairs if not in_s[u]]
+        if sv and bv:
+            a, b = T.q(sv, pct), T.q(bv, pct)
+            if a > 0 and b > 0:
+                total += math.log(a / b)
+                m += 1
+    return total / m if m else None
+
+
+def null_spread(S, B, ceiling, keys, pct, sample=wall_sample, draws=POWER_DRAWS):
+    """(s, superci runs, Blacksmith runs): the spread one run adds to permutation_p's statistic over the shards `keys` (see POWER), measured on the window. Each
+    leg is first divided by its shard's median on its own half, so what is left is the spread inside the halves and a real slowdown between them is not read
+    as spread; then the statistic's standard deviation over `draws` random reassignments of those runs, the halves keeping their run counts, is s
+    sqrt(1/n_s + 1/n_b). The generator is seeded by the window's run ids, so a window read again has the same s. None when a side has no run or no shard has
+    legs on both."""
+    shards, unit_of = run_shards(S, B, ceiling, keys, 0.0, sample)
+    n = len(unit_of)
+    ns = {i for (half, _), i in unit_of.items() if half == 0}
+    k_s = len(ns)
+    if not 0 < k_s < n or not shards:
+        return None
+    centred = []
+    for pairs in shards:
+        mid = {h: T.q([v for u, v in pairs if (u in ns) == h], 50) for h in (True, False) if any((u in ns) == h for u, _ in pairs)}
+        centred.append([(u, v / mid[u in ns]) for u, v in pairs if mid[u in ns] > 0])
+    rng = random.Random(int.from_bytes(hashlib.sha256(json.dumps(["power", sorted(r for _, r in unit_of)]).encode()).digest()[:8], "big"))
+    stats = []
+    for _ in range(draws):
+        in_s = bytearray(n)
+        for u in rng.sample(range(n), k_s):
+            in_s[u] = 1
+        t = shard_stat(centred, pct, in_s)
+        if t is not None:
+            stats.append(t)
+    if len(stats) < 2:
+        return None
+    return statistics.pstdev(stats) / math.sqrt(1 / k_s + 1 / (n - k_s)), k_s, n - k_s
+
+
+def runs_for_power(s, margin, alpha, power=POWER, slowdown=POWER_SLOWDOWN):
+    """The runs a half with which a one-sided test at `alpha` catches a true `slowdown` with probability `power`, for a statistic whose spread is s per run:
+    2 (z(1 - alpha) + z(power))^2 s^2 / d^2, d = log((1 + slowdown) / (1 + margin)), rounded up (see POWER)."""
+    d = math.log((1 + slowdown) / (1 + margin))
+    z = statistics.NormalDist().inv_cdf
+    return math.ceil(2 * (z(1 - alpha) + z(power)) ** 2 * s * s / (d * d))
+
+
+def spread_bound(s, runs, confidence=POWER_CONFIDENCE):
+    """The upper `confidence` bound of a spread s measured over `runs` runs in two halves (runs - 2 degrees of freedom): s sqrt(df / chi2(1 - confidence, df)),
+    the chi-square quantile by Wilson and Hilferty's approximation (within 1% from 3 degrees of freedom up). None under 3 degrees of freedom."""
+    df = runs - 2
+    if df < 3:
+        return None
+    z = statistics.NormalDist().inv_cdf(1 - confidence)
+    chi2 = df * (1 - 2 / (9 * df) + z * math.sqrt(2 / (9 * df))) ** 3
+    return s * math.sqrt(df / chi2)
+
+
+def shard_floor(S, B):
+    """The fewest paired shards a size's verdict may rest on: MIN_PAIRED_SHARDS, or the job's own shard count (every shard either half ran) when it has fewer."""
+    return max(1, min(MIN_PAIRED_SHARDS, len({shard_key(o.name) for o in list(S) + list(B) if o.name})))
 
 
 def shard_walls(obs, ceiling, sample=wall_sample):
@@ -446,13 +531,14 @@ def size_p(S, B, ceiling, size_of, size, pairs, margin, pct, alpha, row, sample=
 @dataclasses.dataclass(frozen=True)
 class SizeResult:
     """What a split wall row concluded about one machine size, for ramp_row: how many shards it had, whether it judged the size (enough shards, and each half
-    min_runs runs with legs of that size among them) and, if it did, whether it FAILed it. `short_runs` is (superci runs, Blacksmith runs, min_runs) when the
-    size had its shards and the runs of its legs, not the shards, were short."""
+    min_runs runs with legs of that size among them) and, if it did, whether it FAILed it. `short_runs` is (superci runs, Blacksmith runs, the runs it needed a
+    half) when the size had its shards and the runs of its legs, not the shards, were short. `floor` is the shards it needed (shard_floor)."""
     size: str
     shards: int
     judged: bool
     failed: bool
     short_runs: "tuple | None" = None
+    floor: int = MIN_PAIRED_SHARDS
 
 
 def size_runs(S, B, ceiling, by_size, sample=wall_sample):
@@ -467,32 +553,57 @@ def size_runs(S, B, ceiling, by_size, sample=wall_sample):
     return out
 
 
-def judged_sizes(S, B, ceiling, by_size, min_runs, sample=wall_sample):
-    """(sizes with MIN_PAIRED_SHARDS shards paired, the runs of each size's shards (size_runs), the sizes of the first that also have min_runs runs on each half:
-    the ones a split wall row judges). Both wall rows read their sizes through here, so one rule holds for the two."""
-    enough = {size: ps for size, ps in sorted(by_size.items()) if len(ps) >= MIN_PAIRED_SHARDS}
+def judged_sizes(S, B, ceiling, by_size, min_runs, sample=wall_sample, size_of=None, pct=50, margin=WALL_MARGIN):
+    """(the shard floor, the sizes with that many shards paired, the runs of each size's shards (size_runs), the runs each of them needs a half, the sizes of
+    the second that also have those runs on each half: the ones a split wall row judges). Both wall rows read their sizes through here, so one rule holds for
+    the two. The floor is shard_floor's; a job under MIN_PAIRED_SHARDS shards needs, per size, the runs power_need derives (POWER), never under min_runs."""
+    floor = shard_floor(S, B)
+    enough = {size: ps for size, ps in sorted(by_size.items()) if len(ps) >= floor}
     runs = size_runs(S, B, ceiling, enough, sample)
-    return enough, runs, {size: ps for size, ps in enough.items() if min(runs[size]) >= min_runs}
+    need = {size: min_runs for size in enough}
+    if floor < MIN_PAIRED_SHARDS:
+        base = [size for size in enough if min(runs[size]) >= min_runs]
+        alpha = FALSE_ROLLBACK_RATE / max(1, len(base))
+        for size in base:
+            need[size] = power_need(S, B, ceiling, size_of or {}, size, enough[size], margin, pct, alpha, min_runs, sample)
+    return floor, enough, runs, need, {size: ps for size, ps in enough.items() if min(runs[size]) >= need[size]}
 
 
-def size_note(size, g, k, pv, alpha, runs, min_runs):
-    """One size's text in a split wall row's value: its ratio over its shards, then its p, or why it is not judged."""
+def power_need(S, B, ceiling, size_of, size, pairs, margin, pct, alpha, min_runs, sample=wall_sample):
+    """The runs a half one size of a job under MIN_PAIRED_SHARDS shards needs before it is judged: runs_for_power at the upper POWER_CONFIDENCE bound of the
+    window's own spread (null_spread, spread_bound), never under min_runs. A window whose spread cannot be measured needs nothing more than min_runs (a side with no run is already short of them)."""
+    of_size = lambda obs: [o for o in obs if o.name and size_of.get(shard_key(o.name)) == size]
+    got = null_spread(of_size(S), of_size(B), ceiling, [p[0] for p in pairs], pct, sample)
+    if got is None:
+        return min_runs
+    s, n_s, n_b = got
+    bound = spread_bound(s, n_s + n_b)
+    return min_runs if bound is None else max(min_runs, runs_for_power(bound, margin, alpha))
+
+
+def size_note(size, g, k, pv, alpha, runs, min_runs, floor=MIN_PAIRED_SHARDS):
+    """One size's text in a split wall row's value: its ratio over its shards, then its p, or why it is not judged (min_runs: the runs it needs a half)."""
     if pv is not None:
         return f"{size or 'unsized'} {g:.3f}x over {k} ({p_text(pv, alpha)})"
     if runs:
         return f"{size or 'unsized'} {g:.3f}x over {k} ({runs[0]} and {runs[1]} runs with {size or 'unsized'} legs, under {min_runs} a half: not judged)"
-    return f"{size or 'unsized'} {g:.3f}x over {k} (under {MIN_PAIRED_SHARDS}: not judged)"
+    return f"{size or 'unsized'} {g:.3f}x over {k} (under {floor}: not judged)"
 
 
-def runs_short(runs, min_runs):
-    """The sizes of a row that had their shards and too few runs, as a phrase: `10 runs a half with its legs (4cpu: 4 and 4)`."""
-    return f"{min_runs} runs a half with its legs (" + ", ".join(f"{size or 'unsized'}: {a} and {b}" for size, (a, b) in runs.items()) + ")"
+def runs_short(runs, min_runs, need=None):
+    """The sizes of a row that had their shards and too few runs, as a phrase: `10 runs a half with its legs (4cpu: 4 and 4)`; where a size of a job under
+    MIN_PAIRED_SHARDS shards needs more (power_need), each size's need and why."""
+    need = need or {}
+    if all(need.get(size, min_runs) == min_runs for size in runs):
+        return f"{min_runs} runs a half with its legs (" + ", ".join(f"{size or 'unsized'}: {a} and {b}" for size, (a, b) in runs.items()) + ")"
+    return ("the runs a half its legs need (" + ", ".join(f"{size or 'unsized'}: {a} and {b} of {need.get(size, min_runs)}" for size, (a, b) in runs.items())
+            + f"; under {MIN_PAIRED_SHARDS} shards, the runs that catch a true {100 * POWER_SLOWDOWN:g}% slowdown at {POWER:g} power at this window's spread)")
 
 
-def size_results(by_size, judged, enough, per, alpha, runs, min_runs):
+def size_results(by_size, judged, enough, per, alpha, runs, need, floor=MIN_PAIRED_SHARDS):
     """A SizeResult for each size of `by_size`, from the p-values `per` the row computed (size -> (ratio, shards, p or None)); nothing is tested again."""
     return tuple(SizeResult(size, len(ps), size in judged, size in judged and per[size][2] <= alpha,
-                            (*runs[size], min_runs) if size in enough and size not in judged else None) for size, ps in sorted(by_size.items()))
+                            (*runs[size], need[size]) if size in enough and size not in judged else None, floor) for size, ps in sorted(by_size.items()))
 
 
 def shard_wall_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, name=SHARD_ROW, margin=WALL_MARGIN, what="wall", slow_who="superci is"):
@@ -518,22 +629,22 @@ def shard_wall_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, n
               *(f"{k}: superci {ms:.1f} s ({cs} legs) / Blacksmith {mb:.1f} s ({cb} legs) = {r:.3f}x" for k, r, ms, cs, mb, cb in pairs[:MAX_SHARD_LINES]),
               *((f"... and {n - MAX_SHARD_LINES} more",) if n > MAX_SHARD_LINES else ()))
     if not n:
-        return Row(name, "0 shards paired", th, NOISE, f"not enough shards paired yet: none of {MIN_PAIRED_SHARDS} (a shard needs legs on both halves)", detail)
+        return Row(name, "0 shards paired", th, NOISE, f"not enough shards paired yet: none of {shard_floor(S, B)} (a shard needs legs on both halves)", detail)
     gm = math.exp(sum(math.log(p[1]) for p in pairs) / n)
-    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample)
+    floor, enough, runs, need, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample, size_of, 50, margin)
     alpha = FALSE_ROLLBACK_RATE / max(1, len(judged))
     per = {}
     for size, ps in sorted(by_size.items()):
         per[size] = (math.exp(sum(math.log(x[1]) for x in ps) / len(ps)), len(ps),
                      size_p(S, B, ceiling, size_of, size, ps, margin, 50, alpha, name, sample) if size in judged else None)
-    value = f"geometric mean {gm:.3f}x over {n} shards; " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), min_runs) for size, (g, k, pv) in per.items())
-    sizes = size_results(by_size, judged, enough, per, alpha, runs, min_runs)
+    value = f"geometric mean {gm:.3f}x over {n} shards; " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), need.get(size, min_runs), floor) for size, (g, k, pv) in per.items())
+    sizes = size_results(by_size, judged, enough, per, alpha, runs, need, floor)
     if not enough:
-        return Row(name, value, th, NOISE, f"not enough shards paired yet: no size has {MIN_PAIRED_SHARDS} (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough shards paired yet: no size has {floor} (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
     if min(ns, nb) < min_runs:
         return Row(name, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
     if not judged:
-        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
+        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs, need), detail, sizes)
     slow = [size for size in judged if per[size][2] <= alpha]
     if slow:
         return Row(name, value, th, FAIL, f"{slow_who} slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
@@ -583,21 +694,21 @@ def tail_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, name=TA
               *(f"{k}: superci p90 {ms:.1f} s ({cs} legs) / Blacksmith p90 {mb:.1f} s ({cb} legs) = {r:.3f}x" for k, r, ms, cs, mb, cb in pairs[:MAX_SHARD_LINES]),
               *((f"... and {n - MAX_SHARD_LINES} more",) if n > MAX_SHARD_LINES else ()))
     if not n:
-        return Row(name, "0 shards with enough legs", th, NOISE, f"not enough shards yet: none of {MIN_PAIRED_SHARDS} has {MIN_TAIL_LEGS} legs on both halves", detail)
-    enough, runs, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample)
+        return Row(name, "0 shards with enough legs", th, NOISE, f"not enough shards yet: none of {shard_floor(S, B)} has {MIN_TAIL_LEGS} legs on both halves", detail)
+    floor, enough, runs, need, judged = judged_sizes(S, B, ceiling, by_size, min_runs, sample, size_of, 90, margin)
     alpha = FALSE_ROLLBACK_RATE / max(1, len(judged))
     per = {}
     for size, ps in sorted(by_size.items()):
         per[size] = (math.exp(sum(math.log(x[1]) for x in ps) / len(ps)), len(ps),
                      size_p(S, B, ceiling, size_of, size, ps, margin, 90, alpha, name, sample) if size in judged else None)
-    value = "p90 ratio " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), min_runs) for size, (g, k, pv) in per.items())
-    sizes = size_results(by_size, judged, enough, per, alpha, runs, min_runs)
+    value = "p90 ratio " + ", ".join(size_note(size, g, k, pv, alpha, runs.get(size), need.get(size, min_runs), floor) for size, (g, k, pv) in per.items())
+    sizes = size_results(by_size, judged, enough, per, alpha, runs, need, floor)
     if not enough:
-        return Row(name, value, th, NOISE, f"not enough shards yet: no size has {MIN_PAIRED_SHARDS} with {MIN_TAIL_LEGS} legs on both halves (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
+        return Row(name, value, th, NOISE, f"not enough shards yet: no size has {floor} with {MIN_TAIL_LEGS} legs on both halves (most: {max(len(ps) for ps in by_size.values())})", detail, sizes)
     if min(ns, nb) < min_runs:
         return Row(name, value, th, NOISE, f"not enough runs yet: the halves have {ns} superci and {nb} Blacksmith runs, under {min_runs} each", detail, sizes)
     if not judged:
-        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs), detail, sizes)
+        return Row(name, value, th, NOISE, "not enough runs yet: no size has " + runs_short(runs, min_runs, need), detail, sizes)
     slow = [size for size in judged if per[size][2] <= alpha]
     if slow:
         return Row(name, value, th, FAIL, f"{slow_who} slower than chance allows on " + ", ".join(f"{size or 'unsized'} ({per[size][0]:.3f}x, p = {per[size][2]:.3g})" for size in slow)
@@ -627,7 +738,7 @@ def ramp_row(S, rows):
                 ns, nb, need = res.short_runs
                 mine.append((short, "not judged", f"{short} not judged ({ns} superci and {nb} Blacksmith runs with {size} legs, under {need} a half)"))
             else:
-                mine.append((short, "not judged", f"{short} not judged ({res.shards if res else 0} of {MIN_PAIRED_SHARDS} {shard_label[name]})"))
+                mine.append((short, "not judged", f"{short} not judged ({res.shards if res else 0} of {res.floor if res else MIN_PAIRED_SHARDS} {shard_label[name]})"))
         states.append(f"{size}: " + ", ".join(f"{short} {state}" for short, state, _ in mine))
         why = ", ".join(w for _, _, w in mine if w)
         lacks.append(f"{size} {why}" if why else f"{size} ready")
@@ -1935,8 +2046,16 @@ def show_spread(label, obs, ceiling=None):
 
 
 def cmd_job(a):
-    now = time.time()
     split = a.split  # None, or the percent of runs megpt-mono's key sends to superci: one window, both halves of it, no earlier baseline
+    if a.until and a.canary:
+        raise SystemExit("refusing: --until with --canary: a live canary judges the window up to now")
+    # `now` is the window's end: the present, or --until for a window that is over (a key's last routed window, read again by ready.py)
+    try:
+        now = T.ts(a.until) if a.until else time.time()
+    except ValueError:
+        now = None
+    if now is None or now > time.time():
+        raise SystemExit(f"refusing: --until {a.until} is not a past UTC time (YYYY-MM-DDTHH:MM:SSZ)")
     if split is not None and a.baseline_until:
         raise SystemExit("refusing: --baseline-until with --split: a split reads one window, both halves of it, and has no earlier baseline")
     if split is not None and a.max_runs:
@@ -1974,7 +2093,7 @@ def cmd_job(a):
         s_runs, b_runs = [], [r for r in listed if since <= T.ts(r["created_at"]) <= now and fnmatch.fnmatch(r.get("head_branch") or "", a.branch_glob)]
         window_ids = {r["id"] for r in b_runs}
     else:
-        s_runs = [] if events else [r for r in listed if T.ts(r["created_at"]) >= since and fnmatch.fnmatch(r.get("head_branch") or "", a.branch_glob)]
+        s_runs = [] if events else [r for r in listed if since <= T.ts(r["created_at"]) <= now and fnmatch.fnmatch(r.get("head_branch") or "", a.branch_glob)]
         b_runs = [r for r in listed if b_lo <= T.ts(r["created_at"]) <= b_hi and r["id"] not in {x["id"] for x in s_runs}]
         b_runs = (stable_sample if a.share_tick else sample)(b_runs, a.max_runs or (EVENTS_BASELINE_RUNS if events else 300))
     runs = s_runs + b_runs
@@ -1985,7 +2104,7 @@ def cmd_job(a):
     if events:
         jobs = [(j, r) for j, r in jobs if not is_superci(j, a.superci_group)]  # a sampled baseline run can hold superci jobs too: they come from the records alone
         recs = [e for e in job_records(a.profile, since, now + 600) if record_workflow(e) == a.workflow and fnmatch.fnmatch(record_branch(e), a.branch_glob)
-                and want(e.get("name") or "") and (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) >= since
+                and want(e.get("name") or "") and since <= (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) <= now
                 and (not a.share_tick or not e.get("dispatch") or e.get("run") in done_ids)]
         if split is not None:
             recs = [e for e in recs if e.get("run") in window_ids]  # a record of a run the window does not hold is not in its halves
@@ -1999,7 +2118,7 @@ def cmd_job(a):
         S_jobs = [j for j, r in jobs if is_superci(j, a.superci_group) and j["run_id"] not in faults]
         B_jobs = [j for j, r in jobs if fleet_or_label(j) == "blacksmith" and j["run_id"] not in faults]
     else:
-        S_jobs = [j for j, r in jobs if is_superci(j, a.superci_group) and T.ts(j["created_at"]) >= since]
+        S_jobs = [j for j, r in jobs if is_superci(j, a.superci_group) and since <= T.ts(j["created_at"]) <= now]
         B_jobs = [j for j, r in jobs if fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi]
     runs_by_job = {j["id"]: r for j, r in jobs}
     wall_from = ""
@@ -2061,7 +2180,7 @@ def cmd_job(a):
               f"Blacksmith main job of {'the window' + chr(39) + 's Blacksmith half' if split is not None else 'the baseline window'} ({tests.main_runs} main run{'' if tests.main_runs == 1 else 's'} ended red, {tests.main_failed} failed job{'' if tests.main_failed == 1 else 's'} read, {len(tests.red)} test{'' if len(tests.red) == 1 else 's'} red there)")
     print(f"  rerun attempts: {sum(1 for j in S_jobs + B_jobs if (j.get('run_attempt') or 1) > 1)} counted for failures and wall time, not for queue wait (a rerun keeps its first attempt's created_at, so its queue wait is not real)")
     cancelled = cancelled_by_fleet(S_jobs + B_jobs if split is not None else
-                                   [j for j in jobs_all if (fleet_or_label(j) == "superci" and T.ts(j["created_at"]) >= since) or (fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi)])
+                                   [j for j in jobs_all if (fleet_or_label(j) == "superci" and since <= T.ts(j["created_at"]) <= now) or (fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi)])
     print("  cancelled (no outcome; counted in wall and queue wait as lower bounds, never as runs or failures): " + ", ".join(f"{f} {cancelled.get(f, (0, 0))[0]} run{'' if cancelled.get(f, (0, 0))[0] == 1 else 's'} ({cancelled.get(f, (0, 0))[1]} job{'' if cancelled.get(f, (0, 0))[1] == 1 else 's'})" for f in ("superci", "blacksmith")))
     print("  quantiles are interpolated (wall over successful runs and timed-out ones at the ceiling, queue wait over every first attempt):")
     show_spread("superci", S, ceiling)
@@ -2201,6 +2320,7 @@ def build_parser():
                    "a job counts as superci's by its own runner group, so this bounds the GitHub calls and nothing else. Required: with no glob every run would be read whole and --max-runs would bound nothing")
     j.add_argument("--baseline-hours", type=float, default=BASELINE_HOURS, help="Blacksmith's window, ending now")
     j.add_argument("--baseline-until", help="end Blacksmith's window here instead of now (refused with --split)")
+    j.add_argument("--until", help="end the superci window (a split's one window) here instead of now: a window that is over, such as a key's last routed one (refused with --canary)")
     j.add_argument("--split", type=split_percent, help=f"judge a split key (SUPERCI_JOBS \"<job>@N\", N one of {', '.join(map(str, SPLIT_PERCENTS))}): read ONE window, --since to now, every run of the job on --branch-glob, "
                    "and hold the runs on superci (the superci half) against the runs on Blacksmith (the other half) of that same window, with no earlier baseline. A run with legs on both fleets "
                    "is a routing fault: reported, in neither half. Report-only rows check the faults and the superci share of runs against N%%")

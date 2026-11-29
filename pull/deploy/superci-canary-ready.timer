@@ -1,0 +1,11 @@
+[Unit]
+Description=superci-pull canary: the readiness check of a re-route, an hour after the last one ended
+
+[Timer]
+OnBootSec=15min
+OnActiveSec=10min
+OnUnitInactiveSec=1h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

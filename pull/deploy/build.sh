@@ -71,10 +71,10 @@ install -m 755 "$tmp/out/superci-pull" "$OUT/listener/bin/superci-pull"
 install -m 755 "$tmp/out/superci-shim" "$OUT/listener/bin/superci-shim"
 for f in pullcache-linux-amd64 pullcache-linux-arm64 pullcache-lambda-arm64.zip; do install -m 755 "$tmp/out/$f" "$OUT/cache/bin/$f"; done
 for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf \
-  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service canary-install.sh canary-aws-config; do
+  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service superci-canary-ready.service superci-canary-ready.timer canary-install.sh canary-aws-config; do
   install -m 644 "$src/deploy/$f" "$OUT/listener/deploy/$f"
 done
-for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/timeline/timeline.py tools/timeline/apptoken.py; do
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
   install -D -m 644 "$src/$f" "$OUT/listener/$f"
 done
 install -m 644 "$src/deploy/override.json" "$OUT/listener/config/config.json"

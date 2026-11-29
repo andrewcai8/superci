@@ -586,6 +586,21 @@ class Disk(Listener):
         self.assertIn(f"--cache {cache} job test-go", call, "gate.py caches where the prune bounds it")
         self.assertIn("SUPERCI_TIMELINE_LEGACY=0", call, "and never rebuilds a timeline from CloudTrail")
 
+    def test_a_ready_runs_output_directory_ages_out_with_the_rest_and_the_tick_runs(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), "print('canary test-go: KEEP')\n")
+        old = os.path.join(self.env["CANARY_STATE"], "out", "ready-20261125T000000Z")
+        os.makedirs(old)
+        self.write(os.path.join(old, "gate-test-go.txt"), "x")
+        t = time.time() - 5 * 86400
+        for f in (os.path.join(old, "gate-test-go.txt"), old):
+            os.utime(f, (t, t))
+        p = self.canaryd("tick")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(old), "a ready run's directory under out/ goes after OUT_DAYS like canary.sh's files")
+        self.assertIsNotNone(self.state()["ticked"], "and the tick went on to run")
+
     def test_a_cached_answer_read_again_still_ages_out_a_day_after_it_was_written(self):
         sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
         import timeline as T
@@ -864,6 +879,139 @@ class SpendCap(Listener):
         self.assertNotIn("would roll back", unread.stdout)
 
 
+# ready.py as canaryd runs it: logs its argv, writes its --json with a cost line, prints a verdict and exits with READY_EXIT (0 READY, 1 NOT READY,
+# else a crash with no verdict).
+READY_FAKE = r"""import json, os, sys
+open(os.environ["READY_CALLS"], "a").write(json.dumps(sys.argv[1:]) + "\n")
+code = int(os.environ.get("READY_EXIT", "1"))
+if code in (0, 1):
+    json.dump({"cost": "superci $90.00 / 100 jobs = $0.9000/job vs Blacksmith $1.20 = $0.0120/job (75.00x)"}, open(sys.argv[sys.argv.index("--json") + 1], "w"))
+    print("PASS  e2e median  key test-go")
+    print("READY" if code == 0 else "NOT READY (capped rollback plane)")
+else:
+    print("Traceback: boom")
+sys.exit(code)
+"""
+
+
+class Ready(Listener):
+    def setUp(self):
+        super().setUp()
+        self.write(os.path.join(self.root, "gate", "ready.py"), READY_FAKE)
+        self.env["READY_CALLS"] = os.path.join(self.tmp, "ready-calls")
+
+    def calls(self):
+        with open(self.env["READY_CALLS"]) as fh:
+            return [json.loads(line) for line in fh]
+
+    def windows(self, argv):
+        return [argv[i + 1] for i, x in enumerate(argv) if x == "--window"]
+
+    def test_a_key_that_left_superci_jobs_is_judged_on_its_routed_window(self):
+        self.route('["test-go","mind-snapshot@50"]', "2026-11-28T23:21:47Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.route('["test-go"]', "2026-11-29T02:00:00Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        until = self.state()["keys"]["mind-snapshot"]["until"]
+        self.assertIsNotNone(until, "leaving SUPERCI_JOBS ends its window")
+        p = self.canaryd("ready")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        argv = self.calls()[-1]
+        self.assertEqual(argv[argv.index("--keys") + 1], "mind-snapshot@50,test-go")
+        self.assertEqual(self.windows(argv), [f"mind-snapshot@50=2026-11-28T23:21:47Z..{until}", "test-go=2026-11-28T23:21:47Z"], "a listed key runs to now")
+        self.assertEqual(argv[argv.index("--canary-state") + 1], os.path.join(self.env["CANARY_STATE"], "state.json"))
+        self.assertEqual(argv[argv.index("--window-hours") + 1], "24", "the canary's window, so ready.py reads what the ticks cached")
+        self.assertEqual(argv[argv.index("--cache") + 1], os.path.join(self.env["CANARY_STATE"], "gate-cache"), "canaryd's GATE_CACHE")
+        r = self.state()["ready"]
+        self.assertEqual((r["exit"], r["verdict"]), (1, "NOT READY (capped rollback plane)"))
+        self.assertEqual(r.get("cost"), "superci $90.00 / 100 jobs = $0.9000/job vs Blacksmith $1.20 = $0.0120/job (75.00x)", "the cost line is kept in the hourly row")
+        self.assertEqual([d["Value"] for d in self.metrics("ReadyVerdict")], [0])
+        st = self.canaryd("status").stdout
+        self.assertIn("readiness: NOT READY (capped rollback plane)", st)
+        self.assertIn("  cost (report-only): superci $90.00 / 100 jobs = $0.9000/job", st)
+
+    def test_ready_keys_name_the_keys_and_the_operators_since_gives_a_window_with_its_end(self):
+        self.assertEqual(self.canaryd("since", "verify-tools@50", "2026-11-28T23:21:47Z", "2026-11-29T02:53:22Z").returncode, 0)
+        p = self.canaryd("ready", CANARY_READY_KEYS="verify-tools@50,unit-tests@50", READY_EXIT="0")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        argv = self.calls()[-1]
+        self.assertEqual(argv[argv.index("--keys") + 1], "verify-tools@50,unit-tests@50")
+        self.assertEqual(self.windows(argv), ["verify-tools@50=2026-11-28T23:21:47Z..2026-11-29T02:53:22Z"], "a key the state does not know has no window")
+        self.assertEqual(self.state()["ready"]["verdict"], "READY")
+        self.assertEqual([d["Value"] for d in self.metrics("ReadyVerdict")], [1])
+        self.assertNotEqual(self.canaryd("since", "verify-tools", "2026-11-29T02:53:22Z", "2026-11-28T23:21:47Z").returncode, 0, "UNTIL before SINCE")
+
+    def test_a_key_that_left_before_its_end_was_kept_is_judged_only_when_named_up_to_its_last_outcome(self):
+        self.route('["test-go","mind-snapshot@50"]', "2026-11-28T23:21:47Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        f = os.path.join(self.env["CANARY_STATE"], "state.json")
+        with open(f) as fh:
+            st = json.load(fh)
+        k = st["keys"]["mind-snapshot"]  # as a release before `until` existed left a key that was dropped from SUPERCI_JOBS
+        k["listed"], k["until"], k["last"] = False, None, {"at": "2026-11-29T01:00:00Z", "outcome": "unlisted", "text": ""}
+        with open(f, "w") as fh:
+            json.dump(st, fh)
+        self.assertEqual(self.canaryd("ready").returncode, 0)
+        argv = self.calls()[-1]
+        self.assertEqual(argv[argv.index("--keys") + 1], "test-go", "an unknown end is not a window that runs to now")
+        self.assertEqual(self.canaryd("ready", CANARY_READY_KEYS="mind-snapshot@50").returncode, 0)
+        self.assertEqual(self.windows(self.calls()[-1]), ["mind-snapshot@50=2026-11-28T23:21:47Z..2026-11-29T01:00:00Z"], "named, it ends at its last outcome")
+
+    def test_a_run_with_no_verdict_is_kept_as_such_and_publishes_nothing(self):
+        self.canaryd("since", "test-go", "2026-11-28T23:21:47Z")
+        p = self.canaryd("ready", READY_EXIT="2")
+        self.assertEqual(p.returncode, 1)
+        r = self.state()["ready"]
+        self.assertIsNone(r["exit"])
+        self.assertIn("exited 2 with no verdict", r["verdict"])
+        self.assertEqual(self.metrics("ReadyVerdict"), [])
+
+    def test_a_key_the_spend_cap_sent_back_is_judged_on_its_window_up_to_the_cap(self):
+        self.route('["test-go"]', "2026-11-28T23:21:47Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        p = self.canaryd("observe", CANARY_LISTENER_STATE=self.listener(capped=True))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["listed"], k["last"]["outcome"]), (False, "rollback"))
+        self.assertIsNotNone(k["until"], "the cap's rollback ends the key's routed window, as every other way out of SUPERCI_JOBS does")
+        self.assertEqual(self.canaryd("ready").returncode, 0)
+        self.assertEqual(self.windows(self.calls()[-1]), [f"test-go=2026-11-28T23:21:47Z..{k['until']}"])
+
+    def test_each_run_first_proves_the_capped_rollback_with_a_dry_run_and_writes_nothing(self):
+        self.route('["test-go","unit-tests@50"]', "2026-11-28T23:21:47Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        p = self.canaryd("ready")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        proof = self.state().get("cap_proof")
+        self.assertIsNotNone(proof, "each ready run records a capped dry run")
+        self.assertTrue(proof["ok"], proof)
+        self.assertEqual(proof["keys"], ["test-go", "unit-tests"])
+        self.assertIn("would roll back test-go", proof["text"])
+        self.assertIn("spend.capped", proof["text"])
+        self.assertTrue(os.path.exists(self.env["JOBS"]), "a dry run: SUPERCI_JOBS is untouched")
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.metrics("CanaryRollback"), [])
+        with open(os.path.join(self.env["CANARY_STATE"], "cap-proof-state.json")) as fh:
+            self.assertIs(json.load(fh)["spend"]["capped"], True, "the copy the dry run read is capped; the listener's own /state is not")
+        self.assertIn("capped rollback dry run: passed", self.canaryd("status").stdout)
+
+    def test_a_listener_state_it_cannot_read_is_a_failed_proof(self):
+        self.route('["test-go"]', "2026-11-28T23:21:47Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertEqual(self.canaryd("ready", CANARY_LISTENER_STATE=os.path.join(self.tmp, "no-such-state.json")).returncode, 0)
+        proof = self.state().get("cap_proof")
+        self.assertIsNotNone(proof, "a proof that could not run is recorded as failed")
+        self.assertFalse(proof["ok"])
+        self.assertIn("the listener's /state is unreadable", proof["text"])
+        self.assertIn("capped rollback dry run: FAILED", self.canaryd("status").stdout)
+
+    def test_no_key_runs_nothing(self):
+        p = self.canaryd("ready")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no key to judge", self.state()["ready"]["verdict"])
+        self.assertFalse(os.path.exists(self.env["READY_CALLS"]))
+
+
 class Units(unittest.TestCase):
     """The units canary-install.sh installs: what they run, as whom, how often."""
 
@@ -917,6 +1065,20 @@ class Units(unittest.TestCase):
             self.assertEqual(probe[k], tick[k], k)
         self.assertEqual(self.env("superci-canary-probe.service"), self.env("superci-canary.service"), "the same environment, so it fails when a tick would")
         self.assertNotIn("Install", self.unit("superci-canary-probe.service"), "started by health alone, never by a timer or at boot")
+
+    def test_the_readiness_check_runs_hourly_as_the_tick_does_and_never_inside_it(self):
+        t = self.unit("superci-canary-ready.timer")["Timer"]
+        self.assertEqual(t["OnUnitInactiveSec"], "1h", "an hour after the last one ended: a long run never stacks a second")
+        self.assertIn("OnBootSec", t)
+        r, tick = self.unit("superci-canary-ready.service")["Service"], self.unit("superci-canary.service")["Service"]
+        self.assertEqual(r["Type"], "oneshot")
+        self.assertEqual(r["ExecStart"], tick["ExecStart"].rsplit(" ", 1)[0] + " ready")
+        for k in ("User", "DynamicUser", "StateDirectory"):
+            self.assertEqual(r[k], tick[k], k)
+        env = self.env("superci-canary-ready.service")
+        self.assertEqual({k: v for k, v in env.items() if k != "CANARY_READY_KEYS"}, self.env("superci-canary.service"))
+        with open(os.path.join(DEPLOY, "canary-install.sh")) as fh:
+            self.assertIn("systemctl enable --now superci-canary-ready.timer", fh.read())
 
     def test_the_aws_profile_has_no_keys_so_the_instance_role_answers(self):
         c = configparser.ConfigParser()

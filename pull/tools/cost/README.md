@@ -6,7 +6,15 @@ spend its jobs would have cost. Python 3 standard library, `aws` and `blacksmith
 ```
 python3 pull/tools/cost/cost.py [--days 8] [--end 2026-11-26] [--json]
 python3 -m unittest pull/tools/cost/test_cost.py     # the arithmetic
+python3 -I pull/tools/cost/costline.py [--days 7] [--today] [--window LO HI] [--json] [--recon] [--priced-from ISO]   # the cost line of a re-route
+python3 -I pull/tools/cost/test_costline.py          # its split of the spend
 ```
+
+`costline.py` is the cost line a re-route is decided on (`tools/gate/ready.py`'s cost gate calls its `compute()`): superci's whole spend per job
+over the rolling window (every machine-second the listener prices, idle pools and hibernated volumes included, the awake hours list-priced by
+the type mix of the machines alive) against what Blacksmith bills the same jobs, per set and in total, and the split of each window of 36 h or
+less into idle, reserve EBS, refill, cold boot and busy. Its docstring has the attribution and what is estimated. It reads CloudWatch and Logs
+Insights as ci-runners (`timeline.aws`, which proves the account), nothing else.
 
 It takes the `ci-runners` profile's credentials itself (`--profile`), ignores every other `AWS_*` variable (a host shell may
 hold production keys), and exits unless `aws sts get-caller-identity` is account 243891825325. Run it with `python3 -I`
