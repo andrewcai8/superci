@@ -51,7 +51,10 @@ type fleetAPI interface {
 type Fleet struct {
 	regions    []*Region
 	deployment string
-	powerWait  time.Duration // the first wait after a throttled start or hibernation (powerCall); 0 is 250 ms
+	powerWait  time.Duration // the first wait after a throttled start or hibernation (powerCall, startQueue); 0 is 250 ms
+	startEvery time.Duration // the pace of a region's StartInstances calls (startQueue); 0 is startEvery
+	startMu    sync.Mutex
+	starts     map[string]*startQueue // each region's resumes (Fleet.Start), made at its first
 	// mu guards what the config reload changes while launches read it: the regions' Weight, odWeights, and each set's carry.
 	mu        sync.Mutex
 	odWeights bool // on_demand_weights: on-demand asks split across the regions by weight (SetFleet.onDemand)

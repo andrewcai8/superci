@@ -161,12 +161,12 @@ func logQuota(set, region, step string, errs map[string]int, err error) {
 }
 
 // resumeStarted clears the pools of the resumes EC2 took.
-func (st *DispatchSet) resumeStarted(ids []string, refused map[string]error) {
+func (st *DispatchSet) resumeStarted(ms []*Machine, refused map[string]error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for _, id := range ids {
-		if _, no := refused[id]; !no {
-			if m := st.machines[id]; m != nil {
+	for _, r := range ms {
+		if _, no := refused[r.ID]; !no {
+			if m := st.machines[r.ID]; m != nil {
 				st.iceClear(m.Machine)
 			}
 		}

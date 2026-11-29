@@ -27,8 +27,9 @@ func apiErr(code string) error { return &smithy.GenericAPIError{Code: code, Mess
 
 // power stands in for one region's StartInstances and StopInstances. Calls draw from a bucket of burst tokens that
 // refills at rate a second, and one past it is throttled (RequestLimitExceeded), as the lab's 100 calls at once were:
-// about 32 taken, then a few a second. A call naming a machine in refuse fails whole with its code, as EC2's does; with
-// hang set, StartInstances answers only when its context ends.
+// about 32 taken, then a few a second. A call naming a machine in refuse fails whole with its code, as EC2's does (naming
+// the machine for IncorrectInstanceState, as EC2's message does); with hang set, StartInstances answers only when its
+// context ends.
 type power struct {
 	mu          sync.Mutex
 	burst, rate float64
@@ -63,6 +64,9 @@ func (p *power) take(ids []string) error {
 	p.tokens--
 	for _, id := range ids {
 		if code, ok := p.refuse[id]; ok {
+			if code == "IncorrectInstanceState" { // EC2 names the machine in its message
+				return &smithy.GenericAPIError{Code: code, Message: "The instance '" + id + "' is not in a state from which it can be started."}
+			}
 			return apiErr(code)
 		}
 	}
@@ -135,16 +139,18 @@ func powerFleet(p *power) *Fleet {
 	return &Fleet{regions: []*Region{{Name: "us-east-1", Weight: 1, power: p}}, powerWait: 2 * time.Millisecond}
 }
 
-// Condition 1: resumes fired at once are throttled, and every one is asked again until EC2 takes it: none is dropped.
+// Condition 1: resumes fired at once while another caller has drained EC2's bucket are throttled, and every one is asked
+// again until EC2 takes it: none is dropped.
 func TestThrottledResumesAreAskedAgainUntilEveryMachineStarts(t *testing.T) {
 	p := newPower(4, 200)
+	p.tokens = 0
 	f := powerFleet(p)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	refused := map[string]error{}
 	ask := func(ids []string) {
 		defer wg.Done()
-		r := f.Start(context.Background(), "us-east-1", ids)
+		r := f.Start(context.Background(), "us-east-1", machinesOf(ids))
 		mu.Lock()
 		for id, err := range r {
 			refused[id] = err
@@ -173,6 +179,15 @@ func TestThrottledResumesAreAskedAgainUntilEveryMachineStarts(t *testing.T) {
 	}
 }
 
+// machinesOf is machines of us-east-1 by id, all of one pool.
+func machinesOf(ids []string) []*Machine {
+	ms := make([]*Machine, len(ids))
+	for i, id := range ids {
+		ms[i] = &Machine{ID: id, Region: "us-east-1"}
+	}
+	return ms
+}
+
 func first(m map[string]error) string {
 	for k, v := range m {
 		return k + ": " + v.Error()
@@ -180,11 +195,11 @@ func first(m map[string]error) string {
 	return ""
 }
 
-// A batch EC2 refuses for one machine's state is asked again one machine a call: only that machine fails.
+// A batch EC2 refuses for one machine's state is halved until the machine is alone: only that machine fails.
 func TestAResumeBatchWithOneMachineInAWrongStateFailsOnlyThatMachine(t *testing.T) {
 	p := newPower(100, 100)
 	p.refuse["i-bad"] = "IncorrectInstanceState"
-	refused := powerFleet(p).Start(context.Background(), "us-east-1", []string{"i-1", "i-bad", "i-2"})
+	refused := powerFleet(p).Start(context.Background(), "us-east-1", machinesOf([]string{"i-1", "i-bad", "i-2"}))
 	if len(refused) != 1 || errCode(refused["i-bad"]) != "IncorrectInstanceState" {
 		t.Fatalf("refused %v, want i-bad alone", refused)
 	}
@@ -1345,9 +1360,10 @@ func TestASystemicHibernationRefusalCostsAFewMachinesNotThePool(t *testing.T) {
 }
 
 // Review #3: one bad machine in a resume batch sent every machine through one call each, in turn, under the one
-// deadline; those it never reached got a context error and were ended as refused. Now the calls are 8 at a time, and a
-// machine EC2 never answered for goes back to sleep (a resume) or to the park queue (a hibernation): only one EC2
-// refused is ended.
+// deadline; those it never reached got a context error and were ended as refused. Now a resume batch EC2 refuses for the
+// machine it names is asked again without it in one call, a hibernation's machines are asked 8 at a time, and a machine
+// EC2 never answered for goes back to sleep (a resume) or to the park queue (a hibernation): only one EC2 refused is
+// ended.
 func TestABatchWithOneBadMachineEndsOnlyThatMachine(t *testing.T) {
 	now := time.Now()
 	ids := []string{"i-0bad"}
@@ -1387,7 +1403,8 @@ func TestABatchWithOneBadMachineEndsOnlyThatMachine(t *testing.T) {
 	if c := st.TakeCounts(); c.ResumeFailed != 1 {
 		t.Fatalf("counts %+v, want one refused resume", c)
 	}
-	// With too little time to ask every machine alone, those never answered for go back to sleep, and none is ended.
+	// With too little time for the call that asks again without the bad machine (sent at 0.4 s, answered at 0.8 s), those
+	// never answered for go back to sleep, and none is ended.
 	short := []string{"i-0bad"}
 	for i := range 19 {
 		short = append(short, fmt.Sprintf("i-s%03d", i))
@@ -1395,7 +1412,7 @@ func TestABatchWithOneBadMachineEndsOnlyThatMachine(t *testing.T) {
 	st3 := hibDispatchSet(20, short...)
 	st3.SetPool(20)
 	resume3, _, _ := st3.Plan(now)
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 650*time.Millisecond)
 	defer cancel3()
 	st3.resumeAll(ctx3, powerFleet(pw), resume3)
 	back := 0
