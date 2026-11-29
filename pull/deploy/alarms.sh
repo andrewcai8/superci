@@ -1,8 +1,10 @@
 #!/bin/bash
-# Creates, or updates, the alarms on the listener's metrics (namespace superci-pull), their SNS topic, the daily AWS
-# budget that publishes to the same topic, and the dashboard superci-pull. It subscribes no one: give the topic a
-# destination with the command it prints last. DAILY_BUDGET_USD (default 600) is the budget's daily amount: it notifies
-# at 80% and 100% of what the account's day has actually cost (AWS Budgets reads Cost Explorer, hours behind).
+# Creates, or updates, the alarms on the listener's metrics (namespace superci-pull), the daily AWS budget, and the
+# dashboard superci-pull. Nothing here notifies anyone: an alarm keeps its state for the canary gate (pull/tools/gate) and
+# the dashboard to read, and carries no action. PutMetricAlarm replaces an alarm's whole configuration, so each run also
+# clears the AlarmActions and OKActions an earlier run set. The SNS topic superci-pull-alarms those pointed at is deleted
+# when it has no subscription (a subscription is the operator's to remove), and the budget's notifications to it are
+# deleted first. DAILY_BUDGET_USD (default 600) is the budget's daily amount (AWS Budgets reads Cost Explorer, hours behind).
 #
 #   pull/deploy/alarms.sh
 set -euo pipefail
@@ -22,20 +24,19 @@ for az in "${IDENTITY_AZ_LIST[@]}"; do
   echo "refusing: no IdentitiesPolling series for $az in superci-pull, so identity-none and identity-starved would read nothing and stay OK. Roll the identity hosts out first (README: identity.sh up, hpush/status, check polling), or on a first install set IDENTITY_ALARMS_UNPUBLISHED=1" >&2
   exit 1
 done
-TOPIC=$($A sns create-topic --name superci-pull-alarms --tags Key=purpose,Value=superci-pull --query TopicArn --output text)
 alarm() { # name description metric statistic comparison threshold period evaluations datapoints missing [set]
   local stat=(--statistic "$4") dim=()
   [[ $4 == p* ]] && stat=(--extended-statistic "$4")
   [ -n "${11:-}" ] && dim=(--dimensions "Name=Set,Value=${11}")
   $A cloudwatch put-metric-alarm --alarm-name "superci-pull-$1" --alarm-description "$2" --namespace superci-pull --metric-name "$3" \
     "${stat[@]}" ${dim[@]+"${dim[@]}"} --comparison-operator "$5" --threshold "$6" --period "$7" --evaluation-periods "$8" --datapoints-to-alarm "$9" \
-    --treat-missing-data "${10}" --alarm-actions "$TOPIC" --ok-actions "$TOPIC" --tags Key=purpose,Value=superci-pull
+    --treat-missing-data "${10}" --tags Key=purpose,Value=superci-pull
   echo "alarm superci-pull-$1"
 }
 math() { # name description metrics comparison threshold evaluations datapoints missing
   $A cloudwatch put-metric-alarm --alarm-name "superci-pull-$1" --alarm-description "$2" --metrics "$3" \
     --comparison-operator "$4" --threshold "$5" --evaluation-periods "$6" --datapoints-to-alarm "$7" --treat-missing-data "$8" \
-    --alarm-actions "$TOPIC" --ok-actions "$TOPIC" --tags Key=purpose,Value=superci-pull
+    --tags Key=purpose,Value=superci-pull
   echo "alarm superci-pull-$1"
 }
 # A gap in the heartbeat is filled with zeros: CloudWatch ignores "missing is breaching" while older points remain in
@@ -158,39 +159,35 @@ perset() { # size
     StalledSets Maximum GreaterThanOrEqualToThreshold 1 60 2 2 notBreaching "superci-$1"
 }
 for size in 2cpu 4cpu 8cpu 16cpu 32cpu; do starved "$size"; none "$size"; perset "$size"; done
-# The daily AWS budget publishes to the topic the alarms use. A topic accepts a budget's message only with a policy that
-# names the service, which is added to the topic's own policy once.
-POLICY=$($A sns get-topic-attributes --topic-arn "$TOPIC" --query Attributes.Policy --output text)
-NEWPOLICY=$(python3 - "$TOPIC" "$POLICY" <<'E'
-import json, sys
-topic, policy = sys.argv[1], json.loads(sys.argv[2])
-acct = topic.split(":")[4]
-if not any(s.get("Sid") == "AllowBudgets" for s in policy["Statement"]):
-    policy["Statement"].append({"Sid": "AllowBudgets", "Effect": "Allow", "Principal": {"Service": "budgets.amazonaws.com"}, "Action": "SNS:Publish", "Resource": topic,
-                                "Condition": {"StringEquals": {"aws:SourceAccount": acct}}})
-print(json.dumps(policy))
-E
-)
-[ "$NEWPOLICY" = "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])))' "$POLICY")" ] || $A sns set-topic-attributes --topic-arn "$TOPIC" --attribute-name Policy --attribute-value "$NEWPOLICY"
+# The daily AWS budget stays, as the console's record of the day's spend, and notifies no one. An earlier run gave it notifications
+# at 80% and 100% that published to the alarms' topic: they are deleted here (one already gone answers NotFoundException, which
+# is what the rerun wants), before the topic below is.
 ACCOUNT=243891825325
 BUDGET=$(python3 -c 'import json,os; print(json.dumps({"BudgetName": "superci-pull-daily", "BudgetLimit": {"Amount": os.environ.get("DAILY_BUDGET_USD", "600"), "Unit": "USD"}, "TimeUnit": "DAILY", "BudgetType": "COST"}))')
-NOTES=$(python3 - "$TOPIC" <<'E'
-import json, sys
-print(json.dumps([{"Notification": {"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": t, "ThresholdType": "PERCENTAGE"},
-                   "Subscribers": [{"SubscriptionType": "SNS", "Address": sys.argv[1]}]} for t in (80, 100)]))
-E
-)
 if $A budgets describe-budget --account-id $ACCOUNT --budget-name superci-pull-daily > /dev/null 2>&1; then
   $A budgets update-budget --account-id $ACCOUNT --new-budget "$BUDGET"
-  for t in 80 100; do # a notification that exists answers DuplicateRecordException, which is what the rerun wants
-    out=$($A budgets create-notification --account-id $ACCOUNT --budget-name superci-pull-daily --notification "NotificationType=ACTUAL,ComparisonOperator=GREATER_THAN,Threshold=$t,ThresholdType=PERCENTAGE" \
-      --subscribers "SubscriptionType=SNS,Address=$TOPIC" 2>&1) || case $out in *DuplicateRecordException*) ;; *) echo "budget notification at $t%: $out" >&2; exit 1 ;; esac
+  for t in 80 100; do
+    out=$($A budgets delete-notification --account-id $ACCOUNT --budget-name superci-pull-daily --notification "NotificationType=ACTUAL,ComparisonOperator=GREATER_THAN,Threshold=$t,ThresholdType=PERCENTAGE" 2>&1) \
+      || case $out in *NotFoundException*) ;; *) echo "budget notification at $t%: $out" >&2; exit 1 ;; esac
   done
 else
-  $A budgets create-budget --account-id $ACCOUNT --budget "$BUDGET" --notifications-with-subscribers "$NOTES"
+  $A budgets create-budget --account-id $ACCOUNT --budget "$BUDGET"
 fi
-echo "budget superci-pull-daily: ${DAILY_BUDGET_USD:-600} USD a day, notifying $TOPIC at 80% and 100% of the day's actual cost"
+echo "budget superci-pull-daily: ${DAILY_BUDGET_USD:-600} USD a day, no notifications"
 $A cloudwatch put-dashboard --dashboard-name superci-pull --dashboard-body "file://$here/dashboard.json" --query 'DashboardValidationMessages' --output text
 echo "dashboard superci-pull: https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#dashboards/dashboard/superci-pull"
-echo "topic: $TOPIC"
-echo "subscribe a destination: $A sns subscribe --topic-arn $TOPIC --protocol email --notification-endpoint <address>"
+# The alarms' old SNS topic. It is deleted only when it has no subscription, confirmed or pending: one that has is somebody's, and
+# removing it is the operator's to decide, so it stays and the line below names it. No topic is the finished state.
+TOPIC=arn:aws:sns:us-east-1:$ACCOUNT:superci-pull-alarms
+if subs=$($A sns get-topic-attributes --topic-arn "$TOPIC" --query 'Attributes.[SubscriptionsConfirmed,SubscriptionsPending]' --output text 2>&1); then
+  read -r confirmed pending <<< "$subs"
+  [[ ${confirmed:-} =~ ^[0-9]+$ && ${pending:-} =~ ^[0-9]+$ ]] || { echo "refusing to delete $TOPIC: its subscription counts read '$subs'" >&2; exit 1; }
+  if [ "$confirmed" = 0 ] && [ "$pending" = 0 ]; then
+    $A sns delete-topic --topic-arn "$TOPIC"
+    echo "deleted topic $TOPIC (no subscription)"
+  else
+    echo "topic $TOPIC left in place: it has $confirmed confirmed and $pending pending subscriptions. No alarm publishes to it; delete it once its subscribers are gone."
+  fi
+else
+  case $subs in *NotFound*) echo "no topic superci-pull-alarms" ;; *) echo "refusing: could not read the topic $TOPIC: $subs" >&2; exit 1 ;; esac
+fi

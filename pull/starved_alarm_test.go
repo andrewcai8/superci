@@ -45,7 +45,6 @@ func runAlarms(t *testing.T, listed string, env ...string) (map[string]putAlarm,
 	stub := `#!/bin/bash
 case "$*" in
   *"sts get-caller-identity"*) echo 243891825325 ;;
-  *"sns create-topic"*) echo arn:aws:sns:us-east-1:243891825325:superci-pull-alarms ;;
   *"cloudwatch list-metrics"*"--metric-name IdentitiesPolling"*) [ "$LISTED" = FAIL ] && exit 255; printf '%s\n' "$LISTED" ;;
   *put-metric-alarm*) printf '%s\0' "$@" >> "$CALLS"; printf '\x1e' >> "$CALLS" ;;
 esac
@@ -238,7 +237,7 @@ func TestEachSizeHasItsOwnOldestJobWaitAndJobsStalledAlarmOnTheSetDimension(t *t
 			if a["--metric-name"] != c.metric || a["--dimensions"] != "Name=Set,Value=superci-"+size || a["--namespace"] != "superci-pull" {
 				t.Errorf("%s-%s reads %s %s in %s, want %s of the Set superci-%s", c.alarm, size, a["--metric-name"], a["--dimensions"], a["--namespace"], c.metric, size)
 			}
-			for _, f := range []string{"--statistic", "--comparison-operator", "--threshold", "--period", "--evaluation-periods", "--datapoints-to-alarm", "--treat-missing-data", "--alarm-actions", "--ok-actions"} {
+			for _, f := range []string{"--statistic", "--comparison-operator", "--threshold", "--period", "--evaluation-periods", "--datapoints-to-alarm", "--treat-missing-data"} {
 				if a[f] != global[f] {
 					t.Errorf("%s-%s %s is %q, the listener-wide alarm's is %q", c.alarm, size, f, a[f], global[f])
 				}

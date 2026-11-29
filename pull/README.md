@@ -1013,11 +1013,12 @@ host, not by the listener: the listeners holding a session with GitHub's broker.
 while it lasts: `OldestWaitingJobAgeS` is the age of the oldest job that was offered or assigned and has not started,
 and a machine still told to wait writes a `jit.wait` timeline event every 30 s with the reason.
 
-**Alarms** (`deploy/alarms.sh`, topic `superci-pull-alarms`). The topic has no subscriber until one is added:
-
-```bash
-aws --profile ci-runners --region us-east-1 sns subscribe --topic-arn arn:aws:sns:us-east-1:243891825325:superci-pull-alarms --protocol email --notification-endpoint <address>
-```
+**Alarms** (`deploy/alarms.sh`). The alarms hold state for the canary gate (`tools/gate` reads each one's state) and for the dashboard, and
+notify nobody: none has an alarm, OK or insufficient-data action, and nothing is subscribed. `alarms.sh` writes each alarm with no actions (a
+`put-metric-alarm` replaces the alarm's whole configuration, so a rerun also clears the actions an earlier run set), drops the daily budget's
+notifications, and deletes the old SNS topic `superci-pull-alarms` when it has no subscription, confirmed or pending. A topic that has one is left, with a
+line naming it: removing a subscriber is the operator's to decide. To be told of an alarm again, add actions to `alarm()` and `math()` in `alarms.sh`; do not
+subscribe a topic by hand, since the next run would put the alarms back without an action.
 
 | Alarm | Fires when | Rolls a canary back |
 | --- | --- | --- |
@@ -1040,7 +1041,7 @@ aws --profile ci-runners --region us-east-1 sns subscribe --topic-arn arn:aws:sn
 
 A canary goes back to Blacksmith on harm to superci's own jobs: an alarm marked yes, or a FAIL of gate 1's wall, queue
 wait or failure rows against Blacksmith over the same window (`tools/gate`, `gate job --canary` and `canary.sh`). The
-others page. `superci-pull-registration-refusals` is the organization's cap, which every runner of the organization shares:
+others show on the dashboard and tell no one. `superci-pull-registration-refusals` is the organization's cap, which every runner of the organization shares:
 a job moved from Blacksmith takes one registration on either fleet.
 
 **`superci-pull-pool-at-floor`.** The pool is not following the jobs. Read `curl -s localhost:8080/state | jq '.sets[]'`

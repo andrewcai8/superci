@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""The aws CLI as release_test.sh needs it: S3 objects and Lambda code kept under $FAKE_AWS, every call logged to
+"""The aws CLI as release_test.sh and alarms_test.sh need it: S3 objects and Lambda code kept under $FAKE_AWS, every call logged to
 $FAKE_AWS/calls.log, and any other call answered as success (an id for a --query, 1 for a length)."""
 import base64, hashlib, json, os, shutil, sys
 
@@ -180,5 +180,37 @@ elif svc == "ec2-instance-connect" and cmd == "send-ssh-public-key":
             sys.stderr.write("aws: [ERROR]: An error occurred (%s) when calling the SendSSHPublicKey operation: the fake says so\n" % codes[0])
         sys.exit(254)
     print(json.dumps({"RequestId": "00000000-0000-0000-0000-000000000000", "Success": True}))
+elif svc == "cloudwatch" and cmd == "put-metric-alarm":
+    # alarms_test.sh: each alarm written, its arguments as one JSON list a line in $FAKE_AWS/put-alarms.jsonl.
+    with open(os.path.join(root, "put-alarms.jsonl"), "a") as f:
+        f.write(json.dumps(args) + "\n")
+elif svc == "cloudwatch" and cmd == "list-metrics":
+    # The AZs IdentitiesPolling is published for, tab separated: $FAKE_AWS/polling-azs, else both of identity.sh's.
+    f = os.path.join(root, "polling-azs")
+    print(open(f).read().strip() if os.path.isfile(f) else "us-east-1a\tus-east-1b")
+elif svc == "sns" and cmd == "create-topic":
+    f = os.path.join(root, "topic")
+    if not os.path.isfile(f):
+        open(f, "w").write("0 0")
+    print("arn:aws:sns:us-east-1:243891825325:" + opt("--name"))
+elif svc == "sns" and cmd == "get-topic-attributes":
+    # The alarms' topic: $FAKE_AWS/topic holds "<confirmed> <pending>" subscriptions, and no file is a topic that does not exist
+    # (SNS answers NotFound, exit 254); $FAKE_AWS/topic-denied answers AuthorizationError instead.
+    f = os.path.join(root, "topic")
+    if os.path.isfile(os.path.join(root, "topic-denied")):
+        sys.stderr.write("An error occurred (AuthorizationError) when calling the GetTopicAttributes operation: not authorized\n")
+        sys.exit(254)
+    if not os.path.isfile(f):
+        sys.stderr.write("An error occurred (NotFound) when calling the GetTopicAttributes operation: Topic does not exist\n")
+        sys.exit(254)
+    print('{"Version":"2012-10-17","Statement":[]}' if "Policy" in opt("--query", "") else "\t".join(open(f).read().split()))
+elif svc == "sns" and cmd == "delete-topic":
+    if os.path.isfile(os.path.join(root, "topic")):
+        os.remove(os.path.join(root, "topic"))
+elif svc == "budgets" and cmd == "describe-budget":
+    # $FAKE_AWS/budget is a budget that exists; create-budget makes it.
+    sys.exit(0 if os.path.isfile(os.path.join(root, "budget")) else 254)
+elif svc == "budgets" and cmd == "create-budget":
+    open(os.path.join(root, "budget"), "w").write("")
 elif opt("--query") is not None:
     print("1" if opt("--query").startswith("length(") else "stub-id")
