@@ -1,0 +1,6 @@
+#!/bin/sh
+# gh as probe.sh asks it on a machine: `gh --version`, for its tool line, and nothing else. Without this the probe's
+# version line reached the real gh (or test-all's refusing one); any other call is not the probe's and fails here.
+[ "$*" = --version ] && { echo "gh version 2.0.0 (parity-fakebin)"; exit 0; }
+echo "parity-fakebin: probe.sh ran 'gh $*', which it never should" >&2
+exit 97

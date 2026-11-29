@@ -1,0 +1,6 @@
+#!/bin/sh
+# aws as probe.sh asks it on a machine: `aws --version`, for its tool line, and nothing else. Without this the probe's
+# version line reached the real aws (or test-all's refusing one); any other call is not the probe's and fails here.
+[ "$*" = --version ] && { echo "aws-cli/2.0.0 Python/3 Linux (parity-fakebin)"; exit 0; }
+echo "parity-fakebin: probe.sh ran 'aws $*', which it never should" >&2
+exit 97
