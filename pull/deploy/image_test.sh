@@ -74,7 +74,7 @@ refuses "image.sh refuses another account" "not ci-runners" bash "$D"
 world; fault hib-notready 2
 run
 [ $RC = 0 ] && grep -qF "image: build $BUILD (the pin $P1 is $BASE" <<< "$OUT"; check $? "image.sh builds the hibernation image of the pin: the build is the pin's build plus the setup's hash"
-[ "$(called 'ec2 run-instances')" = 4 ] && [ "$(called 'ec2 create-image')" = 1 ] && [ "$(called 'ec2 copy-image')" = 1 ]; check $? "from one builder, three proving machines, one image and one copy"
+[ "$(called 'ec2 run-instances')" = 5 ] && [ "$(called 'ec2 create-image')" = 1 ] && [ "$(called 'ec2 copy-image')" = 1 ]; check $? "from one builder, four proving machines, one image and one copy"
 grep -q "ec2 run-instances --region us-east-1 --image-id $P1 --instance-type m8a.large" "$CALLS"; check $? "the builder is a machine of the pin"
 B=$(state 'print(next(k for k,v in s["instances"].items() if v["type"]=="m8a.large"))')
 cmp -s "$here/image-setup.sh" "$FAKE_AWS/setup-stdin.$B" && grep -q 'userdel -rf image' "$FAKE_AWS/seal-stdin.$B" && grep -q 'cloud-init clean --logs' "$FAKE_AWS/seal-stdin.$B" && grep -q 'rm -f /etc/sudoers.d/90-image' "$FAKE_AWS/seal-stdin.$B"
@@ -86,15 +86,18 @@ check $? "the list is put after the setup and before the actions step (and the s
 grep -qF "image: applying image-actions.sh " <<< "$OUT" && grep -qF "with the list of 7 action archives" <<< "$OUT"; check $? "(and the run says which list it applied)"
 [ "$(state 'print(s["instances"]["'$B'"]["state"])')" = terminated ] && grep -q 'ec2 stop-instances --region us-east-1 --instance-ids '"$B"'$' "$CALLS"; check $? "and stopped before the image was made, then terminated"
 HIB=$(grep 'ec2 run-instances' "$CALLS" | grep -- '--hibernation-options Configured=true')
-[ "$(wc -l <<< "$HIB")" = 1 ] && grep -q -- '--instance-type m8a.2xlarge' <<< "$HIB" && grep -q 'VolumeSize=112,' <<< "$HIB" && grep -q 'Encrypted=true' <<< "$HIB"
-check $? "the machine proved for hibernation is the largest hibernating type (m8a.2xlarge: 32 GiB + superci-8cpu's 80 GB = a 112 GB encrypted root), with HibernationOptions.Configured"
+BIG=$(grep 'superci-pull-image-hibernating}' <<< "$HIB"); SMALL=$(grep 'superci-pull-image-hibernating-smallest}' <<< "$HIB")
+[ "$(wc -l <<< "$HIB")" = 2 ] && grep -q -- '--instance-type m8a.2xlarge' <<< "$BIG" && grep -q 'VolumeSize=112,' <<< "$BIG" && grep -q 'Encrypted=true' <<< "$BIG"
+check $? "a machine proved for hibernation is the largest hibernating type (m8a.2xlarge: 32 GiB + superci-8cpu's 80 GB = a 112 GB encrypted root), with HibernationOptions.Configured"
+grep -q -- '--instance-type m8a.large' <<< "$SMALL" && grep -q 'VolumeSize=48,' <<< "$SMALL" && grep -q 'Encrypted=true' <<< "$SMALL" && grep -qF "and hibernating on m8a.large, the smallest hibernating type (superci-2cpu): a 48 GB encrypted root" <<< "$OUT"
+check $? "and the other the smallest by RAM (m8a.large: 8 GiB + superci-2cpu's 40 GB = a 48 GB encrypted root), with HibernationOptions.Configured"
 PLAIN=$(grep 'ec2 run-instances' "$CALLS" | grep 'superci-pull-image-normal')
 grep -q -- '--instance-type m8a.2xlarge' <<< "$PLAIN" && grep -q 'VolumeSize=80,' <<< "$PLAIN" && ! grep -q 'Encrypted\|hibernation' <<< "$PLAIN"
 check $? "the machine proved for a normal boot is launched as the fleet's are: the set's 80 GB, unencrypted, no hibernation"
 REF=$(grep 'ec2 run-instances' "$CALLS" | grep 'superci-pull-image-reference')
 grep -q -- "--image-id $P1 " <<< "$REF" && ! grep -q 'Encrypted\|hibernation' <<< "$REF"; check $? "and beside it a machine of the pin, launched the same way, to compare with"
-[ "$(called 'stop-instances .*--hibernate')" = 3 ]; check $? "EC2 refused the hibernate twice as not ready: it was retried until accepted"
-grep -qF "hibernated i-" <<< "$OUT" && grep -qF "(Client.UserInitiatedHibernate)" <<< "$OUT" && grep -qE "resumed i-.*boot id boot-i-[0-9a-f]+-1 before and after, memory kept" <<< "$OUT"; check $? "the hibernating machine came back with the boot id and the memory it had"
+[ "$(called 'stop-instances .*--hibernate')" = 4 ]; check $? "EC2 refused the hibernate twice as not ready: it was retried until accepted (and the smallest type's was taken at once)"
+grep -qF "hibernated i-" <<< "$OUT" && grep -qF "(Client.UserInitiatedHibernate)" <<< "$OUT" && [ "$(grep -cE "resumed i-.*boot id boot-i-[0-9a-f]+-1 before and after, memory kept" <<< "$OUT")" = 2 ]; check $? "both hibernating machines came back with the boot id and the memory they had"
 C2=$(state 'print(next(k for k,v in s["images"]["us-east-1"].items() if "from" in v))')
 N2=$(state 'print(next(k for k,v in s["instances"].items() if v["ami"]=="'$C2'" and not v["hib"]))')
 cmp -s "$FAKE_AWS/probe-list.$N2" <(grep -vE '^[[:space:]]*(#|$)' "$T/actions.list" | LC_ALL=C sort -u) && grep -qF "action archives: 7 listed, 7000000 bytes baked beyond the pin's" <<< "$OUT"
@@ -156,7 +159,7 @@ world; python3 -I -c 'import json,os; p=os.environ["FAKE_AWS"]+"/state.json"; s=
 world; fault hib-refuse; run
 [ $RC != 0 ] && [ "$(called 'ec2 create-image')" = 1 ]; check $? "(a refused hibernate leaves a candidate)"
 rm "$FAKE_AWS/hib-refuse"; : > "$CALLS"; run
-[ $RC = 0 ] && [ "$(called 'ec2 create-image')" = 0 ] && [ "$(called 'ec2 run-instances')" = 3 ] && grep -qF "of this build exists: proving it again, building nothing" <<< "$OUT"; check $? "the next run proves that candidate again without a builder, and tags it"
+[ $RC = 0 ] && [ "$(called 'ec2 create-image')" = 0 ] && [ "$(called 'ec2 run-instances')" = 4 ] && grep -qF "of this build exists: proving it again, building nothing" <<< "$OUT"; check $? "the next run proves that candidate again without a builder, and tags it"
 # A pin that is already a hibernation-capable copy enables hibinit-agent itself, so the normal machine adds no unit to the pin's:
 # the proof passes and tags the candidate (the empty difference of the two machines' units is not a failure).
 world; fault pin-has-agent; run
@@ -181,7 +184,7 @@ failing() { # name, fault file, what the run says, and "build" when it fails bef
   world; fault "$f"; run
   [ $RC != 0 ] && grep -qF -- "$want" <<< "$OUT"; check $? "image.sh fails when $name"
   local ran=0; [ "$(called 'ec2 run-instances')" -gt 0 ] && ran=1
-  if [ "$kind" = proof ]; then ran=0; [ "$(called 'ec2 create-image')" = 1 ] && [ "$(called 'ec2 run-instances')" = 4 ] && ran=1; fi
+  if [ "$kind" = proof ]; then ran=0; [ "$(called 'ec2 create-image')" = 1 ] && [ "$(called 'ec2 run-instances')" = 5 ] && ran=1; fi
   [ $ran = 1 ] && [ "$(called 'ec2 create-tags|ec2 copy-image|ec2 delete-tags')" = 0 ]; check $? "and, having got that far, tags no image as the pin, copies none and deletes no tag"
   [ $ran = 1 ] && [ "$(called 'deregister-image|delete-snapshot')" = 0 ]; check $? "and deregisters and deletes nothing"
   if [ "$kind" = proof ]; then

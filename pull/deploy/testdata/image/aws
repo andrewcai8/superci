@@ -12,7 +12,7 @@ LOCK = open(os.path.join(root, "lock"), "w")  # two machines act at once: one ca
 fcntl.flock(LOCK, fcntl.LOCK_EX)
 args = sys.argv[1:]
 STATE = os.path.join(root, "state.json")
-TYPES = {"m8azn.xlarge": 16384, "m8a.xlarge": 16384, "r8a.xlarge": 32768, "m8azn.3xlarge": 49152, "m8a.2xlarge": 32768, "m8a.large": 8192}
+TYPES = {"m8azn.xlarge": 16384, "m8a.xlarge": 16384, "r8a.xlarge": 32768, "m8azn.3xlarge": 49152, "m8a.2xlarge": 32768, "m8a.large": 8192, "r8a.large": 16384}
 
 
 def load():
@@ -131,7 +131,7 @@ elif svc == "ec2" and cmd == "stop-instances":
 elif svc == "ec2" and cmd == "start-instances":
     i = s["instances"][opts["instance-ids"][0]]
     i["state"], i["ver"] = "running", i["ver"] + 1
-    i["ip"] = "10.0.%d.%d" % (s["n"], i["ver"])
+    i["ip"] = "%s.%d" % (i["ip"].rsplit(".", 1)[0], i["ver"])
     if knob("resume-reboots"):
         i["booted"] = "boot-%s-%d" % (opts["instance-ids"][0], i["ver"])
     if knob("memory-lost"):

@@ -16,10 +16,12 @@
 #      actions/archive.list (the action archives the runner reads instead of downloading them: README, "Action archives"), is sealed (its user, its key
 #      and cloud-init's record of the boot removed, so the image boots as the pin does) and stopped, and create-image makes
 #      the candidate, tagged superci-pull-image-candidate=<build> only.
-#   3. The candidate is proved on three machines of the largest hibernating type the sets use (IMAGE_SETS, default
-#      superci-4cpu and superci-8cpu: RAM plus the set's disk_gb gives the encrypted root's size), launched together:
+#   3. The candidate is proved on machines of the largest hibernating type the sets use (IMAGE_SETS, default
+#      superci-2cpu, superci-4cpu and superci-8cpu: RAM plus the set's disk_gb gives the encrypted root's size), launched together:
 #        - one with HibernationOptions.Configured, which is hibernated and resumed, and must come back with the boot id it
-#          had and the memory it held (EC2 refuses the hibernate for a minute or two after a launch: retried);
+#          had and the memory it held (EC2 refuses the hibernate for a minute or two after a launch: retried), and one more
+#          of the sets' smallest hibernating type (by RAM), proved the same way, when that is another type: the agent sizes
+#          its swap file and the kernel its image by the machine's memory;
 #        - one launched as the fleet's are (no hibernation, the set's disk) that has no swap, no swap file, no resume= line,
 #          no failed unit, the disk use of the pin's machine, no enabled unit more than the pin's but hibinit-agent (which uses
 #          at most IMAGE_AGENT_MAX_MS of CPU, default 500, and is not on the boot's critical chain), and a boot no slower
@@ -56,7 +58,7 @@ if [ "${SUPERCI_TEST:-}" = 1 ]; then
   ALIST=${IMAGE_ACTIONS_LIST:-$ALIST}
   CONFIG=${IMAGE_CONFIG:-$CONFIG} NAP=${IMAGE_NAP:-$NAP} HIB_WAIT=${IMAGE_HIB_WAIT:-$HIB_WAIT} STEP_WAIT=${IMAGE_STEP_WAIT:-$STEP_WAIT}
 fi
-SETS=${IMAGE_SETS:-"superci-4cpu superci-8cpu"}
+SETS=${IMAGE_SETS:-"superci-2cpu superci-4cpu superci-8cpu"}
 BOOT_TOL_MS=${IMAGE_BOOT_TOL_MS:-1500} AGENT_MAX_MS=${IMAGE_AGENT_MAX_MS:-500}
 say() { echo "image: $*"; }
 refuse() { echo "image: refusing: $*" >&2; exit 1; }
@@ -242,7 +244,8 @@ build_candidate() {
 }
 
 # --- 3. the proof --------------------------------------------------------------------------------------------------------
-# size: the largest hibernating type of the sets and the root it needs (RAM plus the set's disk_gb): "TYPE ROOT_GB SET RAM_GIB DISK_GB".
+# size: the largest hibernating type of the sets and the root it needs (RAM plus the set's disk_gb), "TYPE ROOT_GB SET RAM_GIB DISK_GB", then
+# the same line for the smallest by RAM when that is another type.
 size() {
   local types
   types=$(python3 -I -c 'import json,sys
@@ -254,7 +257,7 @@ print(" ".join(sorted({t for s in sys.argv[2:] for t in c["sizes"][s]["types"]})
 import json, math, sys
 c = json.load(open(sys.argv[1]))
 info = {t["InstanceType"]: t for t in json.load(open(sys.argv[2]))["InstanceTypes"]}
-best = None
+best = small = None
 for s in sys.argv[3:]:
     spec = c["sizes"][s]
     for t in spec["types"]:
@@ -267,9 +270,12 @@ for s in sys.argv[3:]:
         print("image: %s %s: %d GiB RAM + %d GB disk = a %d GB root" % (s, t, ram, spec["disk_gb"], need), file=sys.stderr)
         if best is None or need > best[0]:
             best = (need, t, s, ram, spec["disk_gb"])
+        if small is None or ram < small[3]:
+            small = (need, t, s, ram, spec["disk_gb"])
 if best is None:
     sys.exit("image: FAIL: none of the types of these sets hibernates")
-print(best[1], best[0], best[2], best[3], best[4])
+for b in [best] + ([small] if small[1] != best[1] else []):
+    print(b[1], b[0], b[2], b[3], b[4])
 PY
 }
 # warm_reboot <id> <ip>: reads the root volume's image blocks once and reboots, returning once the machine answers on a new boot.
@@ -317,12 +323,15 @@ BADCOUNT=0
 bad() { echo "image: FAIL: $*" >&2; BADCOUNT=$((BADCOUNT + 1)); }
 kv() { sed -n "s/^$2=//p" <<< "$1" | head -1; }
 verify() {
-  local ami=$1 spec TYPE ROOT SET RAM DISK ud=$tmp/test-ud hid nid cid hip nip cip pb pc
-  spec=$(size) || exit 1
-  read -r TYPE ROOT SET RAM DISK <<< "$spec"
+  local ami=$1 specs TYPE ROOT SET RAM DISK STYPE SROOT SSET ud=$tmp/test-ud hid sid= nid cid nip cip pb pc
+  specs=$(size) || exit 1
+  read -r TYPE ROOT SET RAM DISK <<< "$(sed -n 1p <<< "$specs")"
+  read -r STYPE SROOT SSET _ _ <<< "$(sed -n 2p <<< "$specs")"
   say "proving $ami on $TYPE: a $ROOT GB encrypted root with hibernation, and $DISK GB ($SET's disk_gb) without"
+  [ -z "$STYPE" ] || say "and hibernating on $STYPE, the smallest hibernating type ($SSET): a $SROOT GB encrypted root"
   user_data verify "$tmp/tkey.pub" "$ud"
   launch hibernating "$ami" "$TYPE" "$ROOT" hib "$ud"; hid=$LAUNCHED
+  if [ -n "$STYPE" ]; then launch hibernating-smallest "$ami" "$STYPE" "$SROOT" hib "$ud"; sid=$LAUNCHED; fi
   launch normal "$ami" "$TYPE" "$DISK" plain "$ud"; nid=$LAUNCHED
   launch reference "$PIN" "$TYPE" "$DISK" plain "$ud"; cid=$LAUNCHED
   # --- the machine launched as the fleet's are, against the pin's
@@ -369,9 +378,18 @@ verify() {
   [ "$(kv "$pb" agent_ms)" -le "$AGENT_MAX_MS" ] || bad "hibinit-agent used $(kv "$pb" agent_ms) ms of CPU on a machine without hibernation, over $AGENT_MAX_MS"
   [ "$(kv "$pb" agent_chain)" = 0 ] || bad "hibinit-agent is on the normal machine's critical chain: it delays the boot"
   say "normal machine: ok"
-  # --- the machine launched with hibernation: hibernate and resume
+  # --- the machines launched with hibernation: hibernate and resume
+  hibernate_resume "$hid"
+  [ -z "$sid" ] || hibernate_resume "$sid"
+  [ "$BADCOUNT" = 0 ] || fail "$BADCOUNT check(s) of the normal machine failed, as listed above"
+  say "proved $ami"
+}
+# hibernate_resume <id>: waits for hibinit-agent's swap file and GRUB line, hibernates the machine and resumes it, failing unless it
+# comes back with the boot id and the memory it had.
+hibernate_resume() {
+  local hid=$1 hip t before after mark
   reach "$hid" verify "$tmp/tkey"; hip=$IP
-  local t=$SECONDS before after mark
+  t=$SECONDS
   until rssh "$hip" verify "$tmp/tkey" 'sudo test -s /etc/default/grub.d/99-set-swap.cfg && sudo test -f /swap-hibinit && ! systemctl is-active --quiet hibinit-agent.service' < /dev/null 2> /dev/null; do
     [ $((SECONDS - t)) -lt "$STEP_WAIT" ] || fail "hibinit-agent made no swap file and no resume= line on $hid in $STEP_WAIT s (its log: $(rssh "$hip" verify "$tmp/tkey" 'sudo journalctl -u hibinit-agent --no-pager -q -n 4 | cut -c1-200' < /dev/null 2>&1 | tr '\n' ' '))"
     nap
@@ -400,8 +418,6 @@ verify() {
   [ "$after" = "$before" ] || fail "$hid resumed with boot id $after, it had $before: it rebooted, it did not resume"
   [ "$(rssh "$hip" verify "$tmp/tkey" 'cat /dev/shm/superci-image-mark' < /dev/null)" = "$mark" ] || fail "$hid lost its memory across the hibernate"
   say "resumed $hid: ready to ssh $((SECONDS - t)) s after the start call, boot id $after before and after, memory kept"
-  [ "$BADCOUNT" = 0 ] || fail "$BADCOUNT check(s) of the normal machine failed, as listed above"
-  say "proved $ami"
 }
 # --- run -----------------------------------------------------------------------------------------------------------------
 declare -A FINAL
