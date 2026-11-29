@@ -67,7 +67,7 @@ if cmd == "sudo bash -s":
         import hashlib
         baked = 7000000  # what the list's archives add beyond the pin's own: the machine's disk use carries it
         have = open(os.path.join(root, "actions-list"), "rb").read()
-        agent = "" if ref else "hibinit-agent.service,"
+        agent = "" if ref and not knob("pin-has-agent") else "hibinit-agent.service,"  # pin-has-agent: the pin is our own hibernation-capable copy
         out = {"swap_active": 1 if (knob("normal-swap") and not ref) else 0, "swap_file": 0, "grub_resume": 0, "cmdline_resume": 0,
                "disk_used": 18000000000 + (0 if ref else 1000 + baked + (9000000 if knob("actions-fat") else 0)), "failed_units": 0,
                "boot_ms": 4400 if ref else (9400 if knob("normal-slow") else 4500), "agent_ms": 0 if ref else (900 if knob("agent-slow") else 120),
