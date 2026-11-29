@@ -172,8 +172,9 @@ without_aws_env python3 -I - "$rev" "$tmp/user-data" "$tmp/key.pub" << 'PY'
 import gzip, re, sys
 src, out, pub = sys.argv[1], sys.argv[2], open(sys.argv[3]).read().strip()
 boot = open(f"{src}/boot.sh").read()
+WARM_CAP = "300"  # boot.sh's @WARM_CAP_SECONDS@: the probe's wait ends where a dispatch machine's does
 for k, v in {"@MODE@": "dispatch", "@LISTENER@": "https://203.0.113.1:8443", "@PIN@": "sha256//parity", "@LIFE_SECONDS@": "1800",
-             "@LABEL@": "superci-4cpu", "@WARM_CAP_SECONDS@": "300", "@HYDRATE_STOP@": open(f"{src}/hydrate-stop.sh").read().strip()}.items():
+             "@LABEL@": "superci-4cpu", "@WARM_CAP_SECONDS@": WARM_CAP, "@HYDRATE_STOP@": open(f"{src}/hydrate-stop.sh").read().strip()}.items():
     boot = boot.replace(k, v)
 marker = "# Dispatch mode (pull/agent.py)"
 if marker not in boot:
@@ -192,6 +193,10 @@ printf 'parity ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/90-parity; chmod 440 
 P=/run/superci-parity
 install -d -m 755 $P
 until [ -e $P/go ]; do sleep 1; done
+# A job starts after the warm: boot.sh's dispatch mode asks for work once $HR/.warming is gone (or at the warm cap), and start_job stops
+# the hydration before the Worker. The probe runs in that state, not during the warm, where docker run stalls 17 to 30 s (Nov 29).
+while [ -e "$HR/.warming" ] && [ "$(uptime_s)" -lt """ + WARM_CAP + """ ]; do sleep 0.5; done
+sudo -u runner /home/runner/superci-hydrate-stop.sh || :
 python3 -I $P/agent.py --probe $P/probe.sh > $P/out 2> $P/err; echo $? > $P/rc
 """
 zipped = gzip.compress(text.encode(), compresslevel=9, mtime=0)
