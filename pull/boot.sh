@@ -228,9 +228,35 @@ call() {
     [ -n "$A" ] && case $(call notice /dev/null -H "X-Superci-Action: $A") in [24]??) break ;; esac
   done ) &
 uptime_s() { cut -d. -f1 /proc/uptime; }
+# RunsOn's image masquerades port-443 connections to GitHub and AWS for the machine's first two minutes (nft table ro_syn,
+# which runs-on-syn-reroll-stop.timer flushes at 120 s of uptime) so that a SYN lost early in boot is retried on a new
+# source port. A machine that hibernates inside those two minutes resumes with the rule still on, and the address bounce of
+# every resume (networkd deletes and re-adds the DHCP address, again 2 s later) makes the kernel destroy each masqueraded
+# connection's NAT entry: the connections the resumed machine opened in its first 2 s hang for 45 s (Nov 29, lab conntrack:
+# 28 of 38 and 22 of 35 resumed machines stalled). So a machine launched able to hibernate swaps the masquerade for the same
+# rule with `snat to <its address>`, which an address bounce leaves alone, and keeps it past 120 s (0 of 22 and 1 of 34
+# stalled). A machine that cannot hibernate, or whose image has no ro_syn, is left exactly as the image has it. This never
+# fails the boot: on any error it flushes the chain, which RunsOn's own timer does at 120 s anyway, and says why.
+rosyn() {
+  local addr imds=http://169.254.169.254/latest
+  [ "$(curl -fsS -m 2 -H "X-aws-ec2-metadata-token: $T" "$imds/meta-data/hibernation/configured" 2> /dev/null)" = true ] || return 0
+  timeout 10 nft list table ip ro_syn &> /dev/null || return 0
+  systemctl stop runs-on-syn-reroll-stop.timer &> /dev/null || echo "superci-pull: rosyn: the 120 s flush timer did not stop" >&2
+  addr=$(ip -4 -o route get 1.1.1.1 2> /dev/null | sed -n 's/.* src \([0-9][0-9.]*\).*/\1/p' | head -1)
+  # One transaction: the chain is never seen empty, and a failed one leaves the image's rule as it was.
+  if [[ $addr =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    printf 'flush chain ip ro_syn post\nadd rule ip ro_syn post meta oiftype ether tcp dport 443 ip daddr @github_aws counter ct timeout set syn1s snat to %s fully-random\n' "$addr" | timeout 10 nft -f - &> /dev/null && return 0
+    echo "superci-pull: rosyn: nft refused the snat rule for $addr: flushing ro_syn" >&2
+  else
+    echo "superci-pull: rosyn: no source address from the route table (got '$addr'): flushing ro_syn" >&2
+  fi
+  timeout 10 nft flush chain ip ro_syn post &> /dev/null || echo "superci-pull: rosyn: nft could not flush ro_syn either" >&2
+  return 0
+}
 # Dispatch mode (pull/agent.py): no runner is registered. The machine fetches its agent with the identity document and
 # the pin, which proves itself to the dispatcher and runs the one job it is paired with, and powers off as below.
 if [ '@MODE@' = dispatch ]; then
+  rosyn || : # before the machine first asks /work, which is what gets it hibernated
   # Ask for a job once the warm is done (a cold machine's node took 2.5 s, Blacksmith's 39 ms), or at @WARM_CAP_SECONDS@ s of uptime.
   while [ -e "$HR/.warming" ] && [ "$(uptime_s)" -lt @WARM_CAP_SECONDS@ ]; do sleep 0.5; done
   mark warm.ready
