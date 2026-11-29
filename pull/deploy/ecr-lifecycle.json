@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "rulePriority": 1,
+      "description": "an image no machine pulled for 30 days (an image an index names goes only with the index)",
+      "selection": { "tagStatus": "any", "countType": "sinceImagePulled", "countUnit": "days", "countNumber": 30 },
+      "action": { "type": "expire" }
+    }
+  ]
+}

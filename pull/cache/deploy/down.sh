@@ -35,5 +35,6 @@ $A iam remove-role-from-instance-profile --instance-profile-name superci-pull-ca
 $A iam delete-instance-profile --instance-profile-name superci-pull-cache-machine
 for role in superci-pull-cache-machine superci-pull-cache-writer superci-pull-cache-broker superci-pull-cache-janitor superci-pull-cache-mirror superci-pull-cache-replication; do
   $A iam delete-role-policy --role-name $role --policy-name $role 2>/dev/null
+  [ $role = superci-pull-cache-machine ] && $A iam delete-role-policy --role-name $role --policy-name ecr-mirror 2>/dev/null # pull/deploy/ecr-mirror.sh's
   $A iam delete-role --role-name $role 2>/dev/null && echo "deleted role $role"
 done

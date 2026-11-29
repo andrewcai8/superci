@@ -24,6 +24,17 @@ if [ -z "$want" ] || [ "$got" != "$want" ]; then
   exit 0
 fi
 chmod 755 /usr/local/bin/pullcache.new && mv -f /usr/local/bin/pullcache.new /usr/local/bin/pullcache || exit 0
+# The Docker Hub mirror (internal/registry): its own unit, so it and the cache fail apart. Docker is pointed at it only once
+# it answers, and a running dockerd takes the new registry-mirrors on reload. Docker asks the mirror first and Docker Hub on
+# any error, so a mirror that is down later costs a refused connection per pull. To roll back, release without these lines.
+REG=127.0.0.1:8258
+systemd-run --quiet --unit=pullcache-registry --property=Restart=always --property=RestartSec=1 \
+  --setenv=PULLCACHE_REGION="$R" --setenv=PULLCACHE_REGISTRY_LISTEN=$REG --setenv=GOMEMLIMIT=256MiB /usr/local/bin/pullcache registry || :
+for _ in $(seq 40); do
+  curl -fs -m 1 -o /dev/null "http://$REG/v2/" || { sleep 0.05; continue; }
+  /usr/local/bin/pullcache docker-mirror /etc/docker/daemon.json "http://$REG" && { ! systemctl -q is-active docker.service || systemctl reload docker.service; }
+  break
+done
 I=${PULLCACHE_ISSUER:-$(aws s3 cp --only-show-errors --region "$R" "s3://$B/bin/issuer" - 2> /dev/null || :)}
 rm -f "$EXT/pullcache.address"
 systemd-run --quiet --unit=pullcache --property=Restart=always --property=RestartSec=1 \

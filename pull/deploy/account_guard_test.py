@@ -55,6 +55,8 @@ ENTRIES = {
     "deploy/build.sh": ("shell", [TMP + "/out"]),
     "deploy/canary-iam.sh": ("shell", ["--dry-run"]),
     "deploy/dev.sh": ("shell", ["up", "lab1"]),
+    "deploy/ecr-mirror.sh": ("shell", ["--apply"]),
+    "deploy/ecr-sync.sh": ("shell", ["--apply"]),
     "deploy/down.sh": ("shell", ["true"]),
     "deploy/identity.sh": ("shell", ["status"]),
     "deploy/image.sh": ("shell", []),

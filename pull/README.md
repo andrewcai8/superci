@@ -338,6 +338,10 @@ The cache is `cache/` (its own Go module; `cache/README.md` says what it is). It
 per machine, which is the invariant above: a machine that ran a second job could take the first job's credentials from
 the daemon (`cache/SEAM.md`, "One job per machine").
 
+The same machine script starts the machines' Docker Hub mirror, `pullcache registry` on `127.0.0.1:8258`, which answers
+Docker's pulls from our ECR and leaves Docker Hub as Docker's fallback; see `cache/README.md`, "Docker Hub mirror", for
+how it works, `deploy/ecr-mirror.sh` and `deploy/ecr-sync.sh`, and its rollback.
+
 Seen on the real image (Nov 25 2026): a c6i.xlarge of the fleet's image (`ami-0178d4ab7f659a2cc`), launched by hand with
 the `superci-pull-cache-machine` profile and not tagged `superci-pull`, ran `boot.sh`'s two cache lines from user data.
 The line exited 0, `pullcache.service` was serving from the region's bucket 3 s after boot, `externals/node24/bin/node`

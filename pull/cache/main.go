@@ -6,6 +6,8 @@
 //	pullcache hydrate M R   unpack the entries manifest M names under R while the machine waits for its job; SIGTERM stops it
 //	pullcache pin D    lock the files under D in the page cache and hold them until killed (see pin)
 //	pullcache mirror   copy the default branch's entries the peer region lacks (what the mirror function does per save)
+//	pullcache registry the machine's Docker Hub mirror on the loopback, answered from ECR (see internal/registry)
+//	pullcache docker-mirror F U   make U the first of registry-mirrors in Docker's daemon.json F; exit 3 when F already says so
 //
 // As `node` (a wrapped Node) it becomes the real Node, with the job's cache service pointed here. As `bootstrap` it
 // is a Lambda function: the broker (PULLCACHE_LAMBDA=broker), which gives a job credentials to write its own scope,
@@ -32,12 +34,14 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"superci-pull-cache/internal/broker"
 	"superci-pull-cache/internal/cache"
 	"superci-pull-cache/internal/mirror"
 	"superci-pull-cache/internal/pin"
+	"superci-pull-cache/internal/registry"
 	"superci-pull-cache/internal/s3store"
 )
 
@@ -66,7 +70,7 @@ func main() {
 	}
 	lg := log.New(os.Stderr, "pullcache: ", log.LstdFlags|log.Lmicroseconds)
 	if len(os.Args) < 2 {
-		lg.Fatal("usage: pullcache serve | wrap <externals> | janitor | hydrate <manifest> <root> | pin <dir> | mirror | version")
+		lg.Fatal("usage: pullcache serve | wrap <externals> | janitor | hydrate <manifest> <root> | pin <dir> | mirror | registry | docker-mirror <daemon.json> <url> | version")
 	}
 	var err error
 	switch os.Args[1] {
@@ -88,6 +92,16 @@ func main() {
 		err = pinDir(os.Args[2:])
 	case "mirror":
 		err = mirrorAll(lg, os.Args[2:])
+	case "registry":
+		err = serveRegistry(lg)
+	case "docker-mirror":
+		if len(os.Args) != 4 {
+			lg.Fatal("usage: pullcache docker-mirror <daemon.json> <mirror url>")
+		}
+		var changed bool
+		if changed, err = registry.PointDocker(os.Args[2], os.Args[3]); err == nil && !changed {
+			os.Exit(3)
+		}
 	default:
 		err = fmt.Errorf("not a command: %s", os.Args[1])
 	}
@@ -315,4 +329,30 @@ func mirrorAll(lg *log.Logger, args []string) error {
 	}
 	lg.Printf("mirror: %d entries of %s: %v", len(objs), *bucket, counts)
 	return nil
+}
+
+// serveRegistry is the machine's Docker Hub mirror (internal/registry) on PULLCACHE_REGISTRY_LISTEN, 127.0.0.1:8258 by
+// default, the address machine-up.sh writes into Docker's registry-mirrors. It reads ECR in PULLCACHE_REGION with the
+// instance role, and fetches its first token at the first pull, so a machine whose jobs pull nothing makes no ECR call.
+func serveRegistry(lg *log.Logger) error {
+	region := os.Getenv("PULLCACHE_REGION")
+	if region == "" {
+		return fmt.Errorf("PULLCACHE_REGION is not set")
+	}
+	ctx := context.Background()
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	if err != nil {
+		return err
+	}
+	tokens := &registry.Tokens{Source: registry.ECRToken(cfg, region, os.Getenv("PULLCACHE_ECR_API"), &http.Client{Timeout: 10 * time.Second}),
+		Refresh: time.Hour, Backoff: 10 * time.Second, Timeout: 10 * time.Second, Now: time.Now}
+	addr := env("PULLCACHE_REGISTRY_LISTEN", "127.0.0.1:8258")
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	lg.Printf("registry: Docker Hub mirror at http://%s from ECR in %s (library/<name> from %s<name>, <ns>/<name> from %s<ns>/<name>)",
+		l.Addr(), region, registry.PullThroughPrefix, registry.CopiedPrefix)
+	m := &registry.Mirror{Tokens: tokens, Client: registry.NewClient(20 * time.Second), Log: lg}
+	return (&http.Server{Handler: m, ReadHeaderTimeout: 10 * time.Second}).Serve(l)
 }

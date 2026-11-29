@@ -12,8 +12,12 @@ import (
 	"time"
 )
 
-// TestMain lets the tests below run `pullcache pin` as a process: the test binary is the command when asked to be.
+// TestMain lets the tests below run `pullcache pin`, or any command, as a process: the test binary is the command when asked to be.
 func TestMain(m *testing.M) {
+	if os.Getenv("PULLCACHE_TEST_MAIN") == "1" { // the command itself, as machine_up_test.go's machine runs it
+		main()
+		return
+	}
 	if os.Getenv("PULLCACHE_TEST_PIN") == "1" {
 		if err := pinDir(os.Args[1:]); err != nil {
 			os.Stderr.WriteString("pullcache: " + err.Error() + "\n")

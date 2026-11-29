@@ -1,0 +1,9 @@
+#!/bin/bash
+# go as ecr-sync.sh calls it: `mod download -json <module>@<version>` answers $FAKE_GO_SUM (else the pinned hash) and logs the Go
+# settings it ran with; `install <pkg>@<version>` puts the fake crane in $GOBIN.
+echo "go $* GOFLAGS=$GOFLAGS GONOSUMDB=$GONOSUMDB GOSUMDB=$GOSUMDB" >> "$FAKE_AWS/calls.log"
+case "$1 $2" in
+  "mod download") printf '{"Path":"github.com/google/go-containerregistry","Version":"v0.22.1","Sum":"%s"}\n' "${FAKE_GO_SUM:-h1:RZuuSYhTvlDvtsK+NkutoCZ//C0X2ebLK8X8l3ULs84=}" ;;
+  "install "*) mkdir -p "$GOBIN" && cp "$(dirname "$0")/crane" "$GOBIN/crane" && chmod +x "$GOBIN/crane" ;;
+  *) exit 2 ;;
+esac

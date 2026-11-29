@@ -1,0 +1,18 @@
+#!/bin/bash
+# crane as ecr-sync.sh calls it, over a registry kept as files: $FAKE_AWS/registry/<host>/<repo>:<tag> and .../<repo>@<digest>, each
+# holding the digest. Docker Hub (index.docker.io) holds every digest asked for. `auth login` keeps the password it reads in
+# $DOCKER_CONFIG (and records that directory in $FAKE_AWS/docker-config); $FAKE_AWS/crane-corrupt makes a copy land at another digest.
+R=$FAKE_AWS/registry
+echo "crane $*" >> "$FAKE_AWS/calls.log"
+at() { local ref=$1; mkdir -p "$R/$(dirname "${ref%%[:@]*}")"; echo "$R/$ref"; }
+case "$1" in
+  auth)
+    [ "$2 $4 $5 $6" = "login -u AWS --password-stdin" ] || exit 2
+    echo "$DOCKER_CONFIG" > "$FAKE_AWS/docker-config"; cat > "$DOCKER_CONFIG/config.json" ;;
+  digest)
+    case "$2" in index.docker.io/*@*) echo "${2#*@}" ;; *) [ -f "$(at "$2")" ] && cat "$(at "$2")" || { echo "MANIFEST_UNKNOWN" >&2; exit 1; } ;; esac ;;
+  copy)
+    d=${2#*@}; [ -e "$FAKE_AWS/crane-corrupt" ] && d=sha256:$(printf '%064d' 0)
+    echo "$d" > "$(at "$3")"; echo "$d" > "$(at "${3%:*}@$d")" ;;
+  *) exit 2 ;;
+esac

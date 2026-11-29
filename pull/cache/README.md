@@ -274,6 +274,8 @@ Settings the daemon reads (all optional on a machine, all set by `up.sh`): `PULL
 `PULLCACHE_BROKER` (`superci-pull-cache-broker`). The broker reads `PULLCACHE_DEFAULT_BRANCH`, `PULLCACHE_JWKS_URL`
 and `PULLCACHE_ISSUER` too, and they must agree with the machines': a broker that works out another grant than the
 daemon expected is refused by the daemon, and the save is not made.
+`pullcache registry` (the Docker Hub mirror, below) reads `PULLCACHE_REGION`, `PULLCACHE_REGISTRY_LISTEN`
+(`127.0.0.1:8258`) and `PULLCACHE_ECR_API` (default `https://api.ecr.<region>.amazonaws.com`).
 
 The issuer is the one setting that has to be changed after the first real job if GitHub's runtime token names another.
 `ISSUER=<iss> deploy/up.sh` writes it to each bucket's `bin/issuer`, sets it on the broker, and `deploy/machine-up.sh`
@@ -317,6 +319,84 @@ pullcache janitor -bucket B -region R -cap-gb 1000 -dry-run   # with list rights
 `proof/run.sh scope|big|iam` is what produced the numbers (`proof/mint` signs the tokens). It needs a machine of the
 fleet's image with the machines' role, a checkout of `actions/cache`, and the broker pointed at the proof's key set
 (`BROKER_JWKS_URL=<an address of it the function can read> deploy/up.sh`; run `up.sh` again without it afterwards).
+
+## Docker Hub mirror (`pullcache registry`)
+
+A fresh machine has its own public IPv4, and Docker Hub limits anonymous pulls per address. Each machine therefore runs a
+Docker Hub mirror on the loopback, `127.0.0.1:8258`, which answers from our ECR in the machine's region with the
+machine role's token. Docker's `registry-mirrors` lists it. `FROM`, `services:`, `container:`, `docker pull` and digest
+pins keep their Docker Hub names, and a Blacksmith machine pulls from Docker Hub as before.
+
+```
+dockerd ── GET /v2/library/redis/manifests/7-alpine ──▶ pullcache registry (127.0.0.1:8258)
+                                                         │ Authorization: Basic <GetAuthorizationToken, instance role>
+                                                         ▼
+               243891825325.dkr.ecr.<region>.amazonaws.com/v2/ecr-public/docker/library/redis/manifests/7-alpine
+                 (a pull-through rule on public.ecr.aws: a first pull imports it, later pulls are ECR's copy)
+dockerd ◀── manifest; for a blob, ECR's 307 to S3, which dockerd follows itself (the layer never passes the mirror)
+```
+
+| Docker Hub name | ECR repository | Holds |
+| --- | --- | --- |
+| `library/<name>` (node, golang, swift, python, alpine, debian, ubuntu, rust, redis, ...) | `ecr-public/docker/library/<name>` | ECR Public's copy of Docker's official images, through a pull-through rule that needs no credential |
+| `<ns>/<name>` (`oven/bun`, `chromedp/headless-shell`, `moby/buildkit`) | `dockerhub/<ns>/<name>` | the tags and digests `pull/deploy/ecr-images.txt` pins, copied by `pull/deploy/ecr-sync.sh` |
+| anything else (three or more path components, other methods, `tags/list`) | none | answered 404 |
+
+**Failure.** Docker tries a mirror first and takes Docker Hub after any error the mirror answers. Each failure here
+answers an error in seconds. An unmapped name gets 404 at once. An image not in ECR (a tag nobody copied) gets ECR's
+404. No token (the role lacks the right) gets 503 at once, and the token is not asked for again for 10 s. ECR refusing
+the token gets 502 after one new token. ECR down gets 502 within 5 s to connect or 20 s for headers. A mirror that is not
+running refuses the connection. In each case the pull is the anonymous Docker Hub pull of today.
+
+**Token.** The mirror fetches its first token at the first pull, so a job that pulls nothing makes no ECR call. It
+keeps the token until an hour before ECR's 12-hour expiry, and fetches a new one when ECR refuses it.
+
+**Boot.** `deploy/machine-up.sh` starts `pullcache registry` as its own unit (`pullcache-registry`, Restart=always),
+so the cache and the mirror fail separately. It waits for `/v2/` to answer (40 tries 50 ms apart, about 2 s at most if
+it never does), then merges `"registry-mirrors": ["http://127.0.0.1:8258"]` into `/etc/docker/daemon.json`, keeping
+every other setting. It reloads dockerd only if dockerd is already running; `registry-mirrors` is reloaded on SIGHUP. A
+machine whose daemon `bin/RELEASE.json` does not name runs neither the cache nor the mirror, and its `daemon.json` is
+left as it was. The image is unchanged. The mirror ships with a cache release, as the daemon does.
+
+**Retention.** Every repository, and every one the pull-through rule creates (through the repository creation template),
+expires an image no machine pulled for 30 days (`pull/deploy/ecr-lifecycle.json`, `sinceImagePulled`). ECR keeps an image
+that an index names until the index goes. A pin in use is therefore never expired, and a pull-through image that expired
+is imported again at its next pull. A pull-through tag follows its upstream, which ECR checks at most once a day.
+
+**AWS side.** `pull/deploy/ecr-mirror.sh` makes the rule, the template, the private repositories, their lifecycle,
+and the role's inline policy `ecr-mirror` (`pull/deploy/ecr-machine-policy.json`). That policy grants:
+`ecr:GetAuthorizationToken` on `*`, the only resource AWS accepts for it; the three reads on `ecr-public/*` and
+`dockerhub/*`; and `BatchImportUpstreamImage` and `CreateRepository` on `ecr-public/*` only. It is the role's second
+inline policy. `deploy/up.sh` puts the first one at every cache release, which leaves this one in place. With no
+argument the script is a dry run that prints every difference and the exact calls. `--apply` makes those calls and reads
+everything back.
+
+```bash
+pull/deploy/ecr-mirror.sh            # dry run: what differs, and the calls
+pull/deploy/ecr-mirror.sh --apply    # the calls, then the read-back (a re-run has nothing to do)
+```
+
+**On a version bump** of `oven/bun`, `chromedp/headless-shell` or `moby/buildkit`:
+
+1. Change the image's line in `pull/deploy/ecr-images.txt`: name, tag and the digest Docker Hub answers for the tag.
+2. If the name is new, run `pull/deploy/ecr-mirror.sh`, then the same with `--apply`, to make its repository.
+3. Run `pull/deploy/ecr-sync.sh` (dry run), then `pull/deploy/ecr-sync.sh --apply`. It builds crane at its pinned
+   version and module hash, copies each pin by digest into both regions, and reads the tag and the digest back.
+
+Until the sync runs, the new tag is not in ECR, so it comes from Docker Hub as before.
+
+**Roll back.** Delete the mirror lines from `deploy/machine-up.sh`: the `pullcache-registry` unit and the
+`docker-mirror` loop. Then release the cache (`pull/cache/deploy/release.sh`). Each new machine starts with the image's
+own `daemon.json` and pulls from Docker Hub. Running machines keep the mirror until they end, which is at most one job.
+For a faster stop with no release, remove `bin/up.sh` as in pull/README.md's "Roll back the cache seam". That also stops
+the cache. The ECR resources and the role's policy do no harm when nothing uses them. To remove them, delete the
+policy (`aws --profile ci-runners iam delete-role-policy --role-name superci-pull-cache-machine --policy-name ecr-mirror`),
+the rule, the template and the repositories by hand. The script never deletes.
+
+**Not covered here.** A buildx `docker-container` builder (BuildKit in a container) does not read the daemon's
+mirrors. megpt's buildx jobs need `driver-opts: network=host` and a `buildkitd-config-inline` with
+`[registry."docker.io"] mirrors = ["127.0.0.1:8258"]` and `http = true` for that registry. The `moby/buildkit` image the
+builder starts does come through this mirror, because the daemon pulls it.
 
 ## `pullcache pin`
 
