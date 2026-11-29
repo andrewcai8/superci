@@ -16,7 +16,13 @@ refuses() { local name=$1 want=$2; shift 2; out=$("$@" 2>&1); local rc=$?
 D=$here/image.sh
 CALLS=$FAKE_AWS/calls.log
 P1=ami-0aaaa1111bbbb2222 P2=ami-0cccc3333dddd4444 BASE=runs-on-v2.2-ubuntu24-full-x64-20261120075252
-BUILD=$BASE-hib-$(sha256sum "$here/image-setup.sh" | cut -c1-8)
+# The action archive list the build bakes: the fixture repository's pins (tools/actionarchive/testdata), with a comment as the real list has.
+F=$here/../tools/actionarchive/testdata
+{ echo "# a list"; cat "$F/expected.list"; } > "$T/actions.list"
+export IMAGE_ACTIONS_LIST=$T/actions.list ACTIONS_DRIFT_SOURCE="dir $F/repo" ACTIONS_DRIFT_REMOTE=$F/remote
+unset ACTIONS_DRIFT ACTIONS_DRIFT_SKIP
+buildid() { echo "$BASE-hib-$({ cat "$here/image-setup.sh" "$here/image-actions.sh"; grep -vE '^[[:space:]]*(#|$)' "$1" | LC_ALL=C sort -u; } | sha256sum | cut -c1-8)"; }
+BUILD=$(buildid "$T/actions.list")
 # The config the script reads: config.json with the test pins.
 sed -E "s/(\"us-east-1\": )\"ami-[^\"]*\"/\1\"$P1\"/; s/(\"us-east-2\": )\"ami-[^\"]*\"/\1\"$P2\"/" "$here/../config.json" > "$T/config.json"
 export IMAGE_CONFIG=$T/config.json
@@ -46,6 +52,11 @@ refuses_quietly() { local name=$1 want=$2; shift 2; : > "$CALLS"; refuses "$name
 refuses_quietly "image.sh refuses a config.json with no image pin" "pins 'nothing' for us-east-1" env IMAGE_CONFIG="$T/nopin.json" bash "$D"
 sed -E "s/\"$P1\"/\"ami-REPLACE-us-east-1\"/" "$T/config.json" > "$T/placeholder.json"
 refuses_quietly "image.sh refuses a placeholder pin" "pins 'ami-REPLACE-us-east-1' for us-east-1, not an AMI id" env IMAGE_CONFIG="$T/placeholder.json" bash "$D"
+refuses_quietly "image.sh refuses a missing action archive list" "no action archive list at $T/none.list" env IMAGE_ACTIONS_LIST="$T/none.list" bash "$D"
+printf '# nothing\n\n' > "$T/empty.list"
+refuses_quietly "image.sh refuses an empty action archive list" "$T/empty.list holds no action archive" env IMAGE_ACTIONS_LIST="$T/empty.list" bash "$D"
+printf 'actions/checkout@v4\n' > "$T/tag.list"
+refuses_quietly "image.sh refuses a list line that is a tag, not a sha" "holds 'actions/checkout@v4', not owner/repo@<40 hex sha>" env IMAGE_ACTIONS_LIST="$T/tag.list" bash "$D"
 world; python3 -I -c 'import json,os; p=os.environ["FAKE_AWS"]+"/state.json"; s=json.load(open(p)); s["images"]["us-east-1"].pop("'$P1'"); json.dump(s,open(p,"w"))'
 refuses "image.sh refuses a pin EC2 does not list" "the pinned image $P1 in us-east-1: EC2 does not list it" bash "$D"
 [ "$(called 'run-instances')" = 0 ] && grep -qF "EC2 does not list it" <<< "$out"; check $? "and launched nothing"
@@ -68,6 +79,11 @@ grep -q "ec2 run-instances --region us-east-1 --image-id $P1 --instance-type m8a
 B=$(state 'print(next(k for k,v in s["instances"].items() if v["type"]=="m8a.large"))')
 cmp -s "$here/image-setup.sh" "$FAKE_AWS/setup-stdin.$B" && grep -q 'userdel -rf image' "$FAKE_AWS/seal-stdin.$B" && grep -q 'cloud-init clean --logs' "$FAKE_AWS/seal-stdin.$B" && grep -q 'rm -f /etc/sudoers.d/90-image' "$FAKE_AWS/seal-stdin.$B"
 check $? "the builder is given exactly image-setup.sh, then sealed: its user, sudo rule and cloud-init's record gone"
+cmp -s "$here/image-actions.sh" "$FAKE_AWS/actions-stdin.$B" && cmp -s "$T/actions.list" "$FAKE_AWS/actions-list"
+check $? "and then image-actions.sh and the action archive list (put at /run/superci-action-archives.list for it)"
+awk -v b="$B" '$1 == b && /sudo bash -s$/ { n++; if (n == 1) s = NR; if (n == 2) a = NR } $1 == b && /sudo tee \/run\/superci-action-archives.list/ { t = NR } END { exit !(s < t && t < a) }' "$FAKE_AWS/ssh.log"
+check $? "the list is put after the setup and before the actions step (and the seal comes after both)"
+grep -qF "image: applying image-actions.sh " <<< "$OUT" && grep -qF "with the list of 7 action archives" <<< "$OUT"; check $? "(and the run says which list it applied)"
 [ "$(state 'print(s["instances"]["'$B'"]["state"])')" = terminated ] && grep -q 'ec2 stop-instances --region us-east-1 --instance-ids '"$B"'$' "$CALLS"; check $? "and stopped before the image was made, then terminated"
 HIB=$(grep 'ec2 run-instances' "$CALLS" | grep -- '--hibernation-options Configured=true')
 [ "$(wc -l <<< "$HIB")" = 1 ] && grep -q -- '--instance-type m8a.2xlarge' <<< "$HIB" && grep -q 'VolumeSize=112,' <<< "$HIB" && grep -q 'Encrypted=true' <<< "$HIB"
@@ -79,6 +95,10 @@ REF=$(grep 'ec2 run-instances' "$CALLS" | grep 'superci-pull-image-reference')
 grep -q -- "--image-id $P1 " <<< "$REF" && ! grep -q 'Encrypted\|hibernation' <<< "$REF"; check $? "and beside it a machine of the pin, launched the same way, to compare with"
 [ "$(called 'stop-instances .*--hibernate')" = 3 ]; check $? "EC2 refused the hibernate twice as not ready: it was retried until accepted"
 grep -qF "hibernated i-" <<< "$OUT" && grep -qF "(Client.UserInitiatedHibernate)" <<< "$OUT" && grep -qE "resumed i-.*boot id boot-i-[0-9a-f]+-1 before and after, memory kept" <<< "$OUT"; check $? "the hibernating machine came back with the boot id and the memory it had"
+C2=$(state 'print(next(k for k,v in s["images"]["us-east-1"].items() if "from" in v))')
+N2=$(state 'print(next(k for k,v in s["instances"].items() if v["ami"]=="'$C2'" and not v["hib"]))')
+cmp -s "$FAKE_AWS/probe-list.$N2" <(grep -vE '^[[:space:]]*(#|$)' "$T/actions.list" | LC_ALL=C sort -u) && grep -qF "action archives: 7 listed, 7000000 bytes baked beyond the pin's" <<< "$OUT"
+check $? "the machine launched as the fleet's are is checked for each listed archive (present, gzip), the runner's variable and the list in the image; its extra disk is the archives'"
 grep -qE "normal boot: 4500 ms against the pin's 4400 ms \(100 ms; hibinit-agent used 120 ms of CPU and made no swap file\)" <<< "$OUT"; check $? "the normal machine's boot is measured against the pin's, and hibinit-agent's own time said"
 CAND=$(state 'print(next(k for k,v in s["images"]["us-east-1"].items() if "from" in v))')
 N=$(state 'print(next(k for k,v in s["instances"].items() if v["ami"]=="'$CAND'" and not v["hib"]))'); RF=$(state 'print(next(k for k,v in s["instances"].items() if v["ami"]=="'$P1'" and v["type"]!="m8a.large"))')
@@ -97,6 +117,25 @@ grep -qF "\"us-east-1\": \"$CAND\"" <<< "$OUT" && grep -qF "\"us-east-2\": \"$E2
 [ "$(called 'ec2 create-image')" = 1 ] && [ "$(sha256sum "$T/config.json")" = "$CONFIG_SUM" ]; check $? "and never writes config.json"
 all_terminated; check $? "every machine it made was terminated, and confirmed terminated"
 grep -q "superci-pull-image-build" "$CALLS" && ! grep 'ec2 run-instances' "$CALLS" | grep -q 'ResourceType=instance,Tags=\[[^]]*superci-lab'; check $? "(the machines are tagged purpose=superci-pull-image-build)"
+
+# --- the list is part of the build, and megpt-mono's pins must be in it
+{ cat "$T/actions.list"; echo "stale/pin@$(printf 'c%.0s' $(seq 40))"; } > "$T/plus.list"
+[ "$(buildid "$T/plus.list")" != "$BUILD" ]; check $? "a list with another pin is another build id (the image bakes what the list says)"
+world; IMAGE_ACTIONS_LIST=$T/plus.list run
+[ $RC = 0 ] && grep -qF "image: build $(buildid "$T/plus.list") (the pin $P1 is $BASE" <<< "$OUT" && [ "$(called 'ec2 create-image')" = 1 ]; check $? "a pin the list holds and megpt-mono no longer uses is only a note: the build is made, under the new id"
+LACK=$(sed -n 3p "$F/expected.list")
+{ echo "# lacking"; grep -vxF "$LACK" "$F/expected.list"; } > "$T/lacking.list"
+world; IMAGE_ACTIONS_LIST=$T/lacking.list run
+[ $RC != 0 ] && grep -qF "missing $LACK" <<< "$OUT" && grep -qF "image: refusing: megpt-mono's workflows pin actions the list $T/lacking.list lacks" <<< "$OUT"; check $? "image.sh refuses a build whose list lacks a pin megpt-mono uses, naming it"
+[ "$(called 'run-instances|create-image')" = 0 ]; check $? "and launched no builder"
+world; IMAGE_ACTIONS_LIST=$T/lacking.list ACTIONS_DRIFT_SOURCE="git $T/nothing HEAD" run
+[ $RC != 0 ] && grep -qF "could not read git " <<< "$OUT" && [ "$(called 'run-instances')" = 0 ]; check $? "and one it could not check (megpt-mono unreadable) too, before a builder"
+world; IMAGE_ACTIONS_LIST=$T/lacking.list ACTIONS_DRIFT_SKIP="github is down" run
+[ $RC = 0 ] && grep -qF "drift check SKIPPED: github is down" <<< "$OUT" && [ "$(called 'ec2 create-image')" = 1 ]; check $? "ACTIONS_DRIFT_SKIP=<reason> builds anyway, saying why"
+world; python3 -I -c 'import json,os; p=os.environ["FAKE_AWS"]+"/state.json"; s=json.load(open(p)); [i["tags"].update({"superci-pull-image": "'$(buildid "$T/lacking.list")'"}) for r in s["images"].values() for i in r.values()]; json.dump(s,open(p,"w"))'
+IMAGE_ACTIONS_LIST=$T/lacking.list run
+[ $RC = 0 ] && grep -qF ": exists, reused" <<< "$OUT" && ! grep -qF "missing " <<< "$OUT"; check $? "an image that exists is reused without the drift check (it is a read of what exists, not a build)"
+world; fault hib-notready 2; run
 
 # --- the same build is reused
 : > "$CALLS"; run
@@ -146,6 +185,12 @@ failing "a machine launched without hibernation boots over a second slower than 
 failing "the agent makes no swap file on the hibernating machine (it refused for want of disk, say)" no-swap "hibinit-agent made no swap file and no resume= line on i-" 
 failing "hibinit-agent uses 900 ms of CPU on a machine without hibernation" agent-slow "hibinit-agent used 900 ms of CPU on a machine without hibernation, over 500"
 failing "hibinit-agent is on the normal machine's critical chain" agent-critical "hibinit-agent is on the normal machine's critical chain: it delays the boot"
+failing "the proof machine lacks 2 listed action archives" actions-missing "lacks 2 of the 7 listed action archives under /opt/actionarchivecache"
+failing "a listed action archive on the proof machine is not a gzip file" actions-badzip "1 listed action archives on the normal machine are not gzip files"
+failing "the runner's cache variable is not set on the proof machine" actions-env "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE on the normal machine is '', not /opt/actionarchivecache"
+failing "the list in the image is not the list given" actions-listdiff "the action archive list in the image (sha256 '0000000000000000000000000000000000000000000000000000000000000000') is not the list given"
+failing "the normal machine uses more disk than the archives account for" actions-fat "more disk than the pin's, beyond the 7000000 bytes of action archives it bakes"
+failing "the action archives step fails on the builder (a missing or bad archive)" actions-fails "the action archives failed on the builder" build
 failing "the setup fails on the builder" setup-fails "the setup failed on the builder" build
 failing "a machine cannot be launched" run-fails "run-instances for builder" build
 

@@ -1253,9 +1253,10 @@ hibernate yet`: retry). Hibernation also needs an **encrypted** root of at least
 `m8a.2xlarge`: 32 GiB + 80 GB = 112 GB, the largest root of the sets; it was `m8azn.3xlarge`'s 48 + 80 = 128 GB; superci-4cpu's largest type, `r8a.xlarge`, needs 32 + 60 = 92 GB) and a launch with
 `HibernationOptions.Configured=true`; the image carries neither, so a machine of the fleet's launch template is not affected.
 
-The build id is the pin's RunsOn build plus the first 8 hex of the setup's sha256 (`<build>-hib-<8 hex>`), so one pin and one setup are
-one build: a second run finds the images by their `superci-pull-image` tag in each region and builds nothing, and an edit to the setup is a
-new build beside the old. `image.sh` never deregisters, deletes or changes an image that exists and never writes `config.json`. It makes a
+The build id is the pin's RunsOn build plus the first 8 hex of the sha256 of the setup (`<build>-hib-<8 hex>`, over `image-setup.sh`,
+`image-actions.sh` and the pins of `actions/archive.list`, below), so one pin and one setup are
+one build: a second run finds the images by their `superci-pull-image` tag in each region and builds nothing, and an edit to the setup or
+the list is a new build beside the old. `image.sh` never deregisters, deletes or changes an image that exists and never writes `config.json`. It makes a
 builder of the pin, applies the setup, seals it (user, key and cloud-init's record of the boot removed) and makes the candidate, tagged only
 `superci-pull-image-candidate`; then it launches three machines of the largest hibernating type of superci-4cpu and superci-8cpu: one with
 hibernation (hibernated and resumed: the same boot id and the memory it held), one launched as the fleet's are, and one of the pin, and the
@@ -1265,6 +1266,37 @@ whatever it held). Only then is the candidate tagged `superci-pull-image` and `p
 to the other region. A failed proof leaves the candidate untagged (its delete line is printed, never run), copies nothing and exits 1;
 every instance it made is terminated and confirmed. Put the ids it prints in `config.json`'s `image`, commit, and release: the release's
 parity check boots the new pin, and the old copies stay for any rollback to a commit that pins them.
+
+**Action archives.** A job's "Set up job" and each local composite action's start download every remote action from GitHub, and
+those downloads stall: on Nov 28, 18 of 44 stalled legs were an action tarball (`dorny/paths-filter` 9, `oven-sh/setup-bun` 5,
+`actions/download-artifact` 4). The runner (2.338.2) reads `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, a directory laid out
+`<dir>/<owner>_<repo>/<sha>.tar.gz`, before it downloads; a file that is not there falls back to the download, so a pin the image lacks
+costs what it costs today and never fails a job. The image sets the variable to `/opt/actionarchivecache` in `/etc/environment` (read
+on Nov 29 from a machine of `ami-0728db02a64632720`; the runner gets it through sudo's pam_env, `boot.sh` does not set it) and held 204
+archives, 9 of the 32 pins megpt-mono's workflows use. The info call ("Getting action download info") still happens, so the cache
+removes the tarball download only, not the info-API stalls (research, `v4/actioncache/REPORT.md`).
+
+- **`actions/archive.list`** is the list of those pins, `owner/repo@sha` a line, generated and never written by hand:
+  `python3 -I pull/tools/actionarchive/actionarchive.py gen --gh Authentic-Intelligence/megpt-mono main --out pull/actions/archive.list`
+  ([tools/actionarchive](tools/actionarchive/README.md): every remote `uses:` under `.github`, through local composites at any
+  path and through remote composite actions' own pins; `--git REPO REF` and `--dir ROOT` read a clone or a fixture). The generator reads
+  megpt-mono through `gh` (one GraphQL call), and image.sh reads the list from the checkout the way it reads `config.json`: the build is
+  a function of files in this repository, so a build is reproducible and its id covers what it baked.
+- **`deploy/image-actions.sh`** runs on the builder after `image-setup.sh`, not at boot: it fetches each pin from the API's tarball URL
+  (the one the runner is given; the image's own archives are those bytes: a codeload `tar.gz` has another top-level name) into
+  `/opt/actionarchivecache/<owner>_<repo>/<sha>.tar.gz`, keeps an archive the image already holds, and **stops the build** on any
+  archive that is missing, not gzip, not one top-level directory, or whose pax header does not name the pinned commit. 23 archives took
+  12 s on a lab machine. The proof machine launched as the fleet's are is then checked for every listed archive (present, gzip), the
+  runner's variable and the list in the image, and its disk use may exceed the pin's only by the archives' bytes.
+- **Drift: `deploy/actions-drift.sh`** compares the list with the pins megpt-mono's `main` has now. At **`image.sh`** (before a builder
+  is launched, and not when it reuses an image) it **fails** the build on a pin the list lacks, and on a repository it cannot read: an
+  image takes its list for its whole life, so a build with a stale one wastes the build and keeps the miss
+  (`ACTIONS_DRIFT_SKIP=<reason>` builds anyway). At **`release.sh`** and **`verify-release.sh`** it **warns** and names the pins: a
+  release carries the listener and the machines' boot, and the fix is an image build, so one moved pin (one did in 30 days) must not hold
+  a rollback or an unrelated release. A pin the list holds and megpt-mono no longer uses is a note: the image keeps it, it costs a
+  few MiB.
+- **A pin that moves.** Run the `gen` line above, commit the list, run `image.sh` (a new build id), put the ids in `config.json`,
+  release. Until then the new pin downloads as before.
 
 **Recycle.** A release that changes what a machine runs at boot (boot.sh, the image, the disk) makes a new launch
 template version. Each reconcile pass the listener replaces up to 5 idle machines per set that booted from an older

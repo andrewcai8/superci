@@ -1,0 +1,6 @@
+name: setup
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@4444444444444444444444444444444444444444
+    - uses: ./.github/actions/inner

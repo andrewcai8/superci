@@ -1,0 +1,6 @@
+name: remote composite
+runs:
+  using: composite
+  steps:
+    - uses: nested/dep@7777777777777777777777777777777777777777
+    - uses: ./not-the-callers-workspace

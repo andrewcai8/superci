@@ -7,6 +7,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export FAKE_AWS=$T/aws FAKE_HOST=$T/host PATH=$here/testdata:$PATH
 # parity.sh's machine answers with a superci job's real probe (testdata/parity-probe.txt) unless a case changes it.
+# The action archive list's drift check reads megpt-mono at GitHub: not here (actions-drift_test.sh holds its cases).
+export ACTIONS_DRIFT_SKIP='release test'
 export SUPERCI_TEST=1 PARITY_SSH=$here/testdata/parity-ssh PARITY_PROBE=$T/probe.txt
 cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
 mkdir -p "$FAKE_AWS" "$FAKE_HOST/usr/local/bin" "$FAKE_HOST/tmp"

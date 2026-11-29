@@ -76,6 +76,12 @@ if [ "$PART" = listener ] || [ "$PART" = all ]; then
   echo "$out" | sed 's/^/      /'
   if [ $rc = 0 ]; then ok "launch templates"; else fail "launch templates (templates.sh)"; fi
 fi
+if [ "$PART" = listener ] || [ "$PART" = all ]; then
+  # The image's action archive list holds the pins megpt-mono's workflows use (actions-drift.sh): a note, not a failure, because a
+  # pin the list lacks is downloaded as before; the way to close it is an image build (image.sh).
+  if out=$("$here/actions-drift.sh" 2>&1) && ! grep -q '^actions: WARNING' <<< "$out"; then ok "action archive list"
+  else echo "note  action archive list (a pin it lacks is downloaded as before; image.sh closes it)"; echo "$out" | sed 's/^/      /'; fi
+fi
 if [ "$PART" = cache ] || [ "$PART" = all ]; then
   for r in $CACHE_REGIONS; do
     m=$tmp/cache-$r.json

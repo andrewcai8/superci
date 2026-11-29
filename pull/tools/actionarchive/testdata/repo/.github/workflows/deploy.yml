@@ -1,0 +1,6 @@
+on: workflow_dispatch
+jobs:
+  d:
+    steps:
+      - uses: actions/checkout@1111111111111111111111111111111111111111
+      - uses: owner/composite-action/sub/dir@3333333333333333333333333333333333333333

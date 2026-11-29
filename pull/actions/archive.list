@@ -1,0 +1,35 @@
+# The action archives the machine image bakes (deploy/image-actions.sh): the remote actions the workflows of
+# megpt-mono pin, one owner/repo@sha a line. Written by tools/actionarchive/actionarchive.py gen, never by hand;
+# deploy/actions-drift.sh says when megpt-mono has pins this list lacks.
+actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd
+aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783
+aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
+dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+pulumi/actions@8e5e406f4007fca908480587cb9893c07090f58d
+reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+trunk-io/login@56cd136b2088485e35a80e433a7c3b1d13b8bd6c
+useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850
+useblacksmith/setup-docker-builder@06dd9c83a5d541274d2e3ac67625560979275267
+useblacksmith/setup-docker-builder@19215110ab936351210feebdfa5b440b4493e184
+voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb

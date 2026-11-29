@@ -5,14 +5,15 @@
 # an EC2 machine cannot do, and the machine sits in `stopping`; and the agent refuses a root file system smaller than RAM, which
 # boot.sh grows only after it). deploy/image-setup.sh is the change; this script applies it to a builder of the pin, makes an
 # image of the builder, proves the image and only then tags it as a pin. The build id is
-# the pin's own build id plus a hash of image-setup.sh ("<RunsOn build>-hib-<8 hex>"), so the same pin and the same setup are
-# the same build: a second run finds the images by the tag and builds nothing (an edit to the setup is a new build, and no
-# image that exists is changed). It never deregisters or modifies an image that exists and never writes config.json: the
+# the pin's own build id plus a hash of the setup ("<RunsOn build>-hib-<8 hex>", over image-setup.sh, image-actions.sh and the
+# lines of actions/archive.list), so the same pin and the same setup are the same build: a second run finds the images by the tag
+# and builds nothing (an edit to the setup or the list is a new build, and no image that exists is changed). It never deregisters or modifies an image that exists and never writes config.json: the
 # release moves the pin (README, "Moving the image pin"), and a rollback to a commit that pins the old copy still has it.
 #
 #   1. The pin of config.json for us-east-1 is read, and refused unless EC2 lists it, it is ours, available and tagged
 #      superci-pull-image (the build it copies). Nothing is launched before that.
-#   2. A builder of the pin (tag purpose=superci-pull-image-build) takes image-setup.sh over ssh, is sealed (its user, its key
+#   2. A builder of the pin (tag purpose=superci-pull-image-build) takes image-setup.sh over ssh, then image-actions.sh with
+#      actions/archive.list (the action archives the runner reads instead of downloading them: README, "Action archives"), is sealed (its user, its key
 #      and cloud-init's record of the boot removed, so the image boots as the pin does) and stopped, and create-image makes
 #      the candidate, tagged superci-pull-image-candidate=<build> only.
 #   3. The candidate is proved on three machines of the largest hibernating type the sets use (IMAGE_SETS, default
@@ -33,6 +34,11 @@
 #   Every instance made is terminated and confirmed terminated on any exit. IMAGE_TAGS="key=value ..." adds tags to the
 #   instances and their volumes (a lab's), not to an image.
 #
+#   Before it builds (not when it reuses an image), actions-drift.sh checks that the list holds every remote action pin megpt-mono's
+#   workflows use now, and the build is refused when it does not or when megpt-mono cannot be read: ACTIONS_DRIFT_SKIP=<reason>
+#   builds anyway. The proof also checks each listed archive on the machine launched as the fleet's are: present, a gzip file,
+#   the variable the runner reads set, and the list in the image the one given.
+#
 #   pull/deploy/image.sh          prints the build id, each region's image and the "image" map to put in config.json
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,9 +47,12 @@ R=us-east-1
 OUR=243891825325
 CONFIG=$here/config.json
 SETUP=$here/deploy/image-setup.sh
+ACTIONS=$here/deploy/image-actions.sh
+ALIST=$here/actions/archive.list
 BUILDER_TYPE=m8a.large
 NAP=5 HIB_WAIT=900 STEP_WAIT=600
 if [ "${SUPERCI_TEST:-}" = 1 ]; then
+  ALIST=${IMAGE_ACTIONS_LIST:-$ALIST}
   CONFIG=${IMAGE_CONFIG:-$CONFIG} NAP=${IMAGE_NAP:-$NAP} HIB_WAIT=${IMAGE_HIB_WAIT:-$HIB_WAIT} STEP_WAIT=${IMAGE_STEP_WAIT:-$STEP_WAIT}
 fi
 SETS=${IMAGE_SETS:-"superci-4cpu superci-8cpu"}
@@ -55,6 +64,14 @@ nap() { sleep "$NAP"; }
 
 # --- 1. the pin ---------------------------------------------------------------------------------------------------------
 [ -f "$SETUP" ] || refuse "no $SETUP"
+[ -f "$ACTIONS" ] || refuse "no $ACTIONS"
+[ -f "$ALIST" ] || refuse "no action archive list at $ALIST (pull/tools/actionarchive/actionarchive.py gen)"
+# alines: the list's pins, sorted: what the build id and the proof are made from (a comment or a blank line is not a pin).
+alines() { grep -vE '^[[:space:]]*(#|$)' "$ALIST" | LC_ALL=C sort -u; }
+[ -n "$(alines)" ] || refuse "$ALIST holds no action archive"
+bad_line=$(alines | grep -vE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$' | head -1) || true
+[ -z "$bad_line" ] || refuse "$ALIST holds '$bad_line', not owner/repo@<40 hex sha>"
+ALIST_SHA=$(sha256sum < "$ALIST" | cut -d' ' -f1)
 pin_of() {
   python3 -I -c 'import json,sys
 c = json.load(open(sys.argv[1]))
@@ -74,8 +91,8 @@ read -r owner state id PIN_BUILD ROOT_GB <<< "$row"
 [ "${PIN_BUILD:-None}" != None ] || refuse "the pinned image $PIN in $R has no superci-pull-image tag (the build it copies)"
 [[ ${ROOT_GB:-} =~ ^[0-9]+$ ]] || refuse "the pinned image $PIN in $R has no /dev/sda1 volume size"
 BASE=$(sed 's/-hib-[0-9a-f]\{8\}$//' <<< "$PIN_BUILD")
-BUILD=$BASE-hib-$(sha256sum < "$SETUP" | cut -c1-8)
-say "build $BUILD (the pin $PIN is $PIN_BUILD; setup $(basename "$SETUP"))"
+BUILD=$BASE-hib-$({ cat "$SETUP" "$ACTIONS"; alines; } | sha256sum | cut -c1-8)
+say "build $BUILD (the pin $PIN is $PIN_BUILD; setup $(basename "$SETUP"), $(basename "$ACTIONS") with $(alines | wc -l) action archives)"
 
 # --- lookups and the cleanup ---------------------------------------------------------------------------------------------
 # image_in <region> <tag key>: the id of the image of the build the tag names, once available; empty when there is none.
@@ -206,6 +223,9 @@ build_candidate() {
   reach "$id" image "$tmp/bkey"; ip=$IP
   say "builder $id answers at $ip: applying $(basename "$SETUP") ($(sha256sum < "$SETUP" | cut -c1-12))"
   rssh "$ip" image "$tmp/bkey" 'sudo bash -s' < "$SETUP" || fail "the setup failed on the builder $id"
+  say "applying $(basename "$ACTIONS") ($(sha256sum < "$ACTIONS" | cut -c1-12)) with the list of $(alines | wc -l) action archives ($(sha256sum < "$ALIST" | cut -c1-12))"
+  rssh "$ip" image "$tmp/bkey" 'sudo tee /run/superci-action-archives.list > /dev/null' < "$ALIST" || fail "putting the action archive list on the builder $id failed"
+  RSSH_TIMEOUT=1200 rssh "$ip" image "$tmp/bkey" 'sudo bash -s' < "$ACTIONS" || fail "the action archives failed on the builder $id (a missing or bad archive stops the build: image-actions.sh says which)"
   printf '%s\n' "$SEAL" | rssh "$ip" image "$tmp/bkey" 'sudo bash -s' || fail "sealing the builder $id failed"
   $A ec2 stop-instances --region $R --instance-ids "$id" > /dev/null < /dev/null || fail "stopping the builder $id failed"
   until_state "$id" stopped "$STEP_WAIT" "stopping the builder"
@@ -280,7 +300,18 @@ echo "agent_chain=$(systemd-analyze critical-chain --no-pager | grep -c hibinit-
 echo "enabled=$(systemctl list-unit-files --state=enabled --no-legend | cut -d" " -f1 | sort | tr "\n" ",")"
 echo "builder_user=$(getent passwd image | wc -l)"
 echo "builder_sudoers=$([ -e /etc/sudoers.d/90-image ] && echo 1 || echo 0)"
-echo "builder_key=$(grep -rlF "$(cut -d" " -f2 /run/superci-image-bkey)" /etc /root /home /var/lib/cloud 2> /dev/null | wc -l)"'
+echo "builder_key=$(grep -rlF "$(cut -d" " -f2 /run/superci-image-bkey)" /etc /root /home /var/lib/cloud 2> /dev/null | wc -l)"
+echo "action_env=$(sudo -u runner -H env < /dev/null | sed -n "s/^ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=//p")"
+echo "action_list=$(sha256sum < /usr/local/share/superci/action-archives.list 2> /dev/null | cut -d" " -f1)"
+missing=0 bad=0 bytes=0
+while IFS=@ read -r nm sha; do
+  case "$nm" in "" | "#"*) continue ;; esac
+  f=/opt/actionarchivecache/${nm/\//_}/$sha.tar.gz
+  if [ -f "$f" ]; then bytes=$((bytes + $(stat -c %s "$f"))); gzip -t "$f" 2> /dev/null || bad=$((bad + 1)); else missing=$((missing + 1)); fi
+done < /run/superci-image-actions
+echo "action_missing=$missing"
+echo "action_bad=$bad"
+echo "action_bytes=$bytes"'
 BADCOUNT=0
 bad() { echo "image: FAIL: $*" >&2; BADCOUNT=$((BADCOUNT + 1)); }
 kv() { sed -n "s/^$2=//p" <<< "$1" | head -1; }
@@ -305,6 +336,8 @@ verify() {
   nip=$(ip_of "$nid"); cip=$(ip_of "$cid")
   printf '%s\n' "$(cut -d' ' -f2 "$tmp/bkey.pub")" | rssh "$nip" verify "$tmp/tkey" 'sudo tee /run/superci-image-bkey > /dev/null'
   printf '%s\n' "$(cut -d' ' -f2 "$tmp/bkey.pub")" | rssh "$cip" verify "$tmp/tkey" 'sudo tee /run/superci-image-bkey > /dev/null'
+  local a
+  for a in "$nip" "$cip"; do alines | rssh "$a" verify "$tmp/tkey" 'sudo tee /run/superci-image-actions > /dev/null'; done
   pb=$(printf '%s\n' "$PROBE" | rssh "$nip" verify "$tmp/tkey" 'sudo bash -s') || fail "the probe failed on the normal machine $nid"
   pc=$(printf '%s\n' "$PROBE" | rssh "$cip" verify "$tmp/tkey" 'sudo bash -s') || fail "the probe failed on the pin's machine $cid"
   say "normal machine $nid ($ami): $(tr '\n' ' ' <<< "$pb" | sed 's/enabled=[^ ]* //')"
@@ -314,8 +347,15 @@ verify() {
     [ "$(kv "$pb" $k)" = 0 ] || bad "a machine launched without hibernation has $k=$(kv "$pb" $k), not 0 (hibinit-agent must do nothing there)"
   done
   [ "$(kv "$pb" failed_units)" -le "$(kv "$pc" failed_units)" ] || bad "the normal machine has $(kv "$pb" failed_units) failed units, the pin's $(kv "$pc" failed_units)"
-  local du=$(( $(kv "$pb" disk_used) - $(kv "$pc" disk_used) ))
-  [ "$du" -le 4194304 ] || bad "the normal machine uses $du bytes more disk than the pin's"
+  # The archives the image bakes are disk the pin's machine does not use (the ones it already holds are counted in both).
+  local baked=$(( $(kv "$pb" action_bytes) - $(kv "$pc" action_bytes) ))
+  local du=$(( $(kv "$pb" disk_used) - $(kv "$pc" disk_used) - baked ))
+  [ "$du" -le 4194304 ] || bad "the normal machine uses $du bytes more disk than the pin's, beyond the $baked bytes of action archives it bakes"
+  [ "$(kv "$pb" action_missing)" = 0 ] || bad "the normal machine lacks $(kv "$pb" action_missing) of the $(alines | wc -l) listed action archives under /opt/actionarchivecache"
+  [ "$(kv "$pb" action_bad)" = 0 ] || bad "$(kv "$pb" action_bad) listed action archives on the normal machine are not gzip files"
+  [ "$(kv "$pb" action_env)" = /opt/actionarchivecache ] || bad "the runner's ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE on the normal machine is '$(kv "$pb" action_env)', not /opt/actionarchivecache"
+  [ "$(kv "$pb" action_list)" = "$ALIST_SHA" ] || bad "the action archive list in the image (sha256 '$(kv "$pb" action_list)') is not the list given ($ALIST_SHA)"
+  say "action archives: $(alines | wc -l) listed, $baked bytes baked beyond the pin's, the runner's cache directory $(kv "$pb" action_env)"
   local added
   added=$(LC_ALL=C comm -13 <(tr ',' '\n' <<< "$(kv "$pc" enabled)" | LC_ALL=C sort) <(tr ',' '\n' <<< "$(kv "$pb" enabled)" | LC_ALL=C sort) | grep . | tr '\n' ' ')
   case "$added" in "" | "hibinit-agent.service ") ;; *) bad "the normal machine enables '${added}' beyond the pin's, not just hibinit-agent.service" ;; esac
@@ -365,7 +405,12 @@ declare -A FINAL
 for r in $REGIONS; do FINAL[$r]=$(image_in "$r" superci-pull-image); done
 if [ -z "${FINAL[$R]}" ]; then
   CAND=$(image_in $R superci-pull-image-candidate)
-  if [ -n "$CAND" ]; then say "candidate $CAND of this build exists: proving it again, building nothing"; else build_candidate; fi
+  if [ -n "$CAND" ]; then say "candidate $CAND of this build exists: proving it again, building nothing"
+  else
+    # A build with a list that lacks a pin megpt-mono uses keeps that pin's miss for the image's whole life: refused before a builder is launched.
+    ACTIONS_DRIFT=fail "$here/deploy/actions-drift.sh" "$ALIST" || refuse "megpt-mono's workflows pin actions the list $ALIST lacks, or megpt-mono could not be read (actions-drift.sh above; ACTIONS_DRIFT_SKIP=<reason> builds anyway)"
+    build_candidate
+  fi
   UNPROVEN=$CAND
   SNAP=$($A ec2 describe-images --region $R --image-ids "$CAND" --query 'Images[0].BlockDeviceMappings[0].Ebs.SnapshotId' --output text < /dev/null)
   verify "$CAND"

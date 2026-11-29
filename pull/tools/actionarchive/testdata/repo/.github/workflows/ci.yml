@@ -1,0 +1,20 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: superci
+    steps:
+      - uses: actions/checkout@1111111111111111111111111111111111111111 # v4
+      - name: cache
+        uses: actions/cache/restore@2222222222222222222222222222222222222222
+      - uses: "actions/cache/save@2222222222222222222222222222222222222222"
+      - uses: './.github/actions/setup'
+      - uses: ./acid/.github/actions/apt
+      - uses: docker://alpine:3.20
+      - uses: actions/setup-node@v4
+      # - uses: commented/out@9999999999999999999999999999999999999999
+      - run: |
+          echo "uses: not/a-step@9999999999999999999999999999999999999999"
+  call:
+    uses: other/workflows/.github/workflows/build.yml@8888888888888888888888888888888888888888
+    with: {}
