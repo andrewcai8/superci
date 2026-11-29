@@ -56,6 +56,14 @@ esac
 	if err := os.WriteFile(script, []byte(head), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// alarms.sh sources the shared account check from its own directory (#128).
+	lib, err := os.ReadFile(filepath.Join("deploy", "account-lib.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "account-lib.sh"), lib, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("bash", script)
 	cmd.Env = append(append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "CALLS="+out, "LISTED="+listed), env...)
 	b, runErr := cmd.CombinedOutput()
