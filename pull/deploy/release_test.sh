@@ -175,6 +175,44 @@ ok = ("useradd -m -s /bin/bash parity" in text and "/home/parity/.ssh/authorized
 sys.exit(0 if ok else 1)
 PY3
 check $? "parity.sh's machine carries this run's key for its own user, and no Instance Connect key is pushed"
+# The probe measures what a job sees, and a job starts after the warm is done and the hydration is stopped (boot.sh's wait on
+# $HR/.warming, then superci-hydrate-stop.sh as the runner). Nov 29: a probe that ran during the warm saw `docker run` stall 17 to 30 s
+# and reported a false docker FAIL. The user data's tail (what runs once the check says go) runs here against fakes: a sleep that ends
+# the warm as time passing would, a sudo that logs the stop, and an agent.py that logs whether the warm was still on when it ran.
+mkdir -p "$T/wm"
+python3 -I - "$FAKE_AWS/user-data" "$T/wm/tail.sh" << 'PY4'
+import gzip, sys
+text = gzip.decompress(open(sys.argv[1], "rb").read()).decode()
+i = text.index("# boot's shell runs the probe")
+open(sys.argv[2], "w").write(text[i:])
+PY4
+mkdir -p "$T/wm/bin"
+cat > "$T/wm/bin/sleep" << 'SH'
+#!/bin/bash
+echo "sleep $*" >> "$WM_LOG"; rm -f "$HR/.warming"
+SH
+cat > "$T/wm/bin/sudo" << 'SH'
+#!/bin/bash
+echo "sudo $* warming=$([ -e "$HR/.warming" ] && echo yes || echo no)" >> "$WM_LOG"
+SH
+chmod 755 "$T/wm/bin/sleep" "$T/wm/bin/sudo"
+# warm <case> <uptime seconds>: runs the tail with the warm on, in a directory standing for /run/superci-parity.
+warm() {
+  local c=$T/wm/$1
+  mkdir -p "$c/p" "$c/hr"; : > "$c/p/go"; : > "$c/hr/.warming"
+  printf 'import os, sys\nopen(os.environ["WM_LOG"], "a").write("probe %%s warming=%%s\\n" %% (sys.argv[1], os.path.exists(os.environ["HR"] + "/.warming")))\n' > "$c/p/agent.py"
+  sed "s#/run/superci-parity#$c/p#" "$T/wm/tail.sh" > "$c/tail.sh"
+  env -u BASH_ENV PATH="$T/wm/bin:$PATH" HR="$c/hr" WM_LOG="$c/log" bash -c "uptime_s() { echo $2; }; . $c/tail.sh" > /dev/null 2>&1
+}
+warm done-warm 10
+[ "$(grep -c . "$T/wm/done-warm/log")" = 3 ] && sed -n 1p "$T/wm/done-warm/log" | grep -q '^sleep ' &&
+  sed -n 2p "$T/wm/done-warm/log" | grep -qx 'sudo -u runner /home/runner/superci-hydrate-stop.sh warming=no' &&
+  sed -n 3p "$T/wm/done-warm/log" | grep -qx "probe --probe warming=False"
+check $? "parity.sh's machine waits for the warm, stops the hydration as the runner, and only then runs the probe"
+[ -e "$T/wm/done-warm/log" ] || echo "      the tail ran nothing"
+warm capped 300
+! grep -q '^sleep' "$T/wm/capped/log" && sed -n 1p "$T/wm/capped/log" | grep -q '^sudo -u runner /home/runner/superci-hydrate-stop.sh' && sed -n 2p "$T/wm/capped/log" | grep -q '^probe '
+check $? "and a warm still on at 300 s of uptime is not waited for, as boot.sh's cap: the hydration is stopped and the probe runs"
 # A machine that stops answering ends the check within its bound, and the machine is terminated.
 : > "$FAKE_AWS/calls.log"; t0=$(date +%s)
 PARITY_SSH_HANG=1 PARITY_TIMEOUT=3 timeout 60 "$D/parity.sh" "$C" > "$T/hang.out" 2>&1; rc=$?
