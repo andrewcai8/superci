@@ -6,7 +6,10 @@ On the listener two timers run this instead (deploy/superci-canary*.timer, insta
 
   canaryd.py observe       every minute: reads SUPERCI_JOBS and its updated_at on the App's variables token. A key that newly appears
                            (or comes back at another percent) gets SINCE = updated_at, the time of the write that listed it, whoever
-                           made it (`canary.sh set`, GitHub's page, a script). A key that leaves is marked unlisted.
+                           made it (`canary.sh set`, GitHub's page, a script). A key that leaves is marked unlisted. First of all, each run
+                           reads the listener's /state (CANARY_LISTENER_STATE, http://localhost:8080/state): with spend.capped, or any dispatch
+                           set stopped, EVERY listed key goes back to Blacksmith in that run, whatever its check's schedule (below).
+                           `observe --dry-run [--listener-state FILE|URL]` prints that rollback and writes nothing.
   canaryd.py tick          a minute after the last tick ended: runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is due,
                            one key at a time, and keeps what canary.sh's RESULT line says. A key is due at once when it has had no tick
                            (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep).
@@ -36,12 +39,14 @@ Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so eac
   CanaryRollback        1 for each rollback (dimension Job: the key)
   CanaryRollbackFailed  1 for each rollback GitHub would not take (dimension Job)
   CanaryNoCheckTicks    each tick, each listed key's ticks running with no check (dimension Job); 3 is canary.sh's old notice
+  CanaryCapStateUnreadable  1 for each observe that could not read the listener's /state (nothing is rolled back then)
 """
 import argparse
 import contextlib
 import datetime as dt
 import fcntl
 import glob
+import http.client
 import json
 import os
 import re
@@ -50,6 +55,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
@@ -292,7 +299,187 @@ def apply_jobs(state, entries, updated_at):
     state["jobs"] = {"value": entries, "updated_at": updated_at, "at": iso(now())}
 
 
-def observe():
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The listener's spend cap: the soft cap (spend.capped) stops its pool launches and the hard stop (a dispatch set stopped, 110%) fails a
+# job still waiting for a machine, so every listed key goes back to Blacksmith in the observe run that sees either, not when a key's
+# check comes due or the superci-pull-spend-capped alarm is seen. The write is canary.sh's own `unset` (its token handling and its one
+# `variable delete`); the state keeps `cap_inflight` across it, so a run that dies between the write and its record is settled by the
+# next one from what SUPERCI_JOBS then says (one rollback, never a second write), as tick's settle does.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+LISTENER_STATE = "http://localhost:8080/state"  # the listener's admin endpoint (pull -admin, 127.0.0.1:8080): this host only
+CAP_WRITE_TIMEOUT = 240  # canary.sh unset: 3 token asks of 30 s, then the write; the unit's TimeoutStartSec is 5 min
+
+
+def read_listener(source):
+    """The listener's /state parsed, from a URL (http://...) or a file (a saved copy). RuntimeError with why when it cannot be read or is not a /state."""
+    try:
+        if source.startswith(("http://", "https://")):
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(source, timeout=float(os.environ.get("CANARY_LISTENER_TIMEOUT", "5"))) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"{source}: HTTP {r.status}")
+                body = r.read(4 * 2**20)
+        else:
+            with open(source, "rb") as fh:
+                body = fh.read(4 * 2**20)
+        got = json.loads(body)
+    except RuntimeError:
+        raise
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{source}: HTTP {e.code}") from None
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise RuntimeError(f"{source}: {type(e).__name__}: {e}"[:250]) from None
+    spend = got.get("spend") if isinstance(got, dict) else None
+    if not isinstance(spend, dict) or not isinstance(spend.get("capped"), bool) or not isinstance(got.get("dispatch") or [], list):
+        raise RuntimeError(f"{source}: not the listener's /state (no spend.capped)")
+    return got
+
+
+def cap_of(got):
+    """(capped, the dispatch sets stopped, why): why is empty while neither the soft cap nor the hard stop holds."""
+    sp = got["spend"]
+    stopped = sorted(str(d.get("set")) for d in got.get("dispatch") or [] if isinstance(d, dict) and d.get("stopped") is True)
+    why = []
+    if sp["capped"]:
+        why.append(f"spend.capped (day {sp.get('day_usd')} of {sp.get('daily_cap')} USD, month {sp.get('month_usd')} of {sp.get('monthly_cap')} USD)")
+    if stopped:
+        why.append(f"dispatch stopped (past the hard stop): {', '.join(stopped)}")
+    return sp["capped"], stopped, "; ".join(why)
+
+
+def cap_checked(check, unreadable=False):
+    """Keeps what this run saw of the listener's /state as state["cap_check"], when it differs from the last (so a quiet minute writes
+    nothing); a read that failed is also a datum, each time."""
+    old = (load() or {}).get("cap_check") or {}
+    same = {k: v for k, v in old.items() if k != "since"} == check
+    if same and not unreadable:
+        return
+    with transaction() as state:
+        state["cap_check"] = {**check, "since": old["since"] if same else iso(now())}
+        if unreadable:
+            metric(state, "CanaryCapStateUnreadable", 1)
+            if not same:
+                note(state, outcome="cap-state-unreadable", text=check["error"])
+                print(f"the listener's /state unread, no rollback: {check['error']}", file=sys.stderr)
+
+
+def record_capped(state, f, how=""):
+    """The rollback `f` (cap_inflight) made, kept once: each key unlisted with its reason, one CanaryRollback each, the marker cleared."""
+    t = iso(now())
+    for key in f["keys"]:
+        k = state["keys"][key]
+        k["listed"] = False
+        k["last"] = {"at": t, "outcome": "rollback", "text": f["reason"]}
+        k["rollbacks"].append({"at": t, "entry": k["entry"], "line": f["reason"] + how, "before": f["before"], "after": "unset"})
+        metric(state, "CanaryRollback", 1, key)
+        note(state, key=key, outcome="rollback", text=f["reason"] + how)
+    state["cap_rollback"] = {"at": t, "reason": f["reason"], "keys": f["keys"], "before": f["before"]}
+    state["cap_inflight"] = None
+
+
+def settle_capped():
+    """An earlier run died between its marker and its record. SUPERCI_JOBS, read now, says what happened: none of its keys listed any more
+    is a write that landed (one rollback is kept); else it did not (the marker is dropped and this run decides again). False when it cannot be read."""
+    f = (load() or {}).get("cap_inflight")
+    if not f:
+        return True
+    try:
+        entries, _ = read_jobs()
+    except RuntimeError as e:
+        print(f"SUPERCI_JOBS unread, an earlier run's rollback for the spend cap is not settled: {e}", file=sys.stderr)
+        return False
+    landed = not (keys_of(entries) & set(f["keys"]))
+    with transaction() as state:
+        if state.get("cap_inflight") == f:
+            if landed:
+                record_capped(state, f, " [the run that wrote it died before its record; SUPERCI_JOBS has none of its keys now]")
+            else:
+                state["cap_inflight"] = None
+                note(state, outcome="cap-rollback-interrupted", text=f"the run at {f['at']} died before its write landed: {f['reason']}")
+    if landed:
+        flush()
+    return True
+
+
+def unset_all():
+    """canary.sh unset, in its own process group: (exit code, last line of its output); code None when it ran past CAP_WRITE_TIMEOUT and was stopped."""
+    env = dict(os.environ)
+    env.pop("ON_ROLLBACK", None)
+    p = subprocess.Popen(["bash", CANARY_SH, "unset"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=CAP_WRITE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return None, f"canary.sh unset ran past {CAP_WRITE_TIMEOUT} s and was stopped"
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return p.returncode, apptoken._clean(lines[-1][:250] if lines else "")
+
+
+def capped_rollback(source=None, dry_run=False):
+    """The first thing each observe run does. Reads the listener's /state; when spend.capped, or any dispatch set is stopped, removes every key
+    SUPERCI_JOBS lists with one write, whatever each key's check schedule. An unreadable /state rolls nothing back (a listener that restarts must
+    not empty SUPERCI_JOBS): it is kept as cap_check.error and counted. dry_run reads and prints and writes nothing; its exit code is returned."""
+    source = source or os.environ.get("CANARY_LISTENER_STATE") or LISTENER_STATE
+    if not dry_run and not settle_capped():
+        return None
+    try:
+        got = read_listener(source)
+    except RuntimeError as e:
+        if dry_run:
+            print(f"DRY RUN: the listener's /state is unreadable, so nothing would be rolled back: {e}")
+            return 1
+        cap_checked({"capped": None, "stopped": None, "error": str(e)}, unreadable=True)
+        return None
+    capped, stopped, why = cap_of(got)
+    if not dry_run:
+        cap_checked({"capped": capped, "stopped": stopped, "error": None})
+    if not why:
+        if dry_run:
+            print(f"DRY RUN: {source}: not capped (spend.capped false, no dispatch set stopped): nothing would be rolled back")
+        return 0 if dry_run else None
+    try:
+        entries, updated_at = read_jobs()
+    except RuntimeError as e:
+        print(f"{'DRY RUN: ' if dry_run else ''}the spend cap holds ({why}) but SUPERCI_JOBS is unread, so no rollback: {e}", file=sys.stderr)
+        return 1 if dry_run else None
+    reason = f"the listener's /state: {why}"
+    if not entries:
+        if dry_run:
+            print(f"DRY RUN: {reason}: SUPERCI_JOBS lists nothing (unset): nothing would be rolled back")
+        return 0 if dry_run else None
+    keys = sorted(keys_of(entries))
+    if dry_run:
+        by_key = {key: ", ".join(e for e in entries if e.split("@")[0] == key) for key in keys}
+        for key in keys:
+            print(f"DRY RUN: would roll back {key} ({by_key[key]}): {reason}")
+        print(f"DRY RUN: one write, `variable delete SUPERCI_JOBS` (was {json.dumps(entries, separators=(',', ':'))}), and one CanaryRollback metric a key: nothing written")
+        return 0
+    before = json.dumps(entries, separators=(",", ":"))
+    with transaction() as state:
+        apply_jobs(state, entries, updated_at)  # the keys are in the state, as this run's own read of SUPERCI_JOBS would have made them
+        state["cap_inflight"] = {"at": iso(now()), "reason": reason, "keys": keys, "before": before}
+        f = state["cap_inflight"]
+    code, last = unset_all()
+    if code is None:  # stopped mid-write: the marker stays, and the next run settles it from SUPERCI_JOBS
+        print(f"rollback for the spend cap: {last}", file=sys.stderr)
+        return None
+    with transaction() as state:
+        if code == 0:
+            record_capped(state, f)
+        else:  # canary.sh said ROLLBACK FAILED (no token, GitHub refused): SUPERCI_JOBS is unchanged and the next run tries again
+            state["cap_inflight"] = None
+            for key in keys:
+                metric(state, "CanaryRollbackFailed", 1, key)
+                note(state, key=key, outcome="rollback-failed", text=f"{reason}: canary.sh unset exited {code}: {last}")
+    flush()
+    return None
+
+
+def observe(dry_run=False, listener=None):
+    rc = capped_rollback(listener, dry_run)
+    if dry_run:
+        return rc
     try:
         entries, updated_at = read_jobs()
     except RuntimeError as e:
@@ -652,7 +839,9 @@ def health():
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("observe")
+    o = sub.add_parser("observe")
+    o.add_argument("--dry-run", action="store_true", help="read the listener's /state and SUPERCI_JOBS, print the rollback it would make, write nothing")
+    o.add_argument("--listener-state", metavar="URL|FILE", help=f"the /state to read (default CANARY_LISTENER_STATE, else {LISTENER_STATE}); a file is a saved copy")
     sub.add_parser("tick")
     sub.add_parser("health")
     sub.add_parser("probe")
@@ -672,7 +861,7 @@ def main(argv=None):
 
 def run(a):
     if a.cmd == "observe":
-        return observe()
+        return observe(a.dry_run, a.listener_state)
     if a.cmd == "tick":
         return tick()
     if a.cmd == "health":

@@ -1,12 +1,14 @@
 """canaryd.py: canary.sh on the listener's timers, with its state on disk. The real canary.sh and canaryd.py run over stubs of gh (SUPERCI_JOBS as
 a file, its updated_at beside it), aws (S3 as a directory, CloudWatch as a log) and gate.py; the listener's token endpoint is test_gate's stub."""
 import configparser
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -101,8 +103,10 @@ class Listener(unittest.TestCase):
         self.env.update(PATH=self.bin + os.pathsep + os.environ["PATH"], SUPERCI_TEST="1", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_SCOPED,
                         GHLOG=f"{t}/gh.log", AWSLOG=f"{t}/aws.log", METRICS=f"{t}/metrics", FAIL_METRICS=f"{t}/fail-metrics", S3=f"{t}/s3",
                         JOBS=f"{t}/jobs.json", CANARY_STATE=f"{t}/state", CANARY_STATE_S3="s3://bucket/canary-state/state.json",
-                        EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_S3_WRITE=f"{t}/fail-s3-write", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0")
+                        EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_S3_WRITE=f"{t}/fail-s3-write", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0",
+                        CANARY_LISTENER_STATE=f"{t}/listener-state.json")  # the listener's /state, as a file: not capped, unless a test says so
         open(self.env["GHLOG"], "w").close()
+        self.listener()
 
     def write(self, path, body, mode=0o644):
         with open(path, "w") as fh:
@@ -122,6 +126,35 @@ class Listener(unittest.TestCase):
             return
         self.write(self.env["JOBS"], value)
         self.write(self.env["JOBS"] + ".updated", updated + "\n")
+
+    def listener(self, capped=False, stopped=(), name="listener-state.json"):
+        """The listener's /state (Status in pull/server.go) as a file in the tmp dir; its path. `stopped` names the dispatch sets past the hard stop."""
+        body = {"budget": {}, "spend": {"day": "2026-11-29", "day_usd": 150.0 if capped else 20.0, "month_usd": 900.0, "daily_cap": 100.0, "monthly_cap": 4000.0,
+                                        "capped": capped},
+                "sets": [], "dispatch": [{"set": s, "stopped": s in stopped, "capped": capped} for s in ("unit-tests-2cpu", "unit-tests-4cpu")]}
+        f = os.path.join(self.tmp, name)
+        self.write(f, json.dumps(body))
+        return f
+
+    def serve(self, status=200, body=b"", delay=0):
+        """A stand-in for the listener's admin endpoint on a free local port; its /state URL."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                time.sleep(delay)
+                h.send_response(status)
+                h.send_header("Content-Length", str(len(body)))
+                h.end_headers()
+                h.wfile.write(body)
+
+            def log_message(h, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.handle_error = lambda *args: None  # a client that gave up on the slow one
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}/state"
 
     def canaryd(self, *args, **extra):
         p = subprocess.run([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), *args], env=dict(self.env, **extra),
@@ -647,6 +680,170 @@ class Reporting(Listener):
         self.assertFalse(self.state()["probe"]["ok"])
         self.write(os.path.join(self.bin, "systemctl"), '#!/bin/sh\ncase "$1 $2" in "is-active "*.timer) echo active ;; *) exit 5 ;; esac\n', 0o755)
         self.assertIn("the probe did not run (systemctl start superci-canary-probe.service: exit 5", self.canaryd("health").stdout)
+
+
+class SpendCap(Listener):
+    """The listener's soft cap (spend.capped) or hard stop (a dispatch set stopped): every observe run reads its /state and, when either
+    holds, sends every listed key back to Blacksmith in that run, not when a key's check comes due."""
+
+    JOBS = '["test-go","unit-tests@50","verify-tools@10"]'
+    KEYS = ["test-go", "unit-tests", "verify-tools"]
+
+    def routed_and_checked(self):
+        """All three keys routed and checked once (so none is due again for EVERY seconds)."""
+        self.route(self.JOBS)
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertEqual(self.canaryd("tick").returncode, 0)
+        self.assertEqual(sorted(self.gate_calls()), sorted(self.KEYS))
+
+    def assert_all_rolled_back_once(self):
+        self.assertFalse(os.path.exists(self.env["JOBS"]), "SUPERCI_JOBS is deleted: every job is back on Blacksmith")
+        self.assertEqual(len(self.writes()), 1, "one write of SUPERCI_JOBS, not one a key")
+        s = self.state()
+        for key in self.KEYS:
+            k = s["keys"][key]
+            self.assertEqual((k["listed"], len(k["rollbacks"])), (False, 1), key)
+            self.assertEqual(k["rollbacks"][0]["after"], "unset", key)
+        self.assertEqual(sorted((d["Dimensions"][0]["Value"], d["Value"]) for d in self.metrics("CanaryRollback")), sorted((k, 1) for k in self.KEYS))
+        self.assertIsNone(s.get("cap_inflight"))
+
+    def test_a_capped_listener_rolls_back_every_listed_key_in_one_observe_run_with_no_tick(self):
+        self.routed_and_checked()
+        self.age("test-go", 60)  # nothing is due: the last checks ended a minute ago and EVERY is 600 s
+        with open(self.listener(capped=True), "rb") as fh:
+            url = self.serve(body=fh.read())
+        p = self.canaryd("observe", CANARY_LISTENER_STATE=url)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_all_rolled_back_once()
+        self.assertEqual(sorted(self.gate_calls()), sorted(self.KEYS), "no tick ran: the keys were not due")
+        s = self.state()
+        self.assertIn("spend.capped", s["keys"]["unit-tests"]["rollbacks"][0]["line"], "the reason is kept with each rollback")
+        self.assertEqual(s["keys"]["unit-tests"]["rollbacks"][0]["before"], self.JOBS)
+        self.assertIn("spend.capped", s["cap_rollback"]["reason"])
+        self.assertEqual(s["cap_rollback"]["keys"], self.KEYS)
+        for _ in range(2):  # still capped, SUPERCI_JOBS unset: nothing more to write
+            self.assertEqual(self.canaryd("observe", CANARY_LISTENER_STATE=url).returncode, 0)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(len(self.metrics("CanaryRollback")), 3)
+
+    def test_a_listener_under_its_cap_changes_nothing(self):
+        self.routed_and_checked()
+        before = self.state()
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.writes(), [])
+        with open(self.env["JOBS"]) as fh:
+            self.assertEqual(fh.read(), self.JOBS)
+        s = self.state()
+        self.assertEqual([(k["listed"], k["rollbacks"]) for k in s["keys"].values()], [(True, [])] * 3)
+        check = s.get("cap_check") or {}
+        self.assertEqual((check.get("capped"), check.get("stopped"), check.get("error")), (False, [], None), "the read is recorded: it saw no cap")
+        self.assertEqual(self.metrics("CanaryRollback"), [])
+        self.assertEqual(s["recent"], before["recent"], "and nothing is said")
+
+    def test_an_unreadable_state_rolls_nothing_back_says_why_and_is_counted(self):
+        self.routed_and_checked()
+        bad, other = os.path.join(self.tmp, "not-json"), os.path.join(self.tmp, "other")
+        self.write(bad, "<html>listener restarting")
+        self.write(other, '{"spend": null}')
+        cases = {
+            "a file that is not JSON": (bad, "JSON"),
+            "a file that is not the listener's /state": (other, "spend.capped"),
+            "no such file": (os.path.join(self.tmp, "missing"), "No such file"),
+            "a 503": (self.serve(status=503, body=b"restarting"), "503"),
+            "a refused connection": ("http://127.0.0.1:1/state", "refused"),
+        }
+        seen = 0
+        for name, (source, text) in cases.items():
+            with self.subTest(name):
+                p = self.canaryd("observe", CANARY_LISTENER_STATE=source)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.writes(), [], "an unread /state is no reason to empty SUPERCI_JOBS")
+                with open(self.env["JOBS"]) as fh:
+                    self.assertEqual(fh.read(), self.JOBS)
+                s = self.state()
+                self.assertIn(text, (s.get("cap_check") or {}).get("error") or "<no error recorded>")
+                self.assertEqual([k["listed"] for k in s["keys"].values()], [True] * 3)
+                counted = [d for d in s["outbox"] + self.metrics() if d["MetricName"] == "CanaryCapStateUnreadable"]
+                self.assertEqual(len(counted), seen + 1, "one datum each run that could not read it")
+                seen += 1
+        with self.subTest("a slow endpoint"):
+            p = self.canaryd("observe", CANARY_LISTENER_STATE=self.serve(delay=4), CANARY_LISTENER_TIMEOUT="1")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(self.writes(), [])
+            self.assertIn("timed out", (self.state().get("cap_check") or {}).get("error") or "<no error recorded>")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        check = self.state().get("cap_check") or {}
+        self.assertEqual((check.get("capped"), check.get("error")), (False, None), "a read that answers clears it")
+
+    def test_dying_between_the_write_and_its_record_still_rolls_back_once(self):
+        self.routed_and_checked()
+        self.listener(capped=True)
+        died = self.canaryd("observe", CRASH_ON_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertFalse(os.path.exists(self.env["JOBS"]), "the write landed before the crash")
+        self.assertIsNotNone(self.state().get("cap_inflight"), "and the state says a rollback was under way")
+        self.assertEqual(self.state()["keys"]["test-go"]["rollbacks"], [])
+        for _ in range(2):
+            p = self.canaryd("observe")
+            self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_all_rolled_back_once()
+        self.assertIn("died", self.state()["keys"]["test-go"]["rollbacks"][0]["line"])
+
+    def test_a_write_that_never_landed_is_made_again_once(self):
+        self.routed_and_checked()
+        self.listener(capped=True)
+        died = self.canaryd("observe", CRASH_BEFORE_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertTrue(os.path.exists(self.env["JOBS"]), "the host died before the write")
+        self.assertEqual(self.state()["keys"]["test-go"]["rollbacks"], [])
+        for _ in range(2):
+            self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertEqual(len(self.writes()), 2, "the write the crash cut off, and the one that landed")
+        s = self.state()
+        self.assertEqual([len(s["keys"][k]["rollbacks"]) for k in self.KEYS], [1, 1, 1])
+        self.assertEqual(len(self.metrics("CanaryRollback")), 3)
+
+    def test_a_stopped_dispatch_set_rolls_everything_back_too(self):
+        self.routed_and_checked()
+        self.listener(capped=False, stopped=("unit-tests-4cpu",))
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_all_rolled_back_once()
+        self.assertIn("unit-tests-4cpu", self.state()["keys"]["test-go"]["rollbacks"][0]["line"])
+
+    def test_the_dry_mode_prints_each_rollback_and_writes_nothing(self):
+        self.route(self.JOBS)
+        capped = self.listener(capped=True, name="capped.json")
+        p = self.canaryd("observe", "--dry-run", "--listener-state", capped)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for key, entry in zip(self.KEYS, ("test-go", "unit-tests@50", "verify-tools@10")):
+            self.assertIn(f"would roll back {key} ({entry})", p.stdout)
+        self.assertIn("spend.capped", p.stdout)
+        self.assertIn("nothing written", p.stdout)
+        self.assertEqual(self.writes(), [])
+        with open(self.env["JOBS"]) as fh:
+            self.assertEqual(fh.read(), self.JOBS)
+        self.assertFalse(os.path.exists(self.env["CANARY_STATE"]), "no state, no lock, no copy in S3")
+        self.assertFalse(os.path.exists(self.env["AWSLOG"]))
+        self.assertEqual(self.canaryd("observe").returncode, 0)  # a real observe (not capped) makes the state; a dry run leaves it as it is
+        files = {f: os.stat(os.path.join(self.env["CANARY_STATE"], f)).st_mtime_ns for f in os.listdir(self.env["CANARY_STATE"])}
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            body = fh.read()
+        p = self.canaryd("observe", "--dry-run", "--listener-state", capped)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("would roll back test-go", p.stdout)
+        self.assertEqual({f: os.stat(os.path.join(self.env["CANARY_STATE"], f)).st_mtime_ns for f in os.listdir(self.env["CANARY_STATE"])}, files)
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            self.assertEqual(fh.read(), body)
+        self.assertEqual(self.writes(), [])
+        ok = self.canaryd("observe", "--dry-run", "--listener-state", self.listener(name="ok.json"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("not capped", ok.stdout)
+        self.assertNotIn("would roll back", ok.stdout)
+        unread = self.canaryd("observe", "--dry-run", "--listener-state", os.path.join(self.tmp, "missing"))
+        self.assertEqual(unread.returncode, 1, "a dry run that cannot read the state says so in its exit code")
+        self.assertNotIn("would roll back", unread.stdout)
 
 
 class Units(unittest.TestCase):
