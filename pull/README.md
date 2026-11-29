@@ -289,7 +289,7 @@ A push's jobs arrive together, so it is warm more often than independent jobs wo
 | --- | --- | --- | --- |
 | superci-2cpu | 18 `.large` of c5, c5a, c6a, c6i, c7a, c7i, c7i-flex, c8a, c8i, m5, m5a, m6a, m6i, m7a, m7i, m7i-flex, m8a, m8i | 600 | 40 GB |
 | superci-4cpu | m8azn.xlarge (5 GHz), m8a.xlarge, r8a.xlarge | 1,200 | 60 GB |
-| superci-8cpu | m8azn.3xlarge (12 vCPU, 5 GHz) spot first, then m8a.2xlarge | 600 | 80 GB |
+| superci-8cpu | m8a.2xlarge (8 vCPU, 32 GiB) alone, on demand: the 8 vCPU instance-type trial (it was m8azn.3xlarge, then m8a.2xlarge) | 600 | 80 GB |
 | superci-16cpu | `.4xlarge` | 100 | 120 GB |
 | superci-32cpu | 17 `.8xlarge` (no c5) | 50 | 150 GB |
 
@@ -611,7 +611,8 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
 - **Off.** Every listing asks for stopped machines too. When a set keeps no pool (`hibernated` 0, or past the hard stop),
   each stopped pool machine is ended on that tick ("its set keeps no hibernated pool"). A stopped machine without the
   `superci-pull-hib` tag is left alone and named in the log.
-- **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, is ended ("it slept past its maximum
+- **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, or of a type its set no longer launches (a
+  config release that drops a type: its pool has no template to compare), is ended ("it slept past its maximum
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'
   `BlockDeviceMappings`), which a stop and a start do not move, so it is the first launch's whether this process launched
   the machine or adopted it after a restart. Each machine's limit is its own, from a hash of its instance id, in an hour that
@@ -1096,7 +1097,13 @@ that older commit's pin, which is why `verify-release.sh` reads the commit from 
 restart, so `--pre-upload` leaves them out; one whose size has `hibernated` 0, or whose type left the size, is retired once the
 pool is off); the listener's template names, at the version its group launches, an image that exists and is available
 (Amazon's AL2023; its `DeprecationTime` is printed); another template of the namespace is retired, fails, and prints the
-`delete-launch-template` line, which the operator runs. A commit from before the pin (no `image` in its `config.json`) has
+`delete-launch-template` line. `check` never deletes. A type that leaves a size leaves its hibernated template behind (the listener
+makes templates and never deletes one), so `release.sh` runs `deploy/templates.sh retire --commit <the commit>` after the listener's
+restart and before `verify-release.sh` (not under `TEMPLATES_SKIP`): for each retired template it reads the id and name again and
+deletes it only if the name starts with `superci-pull-`, is `<deployment>-<size>-hib-<type>` of a size of that commit's config, and
+`<type>` is not one that size launches (a size whose pool is turned off keeps its templates, so those are refused, not deleted). It
+logs a `deleted` or `refused` line for each; `retire --dry-run` prints `would delete` and deletes nothing; a failed delete fails the step
+with the by-hand line, and `verify-release.sh` then fails on the template. A commit from before the pin (no `image` in its `config.json`) has
 no pin to check: its dispatch templates need only an image that exists and is available. A set's template is named
 `<deployment>-<set>`, so a dev listener's start never writes into production's. For an emergency the check cannot
 pass, `TEMPLATES_SKIP=<reason> pull/deploy/release.sh ...` skips the pre-upload check, prints that it did and why, and
@@ -1184,7 +1191,7 @@ makes no swap file, takes no disk and adds only that call (about 70 ms of CPU, o
 makes `/swap-hibinit` (the size of RAM) and writes `resume=` into GRUB within seconds of boot; no reboot and no fstab line is needed, and
 EC2 accepts the hibernate once the instance has run about two minutes (before that it answers `UnsupportedOperation ... not ready to
 hibernate yet`: retry). Hibernation also needs an **encrypted** root of at least RAM plus the set's `disk_gb` (superci-8cpu on
-`m8azn.3xlarge`: 48 GiB + 80 GB = 128 GB; superci-4cpu's largest type, `r8a.xlarge`, needs 32 + 60 = 92 GB) and a launch with
+`m8a.2xlarge`: 32 GiB + 80 GB = 112 GB, the largest root of the sets; it was `m8azn.3xlarge`'s 48 + 80 = 128 GB; superci-4cpu's largest type, `r8a.xlarge`, needs 32 + 60 = 92 GB) and a launch with
 `HibernationOptions.Configured=true`; the image carries neither, so a machine of the fleet's launch template is not affected.
 
 The build id is the pin's RunsOn build plus the first 8 hex of the setup's sha256 (`<build>-hib-<8 hex>`), so one pin and one setup are

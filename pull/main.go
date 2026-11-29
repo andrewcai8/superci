@@ -1128,8 +1128,8 @@ func (l *Listener) specs() []SetSpec {
 }
 
 // priceTypes is every type a set launches, dispatch sets included: a spot machine of a type with no spot price accrues at
-// the type's on-demand list price ($1.24 an hour for m8azn.3xlarge against its $0.51 spot), which at superci-8cpu's 250 machines
-// would reach the daily cap in about 3 hours of what is really 7.
+// the type's on-demand list price (m8azn.3xlarge's was $1.24 an hour against its $0.51 spot, when superci-8cpu asked it), which at
+// that size's 250 machines would have reached the daily cap in about 3 hours of what was really 7.
 func (l *Listener) priceTypes() []string {
 	seen := map[string]bool{}
 	var out []string

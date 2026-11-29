@@ -177,8 +177,13 @@ func (st *DispatchSet) sleptTooLong(m *dmachine, now time.Time) hibState {
 }
 
 // staleRelease says why a machine launched from an older release than the set launches now is stale, or "". A machine
-// whose image or version is unknown is not.
+// whose image or version is unknown is not. A machine of a type the set no longer launches is: its pool has no template
+// or version to compare it with (pins), so without this it would be neither stale nor past its age for hours, and Draw
+// would serve jobs on it ahead of nothing (a type that left a size in a config release: superci-8cpu's trial, Nov 28).
 func (st *DispatchSet) staleRelease(m *dmachine) string {
+	if len(st.spec.Types) > 0 && m.Type != "" && !slices.Contains(st.spec.Types, m.Type) {
+		return fmt.Sprintf("its type %s is no longer one of the set's", m.Type)
+	}
 	if st.pins == nil {
 		return ""
 	}

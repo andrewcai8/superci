@@ -362,6 +362,15 @@ sample. The bound is Blacksmith's median x 1.25 + 20 ms:
 - bun, git, docker's first daemon call and a cold read of 400 large files are printed, not gated.
 - Exit 0 on PASS, 1 on FAIL, 2 when the first run is not superci's or the second not Blacksmith's.
 
+## An instance-type trial: `typetrial.py`
+
+`python3 -I typetrial.py --switch <T> --type m8a.2xlarge` reads superci-8cpu's instance-type trial from the type switch's time T: one `gate job unit-tests --split 50
+--since T --canary` run in-process, and the listener's own events. Its speed row is the gate's two end-to-end rows for a split (`queue + wall (per shard)` and
+`queue + wall tail (per shard)`, 10% each); the wall rows are printed beside them and are report-only, as they are in the gate. Legs that ran on a machine of another type
+(from before T) are dropped from both halves first. It adds boot (CreateFleet to the first `warm.ready`, against m8azn.3xlarge's 47.6 s), busy + boot USD a job from the
+type's list price (not the record's `usd`, though it cross-checks the listener's `busy_usd` rate against the list price, plain root and pool root) against Blacksmith's billed
+$ a job, and the failed legs' logs read for an OOM kill. Its last line is PASS, FAIL (exit 3) or INCONCLUSIVE. `python3 -I test_typetrial.py` tests its pure parts.
+
 ## Tests
 
 `python3 -I test_gate.py`: a PASS and a FAIL for every criterion of both gates, the canary's rollback rows and alarms (canary 4b's refusals keep it), the noise rule, the exclusion of a failure

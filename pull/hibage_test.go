@@ -675,3 +675,101 @@ func TestHowManyOldReleaseSleepersMayEndNow(t *testing.T) {
 		t.Fatalf("with a machine of the new release asleep %d may end, want no limit but the cap", st.staleRoom(now, sleepsAt, "m8azn.xlarge"))
 	}
 }
+
+// A release that takes a type out of a size (superci-8cpu's m8azn.3xlarge, for its instance-type trial) leaves that type's
+// sleepers with no template to compare (pins gives no version for a type the set does not launch) and the same image: they
+// were neither stale nor past their age, so they kept serving and kept the pool full of a type nothing refills. They are
+// stale, and drain through the same room and cap as any old release (staleRoom, hibExpireCap), the first minute onward.
+func TestSleepersOfATypeTheSetNoLongerLaunchesAreStaleAndDrainThroughTheCap(t *testing.T) {
+	now := ageT0.Add(30 * time.Hour)
+	sf := hibFleet(t, &zones{})
+	sf.spec.Types, sf.spec.Hibernated = []string{"m8a.2xlarge"}, 120
+	r := sf.regions["us-east-1"]
+	delete(r.hib, "m8azn.3xlarge") // ensureHibTemplates makes a template for each of the set's types only (hib.go)
+	sf.fleet.regions[0].image = "ami-pinned"
+	var listed []*Machine
+	for i := range 120 {
+		m := asleepAged(fmt.Sprintf("i-0m8azn%02d", i), now, 2*time.Hour)
+		m.Set, m.Type, m.Image, m.Template = "superci-8cpu", "m8azn.3xlarge", "ami-pinned", "3"
+		listed = append(listed, m)
+	}
+	st := NewDispatchSet(sf.spec, sf, []string{sleepsAt}, now.Add(-time.Hour))
+	st.Seen(sleepsAt, listed, now, now)
+	m := st.machine("i-0m8azn00")
+	if why := st.staleRelease(m); why == "" || st.sleptTooLong(m, now) != hibStale {
+		t.Fatalf("a sleeper of a type that left the set: staleRelease %q, state %v, want stale", why, st.sleptTooLong(m, now))
+	}
+	st.mu.Lock()
+	st.expireAsleep(now)
+	st.mu.Unlock()
+	ended := 0
+	for _, l := range listed {
+		if phaseOf(st, l.ID) == mEnding {
+			ended++
+		}
+	}
+	if want := min(hibProbe, hibExpireCap(120)); ended != want {
+		t.Fatalf("the first tick ended %d sleepers of the type that left, want %d (the probe's %d and the cap's %d at most)", ended, want, hibProbe, hibExpireCap(120))
+	}
+	if c := st.TakeCounts(); c.ExpiredImage != ended {
+		t.Fatalf("counts %+v, want %d ended for an old release", c, ended)
+	}
+}
+
+// The reserve the trial's release finds: #105's spread had put superci-8cpu's pool on m8azn.3xlarge and m8a.2xlarge, and the release
+// leaves m8a.2xlarge alone. The m8azn.3xlarge sleepers are of a type the set no longer launches and drain as stale; the m8a.2xlarge
+// sleepers are of a type it still launches, on its template version and image, and are current: never ended for the release, and
+// drawn before the old ones. The set is the shipped one (deploy/override.json), so a later change to its types changes this test.
+func TestTheTrialsReleaseDrainsTheOldTypeAndKeepsTheCurrentTypesSleepers(t *testing.T) {
+	now := ageT0.Add(30 * time.Hour)
+	shipped := shippedConfig(t)
+	spec := shipped.Sets()[slices.IndexFunc(shipped.Sets(), func(s SetSpec) bool { return s.Name == "superci-8cpu" })]
+	if !slices.Equal(spec.Types, []string{"m8a.2xlarge"}) || len(spec.HibernatedTypes) != 0 {
+		t.Fatalf("the shipped superci-8cpu types %v hibernated_types %v, want m8a.2xlarge alone and no hibernated_types", spec.Types, spec.HibernatedTypes)
+	}
+	sf := hibFleet(t, &zones{})
+	sf.spec = spec
+	delete(sf.regions["us-east-1"].hib, "m8azn.3xlarge") // the next start makes a template for the set's types only (hib.go)
+	sf.fleet.regions[0].image = "ami-pinned"
+	var listed []*Machine
+	for i := range 120 {
+		m := asleepAged(fmt.Sprintf("i-0mix%03d", i), now, 2*time.Hour)
+		m.Set, m.Image = "superci-8cpu", "ami-pinned"
+		if i%2 == 0 {
+			m.Type, m.Template = "m8azn.3xlarge", "3" // the old spread's: no version to compare any more
+		} else {
+			m.Type, m.Template = "m8a.2xlarge", "2" // the template version the set launches now (hibFleet's)
+		}
+		listed = append(listed, m)
+	}
+	st := NewDispatchSet(sf.spec, sf, []string{sleepsAt}, now.Add(-time.Hour))
+	st.Seen(sleepsAt, listed, now, now)
+	for _, l := range listed {
+		m := st.machine(l.ID)
+		want := hibFresh
+		if l.Type == "m8azn.3xlarge" {
+			want = hibStale
+		}
+		if got := st.sleptTooLong(m, now); got != want || (want == hibFresh) != (st.staleRelease(m) == "") {
+			t.Fatalf("%s (%s): state %v, staleRelease %q, want state %v", l.ID, l.Type, got, st.staleRelease(m), want)
+		}
+	}
+	old, cur := st.machine("i-0mix000"), st.machine("i-0mix001")
+	if drawOrder(hibCand{cur, hibFresh, st.typeRank(cur.Type)}, hibCand{old, hibStale, st.typeRank(old.Type)}) >= 0 {
+		t.Fatal("a sleeper of the current type is not drawn before one of the type that left")
+	}
+	for tick := range 5 {
+		st.mu.Lock()
+		st.expireAsleep(now.Add(time.Duration(tick) * time.Minute))
+		st.mu.Unlock()
+	}
+	ended := map[string]int{}
+	for _, l := range listed {
+		if phaseOf(st, l.ID) == mEnding {
+			ended[l.Type]++
+		}
+	}
+	if ended["m8a.2xlarge"] != 0 || ended["m8azn.3xlarge"] == 0 || ended["m8azn.3xlarge"] > hibProbe {
+		t.Fatalf("five ticks ended %v, want only m8azn.3xlarge sleepers, at most the probe's %d until the refill is seen, and no m8a.2xlarge", ended, hibProbe)
+	}
+}

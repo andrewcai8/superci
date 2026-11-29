@@ -91,10 +91,26 @@ elif svc == "ec2" and cmd == "describe-launch-templates" and opt("--output") == 
     # templates.sh's world: $FAKE_AWS/templates-<region>.json is {"templates": [{"id", "name", "tags": {k: v}, "default", "latest",
     # "versions": {"<n>": "<image id>" or {"image", "hibernation", "encrypted"}}}], "asg": {"template": id, "version": "$Default"|"$Latest"|"<n>"}, "images": {id:
     # {"OwnerId", "State", "DeprecationTime"}}}; with no file, no templates, no group and every image ours and available.
+    # --launch-template-ids <id> reads one template again (retire's re-read); $FAKE_AWS/reread-rename, when it exists, makes that read answer another name,
+    # as a template renamed between the listing and the delete would.
     w = world()
-    print(json.dumps({"LaunchTemplates": [{"LaunchTemplateId": t["id"], "LaunchTemplateName": t["name"], "DefaultVersionNumber": t["default"],
+    ids = args[args.index("--launch-template-ids") + 1:] if "--launch-template-ids" in args else None
+    ids = ids[:next((i for i, a in enumerate(ids) if a.startswith("--")), len(ids))] if ids is not None else None
+    rename = os.path.isfile(os.path.join(root, "reread-rename")) and ids is not None
+    print(json.dumps({"LaunchTemplates": [{"LaunchTemplateId": t["id"], "LaunchTemplateName": t["name"] + ("-renamed" if rename else ""), "DefaultVersionNumber": t["default"],
                                            "LatestVersionNumber": t["latest"], "Tags": [{"Key": k, "Value": v} for k, v in t["tags"].items()]}
-                                          for t in w.get("templates", [])]}))
+                                          for t in w.get("templates", []) if ids is None or t["id"] in ids]}))
+elif svc == "ec2" and cmd == "delete-launch-template":
+    # Deletes the template from the world file (the call is in calls.log either way); $FAKE_AWS/fail-delete makes it fail, as a refused permission would.
+    region = opt("--region", "us-east-1")
+    f = os.path.join(root, "templates-" + region + ".json")
+    w = world()
+    if os.path.exists(os.path.join(root, "fail-delete")) or not any(t["id"] == opt("--launch-template-id") for t in w.get("templates", [])):
+        sys.stderr.write("An error occurred (UnauthorizedOperation or InvalidLaunchTemplateId.NotFound) when calling the DeleteLaunchTemplate operation\n")
+        sys.exit(254)
+    w["templates"] = [t for t in w["templates"] if t["id"] != opt("--launch-template-id")]
+    json.dump(w, open(f, "w"))
+    print(json.dumps({"LaunchTemplate": {"LaunchTemplateId": opt("--launch-template-id")}}))
 elif svc == "ec2" and cmd == "describe-launch-template-versions" and opt("--output") == "json":
     w = world()
     t = next(t for t in w["templates"] if t["id"] == opt("--launch-template-id"))

@@ -19,7 +19,9 @@ func TestTheBuiltInConfigHasEverySize(t *testing.T) {
 		s, ok := c.Sizes[label]
 		// Two types at least, so a size outlives one type's spot running out. superci-8cpu has exactly two: r8a.2xlarge
 		// runs 12 to 20% slower and took jobs ahead of m8a.2xlarge, whose spot gave 609 launches on Nov 26-27.
-		if !ok || len(s.Types) < 2 {
+		// superci-8cpu is one type while its instance-type trial runs: it has no second type to fall to when EC2 has no
+		// capacity of the trial's, which is part of what the trial measures (typetrial.py).
+		if !ok || len(s.Types) < 2 && label != "superci-8cpu" {
 			t.Fatalf("%s: %+v, want 2 or more types", label, s)
 		}
 		if _, ok := c.Pools[label]; !ok {

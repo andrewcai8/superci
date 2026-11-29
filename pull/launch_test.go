@@ -86,6 +86,15 @@ func launchSet(t *testing.T, label string, regions ...map[string]int) *SetFleet 
 	return launchMix(t, label, nil, regions...)
 }
 
+// twoTypes8cpu gives superci-8cpu the two types the tests of the launch order, the on-demand ask and the hibernated pool were
+// written against (m8azn.3xlarge, then m8a.2xlarge). The shipped superci-8cpu is one type while its instance-type trial runs
+// (TestTheShippedSuperci8cpuIsTheInstanceTypeTrial), and a test of the mechanism over two types must not move with it.
+func twoTypes8cpu(spec *SetSpec) {
+	if spec.Name == "superci-8cpu" {
+		spec.Types = []string{"m8azn.3xlarge", "m8a.2xlarge"}
+	}
+}
+
 // launchMix is launchSet with the set's spec changed by mix first (nil: as built in).
 func launchMix(t *testing.T, label string, mix func(*SetSpec), regions ...map[string]int) *SetFleet {
 	t.Helper()
@@ -95,6 +104,7 @@ func launchMix(t *testing.T, label string, mix func(*SetSpec), regions ...map[st
 	}
 	i := slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == label })
 	spec := c.Sets()[i]
+	twoTypes8cpu(&spec)
 	if mix != nil {
 		mix(&spec)
 	}
@@ -185,19 +195,23 @@ func TestSuperci8cpuAsksM8aznSpotThenM8aSpotAndNeverM8aznOnDemand(t *testing.T) 
 	}
 }
 
-// The shipped superci-8cpu, as the listener loads it (deploy/override.json over config.json): unit-tests' types, m8azn
-// first (0.75x Blacksmith's test time against m8a's 1.03x), asked on demand first, a dispatch size, and a pool cap that
-// holds the warm-first pool v5 sized at 242 for the Nov 26 peak. The built-in config says the same.
-func TestTheShippedSuperci8cpuIsTheUnitTestsMix(t *testing.T) {
+// The shipped superci-8cpu, as the listener loads it (deploy/override.json over config.json): m8a.2xlarge alone, on demand, a
+// dispatch size, and a pool cap that holds the warm-first pool v5 sized at 242 for the Nov 26 peak. The built-in config says
+// the same. It is one type, not the unit-tests mix of m8azn.3xlarge (12 vCPU, $1.24 an hour) then m8a.2xlarge, for the 8 vCPU
+// instance-type trial (typetrial.py): boot and job time are the floor of a single-use machine, so $/job follows the hourly
+// price, and a second type would put a share of the legs on one that is not the one measured. Its hibernated pool is that
+// one type too (no hibernated_types), so the reserve is m8a.2xlarge's. The mix returns, or the trial type stays, by the
+// trial's verdict.
+func TestTheShippedSuperci8cpuIsTheInstanceTypeTrial(t *testing.T) {
 	builtin, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := shippedConfig(t)
 	s := c.Sizes["superci-8cpu"]
-	if want := []string{"m8azn.3xlarge", "m8a.2xlarge"}; !slices.Equal(s.Types, want) || !s.OnDemand || s.SpotFirst != 0 || s.OnDemandFirst != 0 || !s.Dispatch {
-		t.Fatalf("superci-8cpu: types %v on_demand %v spot_first %d on_demand_first %d dispatch %v; want types %v, on_demand, dispatch",
-			s.Types, s.OnDemand, s.SpotFirst, s.OnDemandFirst, s.Dispatch, want)
+	if want := []string{"m8a.2xlarge"}; !slices.Equal(s.Types, want) || !s.OnDemand || s.SpotFirst != 0 || s.OnDemandFirst != 0 || !s.Dispatch || len(s.HibernatedTypes) != 0 {
+		t.Fatalf("superci-8cpu: types %v on_demand %v spot_first %d on_demand_first %d dispatch %v hibernated_types %v; want the trial type %v alone, on_demand, dispatch, no hibernated_types",
+			s.Types, s.OnDemand, s.SpotFirst, s.OnDemandFirst, s.Dispatch, s.HibernatedTypes, want)
 	}
 	for _, l := range []string{"superci-4cpu", "superci-8cpu"} {
 		if b, o := builtin.Sizes[l], c.Sizes[l]; b.OnDemand != o.OnDemand || b.Max != o.Max || !slices.Equal(b.Types, o.Types) {
@@ -224,8 +238,8 @@ func TestEverySizeThatLeadsWithM8aznAsksItFirst(t *testing.T) {
 			}
 		}
 	}
-	if seen < 2 {
-		t.Fatalf("only %d sizes lead with m8azn: superci-4cpu and superci-8cpu do", seen)
+	if seen < 1 {
+		t.Fatalf("only %d sizes lead with m8azn: superci-4cpu does (superci-8cpu leaves it for the instance-type trial)", seen)
 	}
 }
 

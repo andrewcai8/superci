@@ -144,7 +144,7 @@ def H(name, pin, **kw):
     """A hibernated pool's template: one version on the pin, hibernation configured and an encrypted root (the data hib.go makes)."""
     return {"id": "lt-" + name, "name": name, "tags": tags(("superci-pull-deployment", "superci-pull"), ("superci-pull-mode", "dispatch")),
             "default": 1, "latest": 1, "versions": {"1": dict({"image": pin}, **kw)}}
-HIBS = {"superci-4cpu": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge"], "superci-8cpu": ["m8azn.3xlarge", "m8a.2xlarge"]}
+HIBS = {"superci-4cpu": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge"], "superci-8cpu": ["m8a.2xlarge"]}
 def hibs():
     """The hibernated pool's templates of deploy/override.json, as the listener makes them in each region (the live set)."""
     for r, pin in (("us-east-1", p1), ("us-east-2", p2)):
@@ -244,7 +244,7 @@ check $? "(the checked-in override keeps a hibernated pool for superci-4cpu and 
 W clean; W 'hibs()'
 ok "templates.sh passes the hibernated pool's templates of a size with hibernated above 0, every type of it, in both regions" TC
 out=$(TC 2>&1)
-grep -qF "ok    us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): image $P1" <<< "$out" && grep -qF "ok    us-east-2 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Latest): image $P2" <<< "$out" &&
+grep -qF "ok    us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): image $P1" <<< "$out" && grep -qF "ok    us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Latest): image $P2" <<< "$out" &&
   grep -qF "ok    us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): hibernation configured, root encrypted" <<< "$out" && ! grep -qF "retired" <<< "$out"
 check $? "and says which image, hibernation and encryption each version was read with, and that none is retired"
 ok "(--pre-upload leaves them to the listener this release starts, as it leaves the dispatch templates)" TC --pre-upload
@@ -268,19 +268,22 @@ W clean; W 'hibs()'
 : > "$FAKE_AWS/calls.log"
 out=$(TC --commit "$OFF" 2>&1); rc=$?
 [ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge, default v1, latest v1) is retired: its size superci-4cpu keeps no hibernated pool (hibernated 0 or not a dispatch size); delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-4cpu-hib-m8azn.xlarge" <<< "$out" &&
-  grep -qF "FAIL  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge " <<< "$out" && ! grep -q "FAIL  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): image $P1" <<< "$out"
+  grep -qF "FAIL  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge " <<< "$out" && ! grep -q "FAIL  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out"
 check $? "templates.sh --commit retires the hibernated templates of a size whose hibernated is 0, with the delete line, and only those"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 ok "(the checkout's own override is still on, so the same templates pass without --commit)" TC
 ! grep -q 'delete-launch-template' "$FAKE_AWS/calls.log"; check $? "and deleted nothing"
 ok "a retired hibernated template is not checked before an upload either" TC --pre-upload --commit "$OFF"
-GONE_T=$(ovcommit 'o["sizes"]["superci-8cpu"]["types"] = ["m8azn.3xlarge"]')
-out=$(TC --commit "$GONE_T" 2>&1); rc=$?
-[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge, default v1, latest v1) is retired: m8a.2xlarge is not one of the types of its size superci-8cpu; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-8cpu-hib-m8a.2xlarge" <<< "$out" &&
-  [ "$(grep -c '^FAIL' <<< "$out")" = 2 ] && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): image $P1" <<< "$out"
+# A type that left its size (superci-8cpu's m8azn.3xlarge, for its instance-type trial): the template the old release made stays in EC2, and is
+# retired, with its delete line, in both regions; the type that stays passes. The listener never deletes it, and no check here does.
+W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-8cpu-hib-m8azn.3xlarge", "'$P1'")); w["us-east-2"]["templates"].append(H("superci-pull-superci-8cpu-hib-m8azn.3xlarge", "'$P2'"))'
+out=$(TC 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-8cpu-hib-m8azn.3xlarge (lt-superci-pull-superci-8cpu-hib-m8azn.3xlarge, default v1, latest v1) is retired: m8azn.3xlarge is not one of the types of its size superci-8cpu; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-8cpu-hib-m8azn.3xlarge" <<< "$out" &&
+  [ "$(grep -c '^FAIL' <<< "$out")" = 2 ] && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out"
 check $? "templates.sh retires a hibernated template of a type that left its size (2 regions, and the delete line), and passes the type that stays"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+W clean; W 'hibs()'
 # Not a dispatch size's: a hib-named template of a size that is not a dispatch size, or one no size names.
 NOD=$(ovcommit 'o["sizes"]["superci-8cpu"]["dispatch"] = False; o["sizes"]["superci-8cpu"]["hibernated"] = 0')
-refuses "templates.sh retires a hibernated template of a size that is not a dispatch size" "superci-pull-superci-8cpu-hib-m8azn.3xlarge (lt-superci-pull-superci-8cpu-hib-m8azn.3xlarge, default v1, latest v1) is retired" TC --commit "$NOD"
+refuses "templates.sh retires a hibernated template of a size that is not a dispatch size" "superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge, default v1, latest v1) is retired" TC --commit "$NOD"
 W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-96cpu-hib-m8a.xlarge", "'$P1'")); w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-", "'$P1'"))'
 out=$(TC 2>&1); rc=$?
 [ $rc != 0 ] && grep -qF "superci-pull-superci-96cpu-hib-m8a.xlarge (lt-superci-pull-superci-96cpu-hib-m8a.xlarge, default v1, latest v1) is retired: no size of config.json" <<< "$out" &&
@@ -315,11 +318,93 @@ hrule "a hibernated template whose \$Latest is not configured to hibernate" \
   't = T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge"); t["versions"]["2"] = {"image": "'$P1'", "hibernation": False}; t["latest"] = 2' \
   "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v2 (\$Latest): HibernationOptions.Configured is not true"
 hrule "a hibernated template whose root is not encrypted" \
-  'T("us-east-2", "superci-pull-superci-8cpu-hib-m8azn.3xlarge")["versions"]["1"]["encrypted"] = False' \
-  "us-east-2 superci-pull-superci-8cpu-hib-m8azn.3xlarge v1 (\$Default): its root is not encrypted"
+  'T("us-east-2", "superci-pull-superci-8cpu-hib-m8a.2xlarge")["versions"]["1"]["encrypted"] = False' \
+  "us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): its root is not encrypted"
 # A set's own template carries no hibernation, and is not asked to.
 W clean; W 'hibs()'
 ok "(a size's own dispatch template needs no hibernation: superci-2cpu has none)" TC
+W clean
+
+# The release retires what a type change leaves behind (templates.sh retire, run by release.sh after the restart and before verify). The world is
+# the checked-in config's own (superci-8cpu on m8a.2xlarge alone) plus the template the old release made for m8azn.3xlarge in each region.
+RT() { "$D/templates.sh" retire "$@"; }
+OLDM='[w[r]["templates"].append(H("superci-pull-superci-8cpu-hib-m8azn.3xlarge", pin)) for r, pin in (("us-east-1", p1), ("us-east-2", p2))]'
+D8='[w[r]["templates"].append(lt("superci-pull-superci-8cpu", pin, ("superci-pull-deployment", "superci-pull"))) for r, pin in (("us-east-1", p1), ("us-east-2", p2))]'
+inworld() { # region, template name: whether the fake EC2 holds a template of that name
+  python3 -I -c 'import json,sys; sys.exit(0 if any(t["name"] == sys.argv[3] for t in json.load(open(sys.argv[1] + "/templates-" + sys.argv[2] + ".json"))["templates"]) else 1)' "$FAKE_AWS" "$1" "$2"; }
+deletes() { grep -c 'ec2 delete-launch-template' "$FAKE_AWS/calls.log"; }
+OLDN=superci-pull-superci-8cpu-hib-m8azn.3xlarge
+W clean; W 'hibs()'; W "$OLDM"; W "$D8"
+: > "$FAKE_AWS/calls.log"
+out=$(RT --commit "$C" --dry-run 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "would delete  us-east-1 $OLDN (lt-$OLDN): m8azn.3xlarge is not one of the types of its size superci-8cpu" <<< "$out" && grep -qF "would delete  us-east-2 $OLDN (lt-$OLDN)" <<< "$out" &&
+  [ "$(grep -c '^would delete' <<< "$out")" = 2 ] && ! grep -q '^refused' <<< "$out" && [ "$(deletes)" = 0 ] && inworld us-east-1 $OLDN && inworld us-east-2 $OLDN
+check $? "templates.sh retire --dry-run says it would delete the retired m8azn.3xlarge template in both regions, and deletes nothing"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+: > "$FAKE_AWS/calls.log"
+out=$(RT --commit "$C" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "deleted  us-east-1 $OLDN (lt-$OLDN)" <<< "$out" && grep -qF "deleted  us-east-2 $OLDN (lt-$OLDN)" <<< "$out" && [ "$(deletes)" = 2 ] &&
+  grep -qF "ec2 delete-launch-template --region us-east-1 --launch-template-id lt-$OLDN" "$FAKE_AWS/calls.log" && grep -qF "ec2 delete-launch-template --region us-east-2 --launch-template-id lt-$OLDN" "$FAKE_AWS/calls.log" &&
+  ! inworld us-east-1 $OLDN && ! inworld us-east-2 $OLDN && grep -qF "retire: 2 deleted, 0 refused" <<< "$out" &&
+  [ -z "$(grep 'ec2 delete-launch-template' "$FAKE_AWS/calls.log" | grep -v "lt-$OLDN")" ] && inworld us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge && inworld us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge
+check $? "templates.sh retire deletes a retired template, superci-8cpu's hib-m8azn.3xlarge after the type change, in both regions, and logs each delete; every delete names it, and the current type's hib-m8a.2xlarge (with the shipped override: no hibernated_types) stays"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+live=0
+for r in us-east-1 us-east-2; do
+  for n in superci-pull-superci-8cpu-hib-m8a.2xlarge superci-pull-superci-8cpu superci-pull-superci-4cpu-hib-m8azn.xlarge superci-pull-superci-4cpu-hib-r8a.xlarge superci-pull-superci-2cpu; do
+    inworld $r $n || { live=1; echo "      $r $n is gone"; }
+  done
+done
+inworld us-east-1 superci-pull-identity-us-east-1a && inworld us-east-1 superci-pull-listener || live=1
+check $live "and touched no live template: the set's current hib-m8a.2xlarge and its running template, another set's, the identity hosts' and the listener's"
+: > "$FAKE_AWS/calls.log"
+out=$(RT --commit "$C" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "retire: 0 deleted, 0 refused" <<< "$out" && [ "$(deletes)" = 0 ]
+check $? "and a second retire has nothing to delete"
+# What it refuses: outside the prefix, no set of the config, a type the set still launches (the pool turned off keeps its templates; --commit reads that commit's config).
+W clean; W 'hibs()'; W "$OLDM"; W "$D8"
+W 'w["us-east-1"]["templates"].append({"id": "lt-odd", "name": "odd-name", "tags": {"purpose": "superci-pull"}, "default": 1, "latest": 1, "versions": {"1": "ami-0178d4ab7f659a2cc"}}); w["us-east-1"]["templates"].append(H("superci-pull-superci-96cpu-hib-m8a.xlarge", "'$P1'")); w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-", "'$P1'")); w["us-east-1"]["templates"].append({"id": "lt-old96", "name": "superci-pull-superci-96cpu", "tags": {"purpose": "superci-pull"}, "default": 1, "latest": 1, "versions": {"1": "ami-0178d4ab7f659a2cc"}})'
+: > "$FAKE_AWS/calls.log"
+out=$(RT --commit "$OFF" 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(deletes)" = 2 ] && grep -qF "deleted  us-east-1 $OLDN" <<< "$out" && grep -qF "deleted  us-east-2 $OLDN" <<< "$out" &&
+  grep -qF "refused  us-east-1 odd-name (lt-odd): its name does not start with superci-pull-" <<< "$out" &&
+  grep -qF "refused  us-east-1 superci-pull-superci-96cpu-hib-m8a.xlarge (lt-superci-pull-superci-96cpu-hib-m8a.xlarge): its name is not superci-pull-<size>-hib-<type> of a size of this release's config" <<< "$out" &&
+  grep -qF "refused  us-east-1 superci-pull-superci-96cpu (lt-old96): its name is not superci-pull-<size>-hib-<type> of a size of this release's config" <<< "$out" &&
+  grep -qF "refused  us-east-1 superci-pull-superci-4cpu-hib- (lt-superci-pull-superci-4cpu-hib-): its name is not" <<< "$out" &&
+  grep -qF "refused  us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge (lt-superci-pull-superci-4cpu-hib-r8a.xlarge): r8a.xlarge is a type its size superci-4cpu still launches" <<< "$out" &&
+  grep -qF "refused  us-east-2 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge): m8azn.xlarge is a type its size superci-4cpu still launches" <<< "$out" &&
+  grep -qF "retire: 2 deleted, 10 refused" <<< "$out"
+check $? "templates.sh retire refuses a name outside superci-pull-, a name no set of the config owns, and a template of a type its set still launches (a pool turned off), and deletes only the old type's"; [ $rc = 0 ] || echo "$out" | tail -12 | sed 's/^/      /'
+refused_alive=0
+for n in odd-name superci-pull-superci-96cpu-hib-m8a.xlarge superci-pull-superci-96cpu superci-pull-superci-4cpu-hib- superci-pull-superci-4cpu-hib-r8a.xlarge superci-pull-superci-4cpu-hib-m8azn.xlarge superci-pull-superci-4cpu-hib-m8a.xlarge; do
+  inworld us-east-1 $n || { refused_alive=1; echo "      us-east-1 $n is gone"; }
+done
+check $refused_alive "and each refused template is still there"
+# The name is read again before the delete: a template that is not what was listed is refused.
+W clean; W 'hibs()'; W "$OLDM"
+: > "$FAKE_AWS/calls.log"; touch "$FAKE_AWS/reread-rename"
+out=$(RT --commit "$C" 2>&1); rc=$?; rm "$FAKE_AWS/reread-rename"
+[ $rc = 0 ] && [ "$(deletes)" = 0 ] && grep -qF "refused  us-east-1 $OLDN (lt-$OLDN): it is now $OLDN-renamed (lt-$OLDN), not what was listed" <<< "$out" && inworld us-east-1 $OLDN
+check $? "templates.sh retire reads each template's id and name again and refuses one that is not what was listed"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+# A delete EC2 refuses leaves the template, fails the step, and says the line to run by hand.
+: > "$FAKE_AWS/calls.log"; touch "$FAKE_AWS/fail-delete"
+out=$(RT --commit "$C" 2>&1); rc=$?; rm "$FAKE_AWS/fail-delete"
+[ $rc != 0 ] && grep -qF "FAIL  us-east-1 $OLDN (lt-$OLDN): delete-launch-template failed; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-$OLDN" <<< "$out" && inworld us-east-1 $OLDN
+check $? "and a delete that fails leaves the template, exits 1, and prints the line to run by hand"
+# retire judges by the released commit's own config and never by this checkout's: with no commit, one that cannot be read, or one from before the pin
+# it refuses before any delete (exit 1, a line naming why), though this checkout's config would have retired the template.
+python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); del c["image"]; json.dump(c, open(p, "w"), indent=2)' "$W/pull/config.json"
+git -C "$W" -c user.name=t -c user.email=t@t commit -q -am "no pin"; NOPIN=$(git -C "$W" rev-parse HEAD); git -C "$W" reset -q --hard "$C"
+norefuse=0
+for case in "no --commit|no --commit: retire deletes only by the released commit's own config.json and override.json, never this checkout's|" \
+            "an unreadable commit|0000000000000000000000000000000000000000 has no readable pull/config.json: retire will not judge by this checkout's|--commit 0000000000000000000000000000000000000000" \
+            "a commit from before the pin|$NOPIN is from before the pin (no image in its pull/config.json)|--commit $NOPIN"; do
+  IFS='|' read -r name want args <<< "$case"
+  : > "$FAKE_AWS/calls.log"
+  out=$(RT $args 2>&1); rc=$?
+  if [ $rc = 1 ] && [ "$(deletes)" = 0 ] && grep -qF "refusing: retire deletes nothing: $want" <<< "$out" && ! grep -q '^deleted\|^would delete' <<< "$out" && inworld us-east-1 $OLDN && inworld us-east-2 $OLDN; then echo "ok    templates.sh retire with $name refuses, exits 1, makes no delete call and leaves the template"
+  else echo "FAIL  templates.sh retire with $name refuses, exits 1, makes no delete call and leaves the template (rc $rc)"; echo "$out" | tail -4 | sed 's/^/      /'; failed=1; fi
+done
+usage_rc=0; "$D/templates.sh" retire --pre-upload > /dev/null 2>&1 || usage_rc=$?; dry_rc=0; "$D/templates.sh" check --dry-run > /dev/null 2>&1 || dry_rc=$?
+[ "$usage_rc" = 2 ] && [ "$dry_rc" = 2 ]; check $? "(--pre-upload is for check and --dry-run for retire: either on the other is a usage error)"
 W clean
 
 # The dispatch templates are the listener's to make: a release whose pin is new finds them on the old image, uploads, and
@@ -330,6 +415,20 @@ out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/r2" "$h
 [ $rc != 0 ] && [ -e "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json" ] && grep -qF "FAIL  launch templates (templates.sh)" <<< "$out" && ! grep -qF "refusing: a launch template" <<< "$out"
 check $? "release.sh uploads past a dispatch template that is not on the pin yet, and verify-release.sh after the restart fails on it"
 rm -rf "$T/r2"; W clean
+# A release of a type change: the old type's template is still in EC2. TEMPLATES_SKIP deletes nothing (verify then fails on it, as before); a release deletes it after the
+# restart and before verify, and verify passes.
+W 'hibs()'; W "$OLDM"; W "$D8"
+rm -rf "$T/r3"; cp -r "$R" "$T/r3"; rm -f "$T/r3/listener/bin/RELEASE.json"; : > "$FAKE_AWS/calls.log"
+out=$(env TEMPLATES_SKIP="emergency: test" TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/r3" "$here/testdata/ssh" 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "retire: skipped (TEMPLATES_SKIP)" <<< "$out" && [ "$(deletes)" = 0 ] && grep -qF "FAIL  launch templates (templates.sh)" <<< "$out" && grep -qF "$OLDN" <<< "$out" && inworld us-east-1 $OLDN
+check $? "release.sh under TEMPLATES_SKIP deletes no template, and verify-release.sh fails on the retired one, with its line to run by hand"
+rm -rf "$T/r3"; cp -r "$R" "$T/r3"; rm -f "$T/r3/listener/bin/RELEASE.json"; : > "$FAKE_AWS/calls.log"
+out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/r3" "$here/testdata/ssh" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "deleted  us-east-1 $OLDN (lt-$OLDN)" <<< "$out" && grep -qF "deleted  us-east-2 $OLDN (lt-$OLDN)" <<< "$out" && [ "$(deletes)" = 2 ] && ! inworld us-east-1 $OLDN && ! inworld us-east-2 $OLDN &&
+  inworld us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge && inworld us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge && inworld us-east-1 superci-pull-superci-8cpu &&
+  [ "$(grep -n 'deleted  us-east-1' <<< "$out" | head -1 | cut -d: -f1)" -lt "$(grep -n 'ok    launch templates' <<< "$out" | head -1 | cut -d: -f1)" ] && grep -qF "release verified: listener" <<< "$out"
+check $? "release.sh deletes the retired template after the restart and before verify, in both regions, and verify-release.sh passes"; [ $rc = 0 ] || echo "$out" | tail -12 | sed 's/^/      /'
+rm -rf "$T/r3"; W clean
 ok "release.sh releases the listener" env SSH="$here/testdata/ssh" "$D/release.sh" "$R" "$here/testdata/ssh"
 [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = passed ]
 check $? "and its RELEASE.json records that the parity check passed"
