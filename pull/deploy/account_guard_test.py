@@ -9,7 +9,26 @@ another account stops. The check is `require_ci_runners`: deploy/account-lib.sh 
      other aws call follows;
   2. the enumeration: every shell and Python file that calls AWS is an operator entry point that calls the function before its first
      other AWS call (ENTRIES), or a row of EXEMPT with its reason. A new script that calls AWS and is in neither fails here;
-  3. each entry point run under that fake: it exits non-zero and the fake's log holds the sts call only.
+  3. each entry point run under that fake: it exits non-zero and the fake's log holds the sts call only;
+  4. the structural rule (class Structure), which closes what the check cannot. The check proves the words a script will use
+     (`aws --profile ci-runners`), and the host's keys are, by design, the SOURCE of that profile (~/.aws/config: role_arn t3-ci-admin,
+     credential_source = Environment), so a bare `aws`, an SDK or any child that inherits AWS_* reaches production with no refusal.
+     It is closed by what an entry point may run, read from its text, and not by refusing the host's keys. The shell is read with a
+     small scanner that blanks comments, quoted text and heredoc bodies, so a remote command held in a string is not a local one:
+       (a) a shell entry point sets A only to `aws --profile ci-runners [--region R]`, before it calls the guard, and its code names
+           `aws` only followed by `--profile ci-runners`; a Python one names "aws" in an argv only as ["aws", "--profile", ...] (or
+           cost.py's exported credentials, ["aws", *args] with env=) and imports no SDK (boto3, botocore);
+       (b) a child that can read AWS credentials (go, crane, a binary built under $tmp/bin, python or python3, a repo script that is
+           not itself an entry point) runs under `without_aws_env <cmd>` (deploy/account-lib.sh, and timeline.without_aws_env() for
+           Python), which removes every AWS_* from that child's environment. A child that genuinely needs AWS gets only credentials
+           exported from the checked profile into its own environment (cost.py's aws_env: `configure export-credentials`), never the
+           host's. Today only cost.py's `aws` child needs that: it calls the CLI without --profile, so it holds the exported ones.
+     Two kinds of child keep the environment, each with its why in AUDITED_PY or INLINE_SUBPROCESS: gate.py and apptoken.py reach AWS
+     only as `aws --profile ci-runners` (through timeline.aws, or the guarded deploy/ssh.sh), and that profile's source IS the
+     environment, which tools/gate/stallrep.py's docstring says to leave in place; and templates.sh's inline Python, whose one
+     subprocess is `A + ...` with A = ["aws", "--profile", "ci-runners"]. canary.sh ships to the listener without account-lib.sh,
+     so it can run only those. What this does not see: a child named by a variable, a command in backticks, or a Python subprocess
+     whose argv is not a literal.
 
 Run: python3 -I pull/deploy/account_guard_test.py   (pull/account_guard_test.go runs it under `go test`)
 """
@@ -110,6 +129,22 @@ EXEMPT = {
     "cache/proof/run.sh": "a proof run on one pull-fleet machine, as the machine's role and then as keys it mints: it acts as the machine's role by design, so a ci-runners check would fight it",
     "parity/probe.sh": "prints `aws --version` as one fact of the job environment; no AWS call",
 }
+# Children that keep the host's environment because they reach AWS only as `aws --profile ci-runners`, whose source is that environment.
+AUDITED_PY = {
+    "gate.py": "a delegating tool (kind delegates): AWS only through timeline.aws, which is --profile ci-runners after the check",
+    "apptoken.py": "reads the GitHub token through deploy/ssh.sh, an entry point with its own check, whose profile needs the environment",
+}
+# Inline Python (a heredoc run with `exec python3 -I -`) that starts a subprocess, with the one call it may make: the checked words.
+INLINE_SUBPROCESS = {"deploy/templates.sh": "subprocess.run(A + "}
+# Libraries the entry points source: their code runs in an entry point's shell, so the same rule reads them.
+LIBS = ("deploy/ic-lib.sh", "deploy/release-lib.sh")
+A_WORDS = re.compile(r"""\s*A="aws --profile ci-runners(?: --region [a-z0-9-]+)?"\s*(?:#.*)?$""")
+CHILD = re.compile(r"(?<![\w./$-])(go|crane|python3?)(?![\w.(-])")  # a command word whose child can read credentials: Go, crane, Python
+REPO_SCRIPT = re.compile(r"""(?:^|[|;&(]|\$\()\s*(?:\w+=(?:\$\w+|[^\s$(])*\s+)*(without_aws_env\s+)?(?:bash\s+)?"?\$\{?here\}?/([\w./-]*?([\w-]+\.(?:sh|py)))"?(?=[\s)]|$)""")
+SPAWN = re.compile(r"\b(?:subprocess\.(?:run|Popen|check_output|check_call|call)|sh)\(")
+SPAWN_HEAD = re.compile(r"""\(\s*\[?\s*(?:["']([\w./-]+)["']|(sys\.executable))""")
+PY_CHILDREN = {"python", "python3", "go", "bash", "sh", "crane", "sys.executable"}
+SDK = re.compile(r"\b(?:boto3|botocore)\b")
 # `get-caller-identity` appears only here: the check itself, a read of the caller's ARN, and the listener's own probe.
 IDENTITY_READS = {
     "deploy/account-lib.sh": "the shell's check",
@@ -202,6 +237,172 @@ def canaryd_problem(path):
     if guard < 0 or call < 0 or guard > call:
         return "status --s3 does not call require_ci_runners before it reads S3"
     return None
+
+
+def shell_code(src):
+    """(code, heredocs): src with comments, quoted text and heredoc bodies blanked and columns and lines kept, so what is left is what
+    runs here: a command in a double-quoted `$( )` shows, a remote command held in a string does not. Raises on an unbalanced quote."""
+    out, docs, pending = [], [], []
+    for l in src.split("\n"):
+        if pending:
+            if l.strip() == pending[0][0]:
+                docs.append("\n".join(pending.pop(0)[1]))
+            else:
+                pending[0][1].append(l)
+            out.append("")
+            continue
+        out.append(l)
+        pending += [[m.group(1) or m.group(2) or m.group(3), []] for m in re.finditer(r"""<<-?\s*(?:'(\w+)'|"(\w+)"|(\w+))""", l)]
+    text, res, stack, i = "\n".join(out), [], ["cmd"], 0
+    while i < len(text):
+        c, mode = text[i], stack[-1]
+        blank = "\n" if c == "\n" else " "
+        if mode == "sq":
+            if c == "'":
+                stack.pop()
+            res.append(blank)
+        elif mode == "dq":
+            if c == "\\":
+                res.append("  " if text[i + 1:i + 2] != "\n" else " \n")
+                i += 1
+            elif c == '"':
+                stack.pop()
+                res.append(" ")
+            elif c == "$" and text[i + 1:i + 2] == "(":
+                stack.append("sub")
+                res.append("$(")
+                i += 1
+            else:
+                res.append(blank)
+        else:
+            if c == "\\":
+                res.append("  " if text[i + 1:i + 2] != "\n" else " \n")
+                i += 1
+            elif c in "'\"":
+                stack.append("sq" if c == "'" else "dq")
+                res.append(" ")
+            elif c == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+                j = text.find("\n", i)
+                j = len(text) if j < 0 else j
+                res.append(" " * (j - i))
+                i = j - 1
+            elif c == "$" and text[i + 1:i + 2] == "(":
+                stack.append("sub")
+                res.append("$(")
+                i += 1
+            elif c == "(" and mode == "sub":
+                stack.append("sub")
+                res.append(c)
+            elif c == ")" and mode == "sub":
+                stack.pop()
+                res.append(c)
+            else:
+                res.append(c)
+        i += 1
+    if stack != ["cmd"]:
+        raise ValueError(f"unbalanced quote or $( ) (open: {stack[1:]})")
+    return "".join(res), docs
+
+
+def wrapped_ahead(prefix):
+    """Whether the command whose words begin after `prefix` (the text of its line before it) runs under without_aws_env."""
+    words = re.split(r"[|;&({`]", prefix)[-1].split()
+    while words and (re.match(r"\w+=", words[0]) or words[0] in ("if", "elif", "while", "until", "then", "do", "else", "!", "time")):
+        words.pop(0)
+    return bool(words) and words[0] == "without_aws_env"
+
+
+def shell_structure_problems(path, rel, kind):
+    """The structural rule (a) and (b) for a shell file: a list of what breaks it, each as `line N: why`."""
+    bad = []
+    raw = read(path).split("\n")
+    try:
+        code, _ = shell_code("\n".join(raw))
+    except ValueError as e:
+        return [f"cannot read it: {e}"]
+    code = code.split("\n")
+    live = [(i, l) for i, l in enumerate(raw) if not l.lstrip().startswith("#")]
+    # (a) the words: A is set only to the checked words, before the guard; `aws` is named only with them; no SDK.
+    guard = next((i for i, l in live if l.startswith("require_ci_runners")), None)
+    sets = [i for i, _ in live if re.match(r"\s*A=", code[i])]
+    for i in sets:
+        if not A_WORDS.match(raw[i]):
+            bad.append(f"line {i + 1}: A is set to {raw[i].strip()[:70]}, not `aws --profile ci-runners`")
+    if kind == "shell" and rel not in LIBS and guard is not None and not any(i < guard for i in sets):
+        bad.append("A is not set to the checked words before require_ci_runners, which then checks plain `aws`")
+    for i, l in live:
+        for m in re.finditer(r"(?<![\w./@$:-])aws(?![\w./:-])", code[i]):
+            if not raw[i][m.end():].startswith(" --profile ci-runners"):
+                bad.append(f"line {i + 1}: a bare aws, which reads the environment's credentials: {l.strip()[:70]}")
+        for m in re.finditer(r"""["']aws["']""", l):
+            if not re.match(r"""\s*,\s*["']--profile["']\s*,\s*["']ci-runners["']""", l[m.end():]):
+                bad.append(f"line {i + 1}: an inline program names aws outside the checked words: {l.strip()[:70]}")
+        if re.search(r"\{\w+:?[-=]aws\}", l):
+            bad.append(f"line {i + 1}: a default of plain aws, which reads the environment's credentials: {l.strip()[:70]}")
+        if SDK.search(l):
+            bad.append(f"line {i + 1}: an SDK reads the environment's credentials: {l.strip()[:70]}")
+        for m in re.finditer(r"subprocess\.(\w+)(\()?(.{0,12})", l):
+            name, call, after = m.groups()
+            if name in ("PIPE", "DEVNULL"):
+                continue
+            if not (name == "run" and call and l[m.start():].startswith(INLINE_SUBPROCESS.get(rel, "\0"))):
+                bad.append(f"line {i + 1}: an inline program starts a subprocess other than the checked words: {l.strip()[:70]}")
+        if re.search(r"\bos\.(?:system|popen|exec\w*|spawn\w*)\(", l):
+            bad.append(f"line {i + 1}: an inline program starts a process: {l.strip()[:70]}")
+    # (b) a child that can read credentials runs under without_aws_env (a function whose body does is a wrapper, and calls of it are fine).
+    wrappers = {m.group(1) for i, l in live for m in [re.match(r"\s*(\w+)\(\)\s*\{.*\bwithout_aws_env\b", l)] if m}
+    for i, l in live:
+        if "$tmp/bin" in l and "without_aws_env" not in l:
+            bad.append(f"line {i + 1}: a binary built here runs with the environment's credentials: {l.strip()[:70]}")
+        for m in CHILD.finditer(code[i]):
+            if m.group(1) in wrappers or wrapped_ahead(code[i][:m.start()]):
+                continue
+            rest = raw[i][m.end():]
+            if kind == "shell-py" or rel in INLINE_SUBPROCESS:
+                if any(f in AUDITED_PY for f in re.findall(r"[\w-]+\.py", rest)):
+                    continue
+                if "timeline.require_ci_runners(" in rest:  # the guard itself, which needs the profile's source
+                    continue
+                if rel in INLINE_SUBPROCESS and re.search(r"\bexec\s+python3 -I -\s", l) and "<<" in l:
+                    continue
+            bad.append(f"line {i + 1}: a child with the environment's credentials, not under without_aws_env: {l.strip()[:80]}")
+        for m in REPO_SCRIPT.finditer(l):
+            if m.group(1) or m.group(3) in {os.path.basename(e) for e in ENTRIES}:
+                continue
+            bad.append(f"line {i + 1}: a script that is not an entry point runs with the environment's credentials: {l.strip()[:80]}")
+    return bad
+
+
+def py_structure_problems(path, kind):
+    """The structural rule for a Python file: (a) each "aws" argv is the checked profile's (or cost.py's exported env), no SDK;
+    (b) a child that can read credentials gets timeline.without_aws_env(). canaryd's other paths run on the listener under its role."""
+    bad = []
+    lines = [(i, l) for i, l in code_lines(path) if not l.lstrip().startswith("def ")]
+    for i, l in lines:
+        if SDK.search(l):
+            bad.append(f"line {i + 1}: an SDK reads the environment's credentials: {l.strip()[:70]}")
+        for m in re.finditer(r"""["']aws["']""", l):
+            after = l[m.end():]
+            if not (re.match(r"""\s*,\s*["']--profile["']""", after) or (re.match(r"\s*,\s*\*args", after) and "env=" in l)):
+                bad.append(f"line {i + 1}: aws is run outside the checked --profile (or exported env=): {l.strip()[:70]}")
+        if kind == "canaryd":
+            continue
+        for m in SPAWN.finditer(l):
+            window = " ".join(x for _, x in lines if i <= _ <= i + 3)
+            head = SPAWN_HEAD.search(window[window.index(m.group(0)):])
+            name = head and (head.group(1) or head.group(2))
+            if name in PY_CHILDREN and "without_aws_env(" not in window:
+                bad.append(f"line {i + 1}: a child with the environment's credentials, not given timeline.without_aws_env(): {l.strip()[:70]}")
+    return bad
+
+
+def structure_problems(rel, path=None):
+    """What breaks the rule in rel (a path under pull/), read from path when it is a copy."""
+    kind = ENTRIES[rel][0] if rel in ENTRIES else "shell"
+    path = path or os.path.join(PULL, rel)
+    if rel.endswith(".py"):
+        return py_structure_problems(path, kind)
+    return shell_structure_problems(path, rel, kind)
 
 
 class World:
@@ -418,6 +619,75 @@ class EachEntryPointUnderForeignKeys(unittest.TestCase):
             for args in [argv] + EXTRA_RUNS.get(rel, []):
                 with self.subTest(entry=rel, args=args[:2]):
                     self.run_entry(rel, args)
+
+
+class Structure(unittest.TestCase):
+    """The structural rule of the docstring (4): what an entry point may run, so the host's keys, which are the source of the ci-runners
+    profile, reach only `aws --profile ci-runners` and never a bare aws, an SDK or a child that inherits them."""
+
+    maxDiff = None
+
+    def test_no_entry_point_or_library_runs_aws_outside_the_checked_words_or_a_child_with_the_hosts_keys(self):
+        bad = {p: structure_problems(p) for p in sorted(set(ENTRIES) | set(LIBS)) if structure_problems(p)}
+        self.assertEqual(bad, {})
+
+    def test_the_shell_helper_and_its_python_twin_remove_every_aws_variable_and_keep_the_rest(self):
+        w = World(self, CI_RUNNERS)
+        w.env.update(AWS_SESSION_TOKEN="tok", AWS_DEFAULT_REGION="us-east-1", KEEP="yes")
+        rc, out = w.run(["bash", "-c", f'. "{LIB}"; without_aws_env env | sort'])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("AWS_", out)
+        self.assertIn("KEEP=yes", out)
+        rc, out = w.run(["bash", "-c", f'. "{LIB}"; without_aws_env true; echo "A=${{AWS_ACCESS_KEY_ID:+kept}}"'])
+        self.assertIn("A=kept", out, "the helper changes the child's environment, not the caller's")
+        self.assertEqual(T.without_aws_env({"AWS_ACCESS_KEY_ID": "k", "AWS_PROFILE": "p", "KEEP": "1", "PATH": "/x"}), {"KEEP": "1", "PATH": "/x"})
+        with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "s", "KEEP": "2"}):
+            self.assertNotIn("AWS_SECRET_ACCESS_KEY", T.without_aws_env())
+            self.assertEqual(T.without_aws_env()["KEEP"], "2")
+
+    def plant(self, rel, extra, replace=None):
+        """The entry point's text with `extra` appended (or one line replaced), written to a temporary file; its problems."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", d]))
+        text = read(os.path.join(PULL, rel))
+        if replace:
+            self.assertIn(replace[0], text, "the planted line's anchor is gone")
+            text = text.replace(*replace, 1)
+        out = os.path.join(d, os.path.basename(rel))
+        with open(out, "w") as fh:
+            fh.write(text + extra)
+        return structure_problems(rel, out)
+
+    def test_a_planted_bare_aws_is_failed_in_each_shape(self):
+        self.assertEqual(self.plant("deploy/down.sh", ""), [], "the copy without the plant is clean")
+        for extra in ("\naws s3 ls\n", "\nx=$(aws s3 ls)\n", "\nA=aws\n", '\n$A ec2 ls | aws s3 ls\n', '\neval "${A:-aws} s3 ls"\n'):
+            with self.subTest(extra=extra.strip()):
+                self.assertNotEqual(self.plant("deploy/down.sh", extra), [], extra)
+        self.assertNotEqual(self.plant("deploy/down.sh", "", ('A="aws --profile ci-runners"', "A=aws")), [], "the canary-iam.sh shape: A is plain aws")
+        self.assertNotEqual(py_structure_problems(self.py_plant('subprocess.run(["aws", "s3", "ls"])\n'), "py"), [])
+        self.assertNotEqual(py_structure_problems(self.py_plant("import boto3\n"), "py"), [])
+
+    def py_plant(self, extra):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", d]))
+        out = os.path.join(d, "tool.py")
+        with open(out, "w") as fh:
+            fh.write("import subprocess\n" + extra)
+        return out
+
+    def test_a_planted_child_that_inherits_the_environment_is_failed_and_the_wrapped_one_is_not(self):
+        for extra in ("\npython3 -I child.py\n", "\nout=$(go test ./...)\n", "\necho x | python3 -I -c 'print(1)'\n", '\n"$tmp/bin/tool" run\n',
+                      '\n"$here/other.sh" x\n', "\nenv GOFLAGS= go build\n", "\nexec python3 -I - <<'PY'\nprint(1)\nPY\n"):
+            with self.subTest(extra=extra.strip()[:30]):
+                self.assertNotEqual(self.plant("deploy/down.sh", extra), [], extra)
+        for extra in ("\nwithout_aws_env python3 -I child.py\n", "\nout=$(without_aws_env go test ./...)\n", "\necho x | without_aws_env python3 -I -c 'print(1)'\n",
+                      "\nf() { without_aws_env env GOFLAGS= go \"$@\"; }\nf build\n", "\necho 'python3 and go in a string, and a # comment: aws s3 ls'\n# python3 aws\n"):
+            with self.subTest(extra=extra.strip()[:30]):
+                self.assertEqual(self.plant("deploy/down.sh", extra), [], extra)
+        bad = self.py_plant('subprocess.run(["python3", "-I", "x.py"])\n')
+        self.assertNotEqual(py_structure_problems(bad, "py"), [])
+        ok = self.py_plant('subprocess.run(["python3", "-I", "x.py"], env=T.without_aws_env())\n')
+        self.assertEqual(py_structure_problems(ok, "py"), [])
 
 
 if __name__ == "__main__":

@@ -164,7 +164,7 @@ for size in 2cpu 4cpu 8cpu 16cpu 32cpu; do starved "$size"; none "$size"; perset
 # at 80% and 100% that published to the alarms' topic: they are deleted here (one already gone answers NotFoundException, which
 # is what the rerun wants), before the topic below is.
 ACCOUNT=$CI_RUNNERS_ACCOUNT
-BUDGET=$(python3 -c 'import json,os; print(json.dumps({"BudgetName": "superci-pull-daily", "BudgetLimit": {"Amount": os.environ.get("DAILY_BUDGET_USD", "600"), "Unit": "USD"}, "TimeUnit": "DAILY", "BudgetType": "COST"}))')
+BUDGET=$(without_aws_env python3 -c 'import json,os; print(json.dumps({"BudgetName": "superci-pull-daily", "BudgetLimit": {"Amount": os.environ.get("DAILY_BUDGET_USD", "600"), "Unit": "USD"}, "TimeUnit": "DAILY", "BudgetType": "COST"}))')
 if $A budgets describe-budget --account-id $ACCOUNT --budget-name superci-pull-daily > /dev/null 2>&1; then
   $A budgets update-budget --account-id $ACCOUNT --new-budget "$BUDGET"
   for t in 80 100; do

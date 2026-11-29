@@ -37,7 +37,7 @@ REGIONS="us-east-1 us-east-2"
 ROLE=superci-pull-cache-machine
 POLICY=ecr-mirror
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-lib() { python3 -I "$here/ecr-lib.py" "$@"; }
+lib() { without_aws_env python3 -I "$here/ecr-lib.py" "$@"; }
 lib images "$here/ecr-images.txt" > /dev/null
 
 # read <dir>: the live state as ecr-lib.py's plan reads it. A missing policy, role or lifecycle is an empty file; any other error stops.

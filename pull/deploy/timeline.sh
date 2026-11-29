@@ -34,7 +34,7 @@ if ! $A s3api head-bucket --bucket $EXPORT 2> /dev/null; then
   $A s3api put-public-access-block --bucket $EXPORT --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
   $A s3api put-bucket-tagging --bucket $EXPORT --tagging 'TagSet=[{Key=purpose,Value=superci-pull}]'
 fi
-POLICY=$(python3 - "$EXPORT" "$ACCOUNT" <<'E'
+POLICY=$(without_aws_env python3 - "$EXPORT" "$ACCOUNT" <<'E'
 import json, sys
 b, acct = sys.argv[1:]
 svc = ["logs.us-east-1.amazonaws.com", "logs.us-east-2.amazonaws.com"]
@@ -49,7 +49,7 @@ $A s3api put-bucket-policy --bucket $EXPORT --policy "$POLICY"
 echo "export bucket: s3://$EXPORT"
 
 # The queries of the Timeline widgets, saved where Logs Insights lists them (us-east-1, the listener's group).
-python3 - "$here/dashboard.json" <<'E' | while IFS=$'\t' read -r name query; do
+without_aws_env python3 - "$here/dashboard.json" <<'E' | while IFS=$'\t' read -r name query; do
 import json, sys
 for w in json.load(open(sys.argv[1]))["widgets"]:
     if w["type"] == "log" and w["properties"]["title"].startswith("Timeline:"):

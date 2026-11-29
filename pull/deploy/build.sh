@@ -37,7 +37,7 @@ SG=$($A ec2 describe-security-groups --region $R --filters Name=group-name,Value
 # the host installs that version, and build-check.sh refuses any other.
 PARITY=$src/parity/blacksmith-ubuntu-2404.txt
 [ -f "$PARITY" ] || PARITY=$here/parity/blacksmith-ubuntu-2404.txt
-PYWANT=$("$here/deploy/build-check.sh" --want "$PARITY")
+PYWANT=$(without_aws_env "$here/deploy/build-check.sh" --want "$PARITY")
 ssh-keygen -q -t ed25519 -N '' -f "$tmp/key"
 ID=$($A ec2 run-instances --region $R --image-id "$AMI" --instance-type c7g.2xlarge --security-group-ids "$SG" \
   --associate-public-ip-address --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required \

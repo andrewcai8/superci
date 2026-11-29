@@ -13,6 +13,14 @@
 #   Scripts that run on a machine under its instance role (boot, user data, image setup, systemd units, canaryd) do not source
 #   this: pull/deploy/account_guard_test.py lists each with the reason.
 #
+# without_aws_env <command words...>
+#   Runs a child with every AWS_* variable removed from ITS environment (this shell keeps them: they are the source of the ci-runners
+#   profile, so `$A` needs them). The rule for an entry point: AWS is reached only as `aws --profile ci-runners` (A), and any child that
+#   could read credentials itself (go, crane, python3, a binary built here, a repo script that is not an entry point) runs under this,
+#   so a workstation's production keys never reach it. pull/deploy/account_guard_test.py (Structure) fails an entry point that does
+#   otherwise. A child that needs AWS gets credentials exported from the checked profile (`$A configure export-credentials`), not these.
+#   Its Python twin is timeline.without_aws_env().
+#
 # The account's number is pull/config.json's "account", written here once; account_guard_test.py checks they agree and that no
 # other script holds an identity check.
 CI_RUNNERS_ACCOUNT=243891825325
@@ -23,4 +31,10 @@ require_ci_runners() {
   if [ $# -gt 0 ]; then got=$("$@" sts get-caller-identity --query Account --output text 2> /dev/null) || got=""
   else got=$(${A:-aws} sts get-caller-identity --query Account --output text 2> /dev/null) || got=""; fi
   [ "$got" = "$CI_RUNNERS_ACCOUNT" ] || { echo "refusing: account ${got:-none} is not ci-runners ($CI_RUNNERS_ACCOUNT)" >&2; exit "${CI_RUNNERS_EXIT:-1}"; }
+}
+
+without_aws_env() {
+  local v u=()
+  for v in $(compgen -e); do case $v in AWS_*) u+=(-u "$v") ;; esac; done
+  env ${u[@]+"${u[@]}"} "$@"
 }

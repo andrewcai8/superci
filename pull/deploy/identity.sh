@@ -84,11 +84,11 @@ SSH=${SSH:-$here/ssh.sh}
 kdir=$(mktemp -d); trap 'rm -rf "$kdir"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$kdir/key"
 
-jget() { python3 -I -c 'import json,sys; v = json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"; }
+jget() { without_aws_env python3 -I -c 'import json,sys; v = json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"; }
 
 # render <file> KEY=VALUE...: the file with each @KEY@ replaced.
 render() {
-  python3 -I -c 'import sys
+  without_aws_env python3 -I -c 'import sys
 s = open(sys.argv[1]).read()
 for kv in sys.argv[2:]:
     k, v = kv.split("=", 1)
@@ -142,7 +142,7 @@ hpush() {
 
 operator_arns() {
   [ -z "${IDENTITY_OPERATOR_ARN:-}" ] || { printf '["%s"]\n' "$IDENTITY_OPERATOR_ARN"; return; }
-  $A sts get-caller-identity --query Arn --output text | python3 -I -c 'import json,re,sys
+  $A sts get-caller-identity --query Arn --output text | without_aws_env python3 -I -c 'import json,re,sys
 arn = sys.stdin.read().strip()
 m = re.fullmatch(r"arn:aws:sts::(\d+):assumed-role/([^/]+)/.+", arn)
 if m:
@@ -155,7 +155,7 @@ else:
 
 # operator_principal: the role or user the operator is, as a principal of the key's policy (no wildcards there).
 operator_principal() {
-  operator_arns | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[0]))'
+  operator_arns | without_aws_env python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[0]))'
 }
 
 # ensure_key: sets KEY_ARN, the customer-managed key behind alias/superci-pull-identities, made once. Its policy names the
@@ -232,7 +232,7 @@ ensure_sg() { # prints the id of the hosts' security group: SSH from the admin a
 
 image() {
   local ami
-  ami=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("image", {}).get(sys.argv[2], ""))' "$IMAGE_CONFIG" "$R")
+  ami=$(without_aws_env python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("image", {}).get(sys.argv[2], ""))' "$IMAGE_CONFIG" "$R")
   [[ $ami =~ ^ami-[0-9a-f]{8}([0-9a-f]{9})?$ ]] || die "refusing: $IMAGE_CONFIG pins '${ami:-nothing}' for $R, not an AMI id (a placeholder ami-REPLACE-<region> ships nowhere)"
   echo "$ami"
 }
@@ -240,7 +240,7 @@ image() {
 # tls_pin: the pin of the listener's public key, the only half of /superci-pull/tls that leaves the pipe.
 tls_pin() {
   $A ssm get-parameter --name /superci-pull/tls --with-decryption --query Parameter.Value --output text |
-    python3 -I -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["Cert"])' |
+    without_aws_env python3 -I -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["Cert"])' |
     openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0 | sed 's|^|sha256//|'
 }
 
@@ -268,7 +268,7 @@ group_name() { echo "$NAME-$1"; }
 
 # group_info <az>: "none", or "<min> <max> <desired> <instance>=<lifecycle>/<health>..." of the AZ's group.
 group_info() {
-  $A autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$(group_name "$1")" --output json | python3 -I -c 'import json,sys
+  $A autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$(group_name "$1")" --output json | without_aws_env python3 -I -c 'import json,sys
 gs = json.load(sys.stdin)["AutoScalingGroups"]
 if not gs:
     print("none")
@@ -280,7 +280,7 @@ else:
 # template_data <type> <ami> <root device> <security group> <user data>: the launch template's data. Every launch of the
 # group (the first, and each replacement) is this instance: what up launched on its own before the groups.
 template_data() {
-  python3 -I -c 'import base64, json, sys
+  without_aws_env python3 -I -c 'import base64, json, sys
 typ, ami, rootdev, sg, ud, name, deployment = sys.argv[1:8]
 tags = [{"Key": "purpose", "Value": "superci-pull"}]
 print(json.dumps({
@@ -458,7 +458,7 @@ create_group() {
 
 # complete_in_s3: "<name> <az>" of every identity whose three files are in the bucket.
 complete_in_s3() {
-  $A s3api list-objects-v2 --bucket "$BUCKET" --prefix "$DEPLOYMENT/hosts/" --query 'Contents[].Key' --output text | python3 -I -c 'import re,sys
+  $A s3api list-objects-v2 --bucket "$BUCKET" --prefix "$DEPLOYMENT/hosts/" --query 'Contents[].Key' --output text | without_aws_env python3 -I -c 'import re,sys
 have = {}
 for k in sys.stdin.read().split():
     m = re.fullmatch(r"[^/]+/hosts/([^/]+)/([^/]+)/(\.runner|\.credentials|\.credentials_rsaparams)", k)
@@ -481,7 +481,7 @@ fmt_dur() { awk -v s="$1" 'BEGIN { s = int(s + 0.5); if (s >= 3600) printf "%dh%
 quiet() {
   local why tries=0
   while :; do
-    why=$($SSH "curl -sf localhost:8080/state" | python3 -I -c 'import json,sys
+    why=$($SSH "curl -sf localhost:8080/state" | without_aws_env python3 -I -c 'import json,sys
 b = json.load(sys.stdin)["budget"]
 if b.get("throttled"):
     print("the budget is held after GitHub refused a registration")
@@ -521,11 +521,11 @@ register() {
   [ ${#HOSTS[@]} -ge 2 ] || echo "warning: one identity host; the plane needs two, in different AZs" >&2
   local s3names gh
   s3names=$(complete_in_s3)
-  gh=$(at_github | python3 -I -c 'import json,sys
+  gh=$(at_github | without_aws_env python3 -I -c 'import json,sys
 for r in json.load(sys.stdin)["runners"]:
     print(r["name"])')
   if [ -z "$first" ]; then
-    first=$(printf '%s\n%s\n' "$s3names" "$gh" | python3 -I -c 'import re,sys
+    first=$(printf '%s\n%s\n' "$s3names" "$gh" | without_aws_env python3 -I -c 'import re,sys
 top = 0
 for l in sys.stdin:
     m = re.fullmatch(r"superci-id-%s-(\d+)(?: .*)?" % sys.argv[1], l.strip())
@@ -635,7 +635,7 @@ relabel() {
   not_before=$(cat "$LOCK.retry-after" 2> /dev/null || echo 0); now=$(date +%s)
   [[ $not_before =~ ^[0-9]+$ ]] || not_before=0
   [ "$now" -ge "$not_before" ] || die "GitHub asked for a pause: wait $((not_before - now)) s more (until $(date -d "@$not_before" +%T)), then run the same command again"
-  ids=$(at_github | python3 -I -c 'import json,sys
+  ids=$(at_github | without_aws_env python3 -I -c 'import json,sys
 for r in json.load(sys.stdin)["runners"]:
     if r["name"].startswith("superci-id-%s-" % sys.argv[1]) and sys.argv[2] in r["labels"]:
         print(r["id"])' "$size" "$from")
@@ -668,7 +668,7 @@ for r in json.load(sys.stdin)["runners"]:
   done < <(xargs -n 50 <<< "$ids")
   [ "$bad" = 0 ] || die "$bad identities were not relabelled; run the same command again"
   # What GitHub lists afterwards decides, not the count of answers: an identity still under the old label is reported.
-  left=$(at_github | python3 -I -c 'import json,sys
+  left=$(at_github | without_aws_env python3 -I -c 'import json,sys
 print(sum(1 for r in json.load(sys.stdin)["runners"] if r["name"].startswith("superci-id-%s-" % sys.argv[1]) and sys.argv[2] in r["labels"]))' "$size" "$from")
   [ "$left" = 0 ] || die "relabelled $moved of $total, and GitHub still lists $left of superci-id-$size-* under $from; run the same command again"
   echo "relabelled all $moved of $total"
@@ -705,7 +705,7 @@ down() {
 status() {
   mapfile -t HOSTS < <(hosts)
   echo "identity groups:"
-  $A autoscaling describe-auto-scaling-groups --output json | python3 -I -c 'import json,sys
+  $A autoscaling describe-auto-scaling-groups --output json | without_aws_env python3 -I -c 'import json,sys
 rows = [g for g in json.load(sys.stdin)["AutoScalingGroups"] if g["AutoScalingGroupName"].startswith(sys.argv[1] + "-")]
 for g in sorted(rows, key=lambda g: g["AutoScalingGroupName"]):
     hosts = ", ".join("%s %s %s" % (i["InstanceId"], i["LifecycleState"], i["HealthStatus"]) for i in g["Instances"]) or "no instance"
@@ -732,7 +732,7 @@ if not rows:
   echo "stored in s3://$BUCKET:"
   complete_in_s3 | awk '{n[$2]++} END {for (a in n) printf "  %s %d identities\n", a, n[a]}' | sort
   echo "at GitHub:"
-  at_github | python3 -I -c 'import collections,json,sys
+  at_github | without_aws_env python3 -I -c 'import collections,json,sys
 runners = json.load(sys.stdin)["runners"]
 by = collections.Counter(l for r in runners for l in r["labels"] if l not in ("self-hosted", "Linux", "X64", "ARM64"))
 print("  %d identities, %d online, %d busy" % (len(runners), sum(r["status"] == "online" for r in runners), sum(bool(r["busy"]) for r in runners)))
@@ -742,7 +742,7 @@ print("  memory they need on %d hosts: %.1f GiB" % (int(sys.argv[1]), (len(runne
   # What GitHub's runner list says is online is not what takes jobs: on Nov 28 it read 620 of 620 identities offline while their
   # listeners kept taking them. The hosts count the listeners that hold a session with GitHub's broker; the alarms read that.
   echo "per label, GitHub's online status (REST: unreliable for broker sessions) and the listeners polling (what the hosts count):"
-  at_github | python3 -I -c 'import collections,json,sys
+  at_github | without_aws_env python3 -I -c 'import collections,json,sys
 runners = json.load(sys.stdin)["runners"]
 rest = collections.Counter(l for r in runners if r["status"] == "online" for l in r["labels"] if l.startswith("superci-"))
 polling, hosts, unknown = collections.Counter(), collections.defaultdict(list), []
@@ -762,7 +762,7 @@ for l in sorted(labels):
 }
 
 labels() {
-  at_github | python3 -I -c 'import collections,json,sys
+  at_github | without_aws_env python3 -I -c 'import collections,json,sys
 n = collections.Counter(l for r in json.load(sys.stdin)["runners"] if r["name"].startswith("superci-id-") and r["status"] == "online" and not r["busy"]
                         for l in r["labels"] if l.startswith("superci-"))
 for l, c in sorted(n.items()):

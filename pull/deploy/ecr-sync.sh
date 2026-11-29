@@ -25,14 +25,14 @@ CRANE_MODULE=github.com/google/go-containerregistry
 CRANE_VERSION=v0.22.1
 CRANE_SUM=h1:RZuuSYhTvlDvtsK+NkutoCZ//C0X2ebLK8X8l3ULs84=
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-list=$(python3 -I "$here/ecr-lib.py" images "$here/ecr-images.txt")
+list=$(without_aws_env python3 -I "$here/ecr-lib.py" images "$here/ecr-images.txt")
 
 # crane, from the module at its pinned version and hash, with none of the caller's Go settings that would skip the check.
-gox() { env GOFLAGS= GONOSUMDB= GONOSUMCHECK= GOINSECURE= GOPRIVATE= GOSUMDB=sum.golang.org GOTOOLCHAIN=local GOBIN="$tmp/bin" go "$@"; }
-sum=$(gox mod download -json "$CRANE_MODULE@$CRANE_VERSION" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("Sum", ""))')
+gox() { without_aws_env env GOFLAGS= GONOSUMDB= GONOSUMCHECK= GOINSECURE= GOPRIVATE= GOSUMDB=sum.golang.org GOTOOLCHAIN=local GOBIN="$tmp/bin" go "$@"; }
+sum=$(gox mod download -json "$CRANE_MODULE@$CRANE_VERSION" | without_aws_env python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("Sum", ""))')
 [ "$sum" = "$CRANE_SUM" ] || { echo "refusing: $CRANE_MODULE@$CRANE_VERSION has hash ${sum:-none}, not $CRANE_SUM" >&2; exit 1; }
 gox install "$CRANE_MODULE/cmd/crane@$CRANE_VERSION"
-crane() { DOCKER_CONFIG="$tmp/docker" "$tmp/bin/crane" "$@"; }
+crane() { without_aws_env env DOCKER_CONFIG="$tmp/docker" "$tmp/bin/crane" "$@"; }
 install -d -m 700 "$tmp/docker"
 
 todo=0

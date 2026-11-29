@@ -365,6 +365,13 @@ def require_ci_runners(aws_cmd=("aws",), env=None):
         raise SystemExit(f"refusing: account {got or 'none'} is not ci-runners ({SUPERCI_ACCOUNT})")
 
 
+def without_aws_env(env=None):
+    """A copy of env (default: this process's) with every AWS_* removed: the environment of a child that could read credentials itself.
+    The host's keys are the source of the ci-runners profile, so only `aws --profile ci-runners` may see them. The shell's twin is
+    without_aws_env in deploy/account-lib.sh; cost.py's aws_env then adds the credentials exported from the checked profile."""
+    return {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("AWS_")}
+
+
 def aws(profile, *args):
     """The AWS CLI under --profile, which wins over any AWS_ACCESS_KEY_ID in the environment; the first call of a profile
     proves it is the superci account (require_ci_runners), and any other is refused."""

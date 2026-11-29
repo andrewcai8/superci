@@ -42,7 +42,7 @@ source_of() {
 
 # release_json_sha <RELEASE.json file> <key>: the sha256 the manifest gives a key, empty when it names none.
 release_json_sha() {
-  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"].get(sys.argv[2], ""))' "$1" "$2"
+  without_aws_env python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"].get(sys.argv[2], ""))' "$1" "$2"
 }
 
 # released_object <bucket> <region> <key> <out file>: fetches the object to the file only if its sha256 is the one

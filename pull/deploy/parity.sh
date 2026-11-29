@@ -43,7 +43,7 @@ BOUND=900
 # pins <config.json>: "<region> <AMI id>" for each region the listener serves (an unpinned region has an empty id);
 # prints nothing and fails when the config has no "image" map, as a commit from before the pin has none.
 pins() {
-  python3 -I -c 'import json,sys
+  without_aws_env python3 -I -c 'import json,sys
 c = json.load(open(sys.argv[1]))
 if "image" not in c:
     sys.exit(1)
@@ -158,17 +158,17 @@ else
   }
   read -r BUILD AMI < <(pick $R)
   [ -n "${AMI:-}" ] || { echo "parity: FAIL: no image $OWNER/$NAME in $R"; exit 1; }
-  for r in $(python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(open(sys.argv[1]))["regions"])))' "$CONFIG"); do
+  for r in $(without_aws_env python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(open(sys.argv[1]))["regions"])))' "$CONFIG"); do
     read -r b _ < <(pick "$r")
     [ "$b" = "$BUILD" ] || { echo "parity: FAIL: $r boots build ${b:-none}, $R boots $BUILD: jobs would run on two images"; exit 1; }
   done
   WHAT="build $BUILD of $OWNER/$NAME, pin $PIN, the image every region picks"
 fi
-TYPE=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sizes"]["superci-4cpu"]["types"][0])' "$OVERRIDE")
+TYPE=$(without_aws_env python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sizes"]["superci-4cpu"]["types"][0])' "$OVERRIDE")
 # The commit's boot.sh as the listener renders it for superci-4cpu, up to the job's branch, then the probe; gzipped as
 # the listener's launch template holds it (encodeUserData in fleet.go): EC2 takes 16 KiB before its base64.
 ssh-keygen -q -t ed25519 -N '' -f "$tmp/key"
-python3 -I - "$rev" "$tmp/user-data" "$tmp/key.pub" << 'PY'
+without_aws_env python3 -I - "$rev" "$tmp/user-data" "$tmp/key.pub" << 'PY'
 import gzip, re, sys
 src, out, pub = sys.argv[1], sys.argv[2], open(sys.argv[3]).read().strip()
 boot = open(f"{src}/boot.sh").read()
@@ -228,7 +228,7 @@ esac
 dockerarg=()
 [ "${PARITY_DOCKER_REQUIRED:-}" != 1 ] || dockerarg=(--docker-required)
 rc=0
-python3 -I "$here/parity/compare.py" ${dockerarg[@]+"${dockerarg[@]}"} "$MANIFEST" "$tmp/probe.txt" > "$tmp/compare.txt" || rc=$?
+without_aws_env python3 -I "$here/parity/compare.py" ${dockerarg[@]+"${dockerarg[@]}"} "$MANIFEST" "$tmp/probe.txt" > "$tmp/compare.txt" || rc=$?
 cat "$tmp/compare.txt"
 dockerline=$(sed -n 's/^docker parity: //p' "$tmp/compare.txt" | head -1)
 if [ -n "${PARITY_RESULT:-}" ]; then echo "${dockerline:-none}" > "$PARITY_RESULT"; fi

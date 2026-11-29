@@ -15,7 +15,7 @@ A="aws --profile ci-runners"
 require_ci_runners
 . "$here/../../deploy/release-lib.sh"
 T=$DIR/cache
-"$here/../../deploy/manifest.sh" "$DIR" cache > "$DIR/cache.RELEASE.json"
+without_aws_env "$here/../../deploy/manifest.sh" "$DIR" cache > "$DIR/cache.RELEASE.json"
 mv "$DIR/cache.RELEASE.json" "$T/bin/RELEASE.json"
 for r in $CACHE_REGIONS; do
   (cd "$T" && find . -type f ! -path ./bin/RELEASE.json | sed 's|^\./||' | LC_ALL=C sort) | while read -r k; do
