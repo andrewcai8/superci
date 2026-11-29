@@ -82,3 +82,43 @@ func TestTheSnapshotCountsTheSleepersDrawWouldTakeByType(t *testing.T) {
 		t.Fatalf("Draw took %v, want what the snapshot called drawable, %v", got, want)
 	}
 }
+
+// Review round 1 of #109: Draw takes none while a set is past the spend's hard stop or before every region is listed, and
+// a stopped set's sleepers are all fresh to sleptTooLong (it keeps no pool), so without its own check the snapshot called
+// every one of them drawable. A gate reading drawable_types would then pass for a set that can draw none.
+func TestASetThatCannotDrawHasNoDrawableSleepers(t *testing.T) {
+	now := time.Now()
+	sleepers := func(region string) []*Machine {
+		var out []*Machine
+		for i := range 4 {
+			out = append(out, &Machine{ID: fmt.Sprintf("i-0%s%02d", region[len(region)-1:], i), Set: "superci-4cpu", Region: region, AZ: region + "a",
+				Type: "m8azn.xlarge", Launched: now.Add(-10 * time.Minute), Born: now.Add(-10 * time.Minute), Dispatch: true, Hib: true, RootGB: 64,
+				State: "stopped", Lifecycle: "on-demand"})
+		}
+		return out
+	}
+	spec := SetSpec{Name: "superci-4cpu", Label: "superci-4cpu", Max: 100, Dispatch: true, Hibernated: 12, Types: []string{"m8azn.xlarge", "m8a.xlarge"}}
+	stopped := NewDispatchSet(spec, nil, []string{"us-east-1"}, now.Add(-time.Hour))
+	stopped.Seen("us-east-1", sleepers("us-east-1"), now, now)
+	stopped.SetStopped(true)
+	unlisted := NewDispatchSet(spec, nil, []string{"us-east-1", "us-east-2"}, now.Add(-time.Hour))
+	unlisted.Seen("us-east-1", sleepers("us-east-1"), now, now) // us-east-2 not listed yet: not ready
+	for name, st := range map[string]*DispatchSet{"past the hard stop": stopped, "not listed in every region": unlisted} {
+		var snap struct {
+			Asleep        int            `json:"asleep"`
+			Drawable      int            `json:"drawable"`
+			DrawableTypes map[string]int `json:"drawable_types"`
+		}
+		raw, _ := json.Marshal(st.Snapshot(now))
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]int{"m8azn.xlarge": 0, "m8a.xlarge": 0}; snap.Asleep != 4 || snap.Drawable != 0 || !reflect.DeepEqual(snap.DrawableTypes, want) {
+			t.Errorf("%s: snapshot %s, want 4 asleep, none drawable, drawable_types %v", name, raw, want)
+		}
+		st.SetPool(10)
+		if got := st.Draw(now); len(got) != 0 {
+			t.Errorf("%s: Draw took %d", name, len(got))
+		}
+	}
+}

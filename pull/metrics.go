@@ -130,7 +130,9 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 				d("DrawableMachines", float64(s.Drawable), cwtypes.StandardUnitCount, set))
 			types := make([]string, 0, len(s.DrawableTypes))
 			for typ := range s.DrawableTypes {
-				types = append(types, typ)
+				if typ != "" { // CloudWatch refuses an empty dimension value; a listing always sets a machine's type
+					types = append(types, typ)
+				}
 			}
 			sort.Strings(types)
 			for _, typ := range types { // each of the size's types, at 0 too (Snapshot), so a type drawn dry reads 0, not missing

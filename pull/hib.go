@@ -693,9 +693,9 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 // drawable says whether Draw may resume m now, and its state: a machine of the pool asleep, not past its age, and not of
 // a pool EC2 has just refused for capacity. One past its age is never resumed, even while the ending cap keeps it a
 // minute more (hibage.go): its ending is expireAsleep's alone, so the age bound is one rule with one reason, one count and
-// one cap. A cooling pool's sleeper is sound but cannot start until the pool warms (hibice.go). The draw switch is not
-// asked: /state shows it apart (Draw). Snapshot counts with this, so what /state calls drawable is what Draw takes.
-// The caller holds the lock.
+// one cap. A cooling pool's sleeper is sound but cannot start until the pool warms (hibice.go). The set's own gates are
+// Draw's: Snapshot counts with this too, and as Draw takes none while the set is stopped or not ready, counts none then,
+// so what /state calls drawable is what Draw takes. The draw switch is shown apart (Draw). The caller holds the lock.
 func (st *DispatchSet) drawable(m *dmachine, now time.Time) (hibState, bool) {
 	if !m.back || m.phase != mHibernated {
 		return hibFresh, false

@@ -1084,7 +1084,8 @@ type DispatchSnapshot struct {
 	// Asleep machines past their age or on an old release that wait for the minute's ending cap (hibage.go).
 	Expiring int `json:"expiring,omitempty"`
 	// The machines asleep Draw may resume now (drawable, hib.go), whatever the draw switch, in all and by type: Asleep less
-	// those past their age that wait for the ending cap and those of a pool cooling for capacity (hibice.go). The refill
+	// those past their age that wait for the ending cap and those of a pool cooling for capacity (hibice.go), and none while
+	// the set is past the hard stop or not yet listed in every region, when Draw takes none. The refill
 	// counts every machine asleep as held: a cooling pool's sleeper is sound, and a replacement could not be asleep before
 	// the pool warms.
 	Drawable      int            `json:"drawable,omitempty"`
@@ -1117,6 +1118,8 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 			out.DrawableTypes[typ] = 0
 		}
 	}
+	// Draw takes none while the set is past the hard stop or before every region is listed (hib.go), so none is drawable.
+	canDraw := !st.stopped && st.ready()
 	for _, m := range st.machines {
 		switch m.phase {
 		case mBooting:
@@ -1133,7 +1136,7 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 			if st.sleptTooLong(m, now) != hibFresh {
 				out.Expiring++
 			}
-			if _, ok := st.drawable(m, now); ok {
+			if _, ok := st.drawable(m, now); ok && canDraw {
 				out.Drawable++
 				if out.DrawableTypes == nil {
 					out.DrawableTypes = map[string]int{}
