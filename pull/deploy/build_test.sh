@@ -80,6 +80,11 @@ grep -qF 'cd ~/src/pull && PATH=/opt/py:$PATH bash ~/build-check.sh . ~/parity.t
 check $? "and runs its tests only through build-check.sh, with that python3 first on the PATH"
 cmp -s "$FAKE_BUILD/build-check.sh" "$here/build-check.sh" && cmp -s "$FAKE_BUILD/parity.txt" "$PARITY"; check $? "which is this checkout's, with the parity file of the commit built"
 [ "$(grep -n 'build-check.sh \. ' <<< "$script" | cut -d: -f1)" -lt "$(grep -n 'go build' <<< "$script" | head -1 | cut -d: -f1)" ]; check $? "before anything is built"
+# A ServiceException on a key push (Nov 28, on verify-release.sh's) is tried again; the build is the same as without it.
+: > "$FAKE_AWS/calls.log"; printf 'ServiceException\n' > "$FAKE_AWS/eic-fail"
+out=$(env IC_BACKOFF=0 PATH="$B:$PATH" "$W/pull/deploy/build.sh" "$T/release-ic" 2>&1); rc=$?
+[ $rc = 0 ] && [ -f "$T/release-ic/listener/bin/superci-pull" ] && grep -qF 'attempt 1 of 4 failed (ServiceException)' <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 4 ]
+check $? "build.sh survives one ServiceException on its first key push: pushed again, the same release built"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 # A commit whose parity file names no python3 builds nothing and starts no machine.
 sed -i '/^tool python3 /d' "$W/pull/parity/blacksmith-ubuntu-2404.txt"; git -C "$W" -c user.name=t -c user.email=t@t commit -q -am nopy
 : > "$FAKE_AWS/calls.log"

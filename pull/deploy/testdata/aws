@@ -165,5 +165,20 @@ elif svc == "ec2" and cmd == "terminate-instances" and os.path.exists(os.path.jo
     os.remove(os.path.join(root, "fail-terminate-once"))
     sys.stderr.write("An error occurred (RequestLimitExceeded) when calling the TerminateInstances operation\n")
     sys.exit(254)
+elif svc == "ec2-instance-connect" and cmd == "send-ssh-public-key":
+    # The key push: it keeps the key it is given in $FAKE_AWS/eic-key, and fails with the first error code listed (one a line) in
+    # $FAKE_AWS/eic-fail, which it then drops, as the CLI prints it: ServiceException with the text Nov 28's release got, after the
+    # CLI's own two retries; any other code with a plain message. With none listed it succeeds (a RequestId, as EC2 answers).
+    open(os.path.join(root, "eic-key"), "w").write(open(opt("--ssh-public-key")[len("file://"):]).read())
+    f = os.path.join(root, "eic-fail")
+    codes = open(f).read().split() if os.path.isfile(f) else []
+    if codes:
+        open(f, "w").write("".join(c + "\n" for c in codes[1:]))
+        if codes[0] == "ServiceException":
+            sys.stderr.write("aws: [ERROR]: An error occurred (ServiceException) when calling the SendSSHPublicKey operation (reached max retries: 2): Service Failure. Please try again.\n")
+        else:
+            sys.stderr.write("aws: [ERROR]: An error occurred (%s) when calling the SendSSHPublicKey operation: the fake says so\n" % codes[0])
+        sys.exit(254)
+    print(json.dumps({"RequestId": "00000000-0000-0000-0000-000000000000", "Success": True}))
 elif opt("--query") is not None:
     print("1" if opt("--query").startswith("length(") else "stub-id")

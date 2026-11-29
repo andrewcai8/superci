@@ -18,6 +18,7 @@ A="aws --profile ci-runners --region us-east-1"
 cmd=${1:?up|ssh|down}
 NAME=${2:?name}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ic-lib.sh"
 
 instance() { $A ec2 describe-instances --filters Name=tag:Name,Values=superci-pull-dev-$NAME Name=instance-state-name,Values=pending,running \
   --query 'Reservations[0].Instances[0].[InstanceId,Placement.AvailabilityZone,PublicIpAddress]' --output text; }
@@ -28,7 +29,7 @@ ssh_run() {
   [ "$id" != None ] || { echo "no instance superci-pull-dev-$NAME" >&2; return 1; }
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
   ssh-keygen -q -t ed25519 -N '' -f "$tmp/key"
-  $A ec2-instance-connect send-ssh-public-key --instance-id "$id" --availability-zone "$zone" --instance-os-user ec2-user --ssh-public-key "file://$tmp/key.pub" > /dev/null
+  ic_retry $A ec2-instance-connect send-ssh-public-key --instance-id "$id" --availability-zone "$zone" --instance-os-user ec2-user --ssh-public-key "file://$tmp/key.pub" > /dev/null
   ssh -q -i "$tmp/key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$tmp/known" -o ConnectTimeout=10 "ec2-user@$ip" "$@"
 }
 
