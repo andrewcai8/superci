@@ -10,8 +10,8 @@
     "us-east-2": 1
   },
   "image": {
-    "us-east-1": "ami-0728db02a64632720",
-    "us-east-2": "ami-02529511f07cdc8cb"
+    "us-east-1": "ami-078adff8004f64c42",
+    "us-east-2": "ami-072da652556b9985d"
   },
   "sizes": {
     "superci-2cpu": {

@@ -1223,11 +1223,13 @@ exactly that id, with no fallback. At start the listener checks each region's pi
 the listener logs `image refused` with why, and publishes `ImageRefused` (regions refused), which pages as
 `superci-pull-image-refused` (`deploy/alarms.sh`). It never boots another build. Fix the pin and release.
 
-The checked-in pin is our hibernation-capable copies of `runs-on-v2.2-ubuntu24-full-x64-20261120075252` (`deploy/image.sh`, below):
-`ami-0728db02a64632720` in us-east-1 and `ami-02529511f07cdc8cb` in us-east-2, each tagged
-`superci-pull-image=runs-on-v2.2-ubuntu24-full-x64-20261120075252-hib-9e7cfe5c` and `purpose=superci-pull`. The plain copies they
-replace (`ami-0ec23d36a2f286d1f` in us-east-1, from RunsOn's `ami-0e27793ea7687e478`, and `ami-00529e5ed16dccb52` in us-east-2, from
-`ami-0b6646f1c9e4d3a18`, tagged with the bare build) stay: a rollback to a commit that pins them needs them. A placeholder
+The checked-in pin is our hibernation-capable copies of `runs-on-v2.2-ubuntu24-full-x64-20261120075252` with the action
+archives baked in (`deploy/image.sh`, below): `ami-078adff8004f64c42` in us-east-1 and `ami-072da652556b9985d` in us-east-2,
+each tagged `superci-pull-image=runs-on-v2.2-ubuntu24-full-x64-20261120075252-hib-b01a4309` and `purpose=superci-pull`. The
+copies they replace stay, since a rollback to a commit that pins them needs them: the hibernation-capable copies without the
+archives (`ami-0728db02a64632720` in us-east-1 and `ami-02529511f07cdc8cb` in us-east-2, tagged `...-hib-9e7cfe5c`), and the
+plain copies before those (`ami-0ec23d36a2f286d1f` in us-east-1, from RunsOn's `ami-0e27793ea7687e478`, and
+`ami-00529e5ed16dccb52` in us-east-2, from `ami-0b6646f1c9e4d3a18`, tagged with the bare build). A placeholder
 (`ami-REPLACE-<region>`) ships nowhere: `TestNoImagePlaceholderShips` fails `build.sh`'s `go test`, and
 `deploy/parity.sh` refuses the release, while one is there.
 
