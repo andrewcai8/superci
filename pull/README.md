@@ -1077,7 +1077,7 @@ It keeps its use of the listener's root volume bounded: gate.py's cache of GitHu
 each tick to a day and 2 GB; and a tick with under 3 GB free runs no check and says so. `verify-release.sh` runs `canaryd.py health`,
 which also starts `superci-canary-probe.service` (the tick's own user and environment): the role must answer as ci-runners, read the
 `superci-pull-` alarms and run `gh`. The canary's IAM statements (`Canary*` in `deploy/listener-policy.json`) and the launch template's
-canary boot line go in with `deploy/canary-iam.sh --dry-run`, then `deploy/canary-iam.sh`, which changes nothing else (not the AMI).
+canary boot line go in with `deploy/canary-iam.sh --also MetricsRead --dry-run`, then the same without `--dry-run` (`--also` names a statement besides `Canary*` that may differ), which changes nothing else (not the AMI).
 
 **`superci-pull-pool-at-floor`.** The pool is not following the jobs. Read `curl -s localhost:8080/state | jq '.sets[]'`
 on the listener: a set whose `pool` stays at its floor, or at 0, while jobs wait is reading no arrivals, or has no carried burst.

@@ -14,23 +14,32 @@ bucket and parameter steps again. `canary-iam.sh` changes two things only.
 1. **Dry run.** With the ci-runners credentials exported (`eval "$(aws configure export-credentials --profile ci-runners --format env)"`):
 
    ```bash
-   pull/deploy/canary-iam.sh --dry-run
+   pull/deploy/canary-iam.sh --also MetricsRead --dry-run
    ```
+
+   `--also <Sid>` (repeatable) lets one statement besides `Canary*` differ. `MetricsRead` is `cloudwatch:GetMetricData` on `*`, read-only.
+   `listener-policy.json` has it since #102, and `up.sh` was not rerun, so the live role lacks it. The diff prints it marked `[--also]`.
+   A Sid named with `--also` that does not differ is reported and changes nothing. Any other differing statement, or the policy's
+   `Version`, still refuses.
 
    It refuses any account but 243891825325. It prints:
    - the role policy's statement-level diff, live against `listener-policy.json`;
    - the launch template's decoded user-data diff, the live default version against `listener-boot.sh`, filled in with the live user data's
      own `@BUCKET@`, `@EIP_ALLOC@`, `@EIP@` and `@RUNNER_SGS@`.
 
-   It writes nothing. Expect four `+ Canary...` statements and three `+` lines that name the canary (two comments and the
-   `canary-install.sh` line). It refuses if any statement outside `Canary*` differs, or any changed user-data line does not name the
-   canary. That would mean the live role or template has drifted from main, which is `up.sh`'s change to make, and the operator's call.
+   It writes nothing. Both diffs always print, even when one part refuses, so one dry run shows everything that is off. Expect four
+   `+ Canary...` statements, `+ MetricsRead [--also]`, and three `+` lines that name the canary (two comments and the
+   `canary-install.sh` line). It refuses (exit 1) if any statement outside `Canary*` and the `--also` ones differs, or any changed
+   user-data line does not name the canary. That would mean the live role or template has drifted from main, which is `up.sh`'s change
+   to make, and the operator's call.
 2. **The operator's go**, on that output.
-3. **The real run:**
+3. **The real run:** the same command without `--dry-run`:
 
    ```bash
-   pull/deploy/canary-iam.sh
+   pull/deploy/canary-iam.sh --also MetricsRead
    ```
+
+   If either part refuses, it prints both diffs and writes nothing.
 
    - It makes a template version from the live default (`--source-version`), with only `UserData` given, and reads it back. If anything
      but `UserData` differs from the default, it deletes the new version, keeps the default, and writes nothing else.
@@ -47,15 +56,17 @@ The statements:
 | --- | --- | --- |
 | `CanaryLogsInsights` | `logs:StartQuery` on `/superci-pull/listener` and `/superci-pull/ec2-state`, any region | gate.py (timeline's Logs Insights reads) |
 | `CanaryReads` | `logs:GetQueryResults`, `cloudwatch:GetMetricStatistics` on `*` | gate.py. Neither action takes a resource (inferred from the service authorization reference, from memory). |
-| `CanaryAlarms` | `cloudwatch:DescribeAlarms` on `arn:aws:cloudwatch:*:243891825325:alarm:superci-pull-*` | gate.py's `alarm_states` and the probe |
+| `CanaryAlarms` | `cloudwatch:DescribeAlarms` on `*` (read-only alarm state) | gate.py's `alarm_states` and the probe |
 | `CanaryState` | `s3:PutObject` on `superci-pull-243891825325/canary-state/*` only | canaryd.py's copy of its state |
 
 Changes from the first build:
 - `cloudwatch:DescribeAlarmHistory` is gone. The canary calls `alarm_states(profile, now, now)`, which never reads the history.
-- `DescribeAlarms` is scoped to the `superci-pull-` alarms. The service authorization reference lists the `alarm` resource type for
-  DescribeAlarms. That is from memory and was not checked against the page here. If it is wrong, the probe fails at `verify-release.sh`
-  with `cloudwatch describe-alarms: ... AccessDenied`. The fix is one line: `CanaryAlarms`'s `Resource` back to `"*"`, then
-  `canary-iam.sh` again.
+- `DescribeAlarms` is on `*`, not scoped to the `superci-pull-` alarms (JSON has no comments, so the reason is here). An IAM simulation
+  evaluates the alarm-level scope: `DescribeAlarms` on `alarm:superci-pull-listener-down` is allowed and on another alarm is denied, but
+  a request evaluated against `*` is denied. The canary's call is `describe-alarms --alarm-name-prefix superci-pull-` (gate.py's
+  `alarm_states`), a listing that names no alarm, and the simulator cannot show whether CloudWatch authorizes a prefix listing per alarm
+  or against `*`. If it is against `*`, a scoped grant denies every canary check, which would make each one a no-check. The action is
+  read-only alarm state.
 - No CloudTrail grant. The canary's gate never calls `cloudtrail lookup-events` (see "What the canary reads").
 - No new `PutMetricData`. The existing `Metrics` statement (`cloudwatch:namespace = superci-pull`) covers it.
 

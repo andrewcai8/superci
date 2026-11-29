@@ -71,6 +71,71 @@ refuses "it refuses when the version EC2 made differs from the default in more t
   lt 'd = json.load(open(sys.argv[1])); sys.exit(0 if d["default"] == 3 and sorted(d["versions"]) == ["1", "2", "3"] else 1)'
 check $? "and the default stays version 3, and the policy is not put"
 
+# CanaryAlarms is on "*": the canary lists alarms by prefix (describe-alarms --alarm-name-prefix), a request that names no alarm, and an
+# alarm-level ARN would be denied there as a request against "*" is, which would leave every canary check a no-check.
+python3 -I - "$here/listener-policy.json" << 'PY'
+import json, sys
+s = {x["Sid"]: x for x in json.load(open(sys.argv[1]))["Statement"]}["CanaryAlarms"]
+assert s["Effect"] == "Allow" and s["Action"] == "cloudwatch:DescribeAlarms" and s["Resource"] == "*", s
+PY
+check $? "listener-policy.json's CanaryAlarms is cloudwatch:DescribeAlarms on \"*\" (a prefix listing names no alarm)"
+
+# --also <Sid>: besides Canary*, a statement named on the command line may differ (the live role without MetricsRead, which up.sh was not rerun for).
+NOMR='policy["Statement"] = [s for s in policy["Statement"] if s["Sid"] != "MetricsRead"]'
+world "$NOMR"
+refuses "without --also, a missing MetricsRead refuses" "outside the Canary statements, in MetricsRead" bash "$CI" --dry-run
+world "$NOMR"
+out=$(bash "$CI" --also MetricsRead --dry-run 2>&1); rc=$?
+[ $rc = 0 ] && grep -q '^  + MetricsRead \[--also\]: ' <<< "$out" && grep -q '^  + CanaryAlarms: ' <<< "$out" && ! grep -q '^  + MetricsRead: ' <<< "$out" && [ "$(writes)" = 0 ]
+check $? "--also MetricsRead lets the missing MetricsRead through, printed and marked, and the dry run writes nothing"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
+world 'policy["Statement"] = [dict(s, Action="cloudwatch:GetMetricStatistics") if s["Sid"] == "MetricsRead" else s for s in policy["Statement"]]'
+out=$(bash "$CI" --also MetricsRead --dry-run 2>&1); rc=$?
+[ $rc = 0 ] && grep -q '^  ~ MetricsRead \[--also\]:' <<< "$out" && grep -q 'live .*GetMetricStatistics' <<< "$out" && grep -q 'file .*GetMetricData' <<< "$out"
+check $? "a MetricsRead that differs is printed live against file, marked"
+world "$NOMR"
+out=$(bash "$CI" --also MetricsRead 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(writes)" = 3 ] && cmp -s <(python3 -I -m json.tool --sort-keys "$FAKE_AWS/role-policy.json") <(python3 -I -m json.tool --sort-keys "$here/listener-policy.json")
+check $? "a real run with --also MetricsRead puts the whole policy and the template"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
+
+world "$NOMR"$'\n''policy["Statement"] = [dict(s, Action=[a for a in s["Action"] if a != "ec2:DescribeVpcs"]) if s["Sid"] == "Read" else s for s in policy["Statement"]]'
+refuses "a differing Sid not named (Read) still refuses beside --also MetricsRead" "outside the Canary statements, in Read" bash "$CI" --also MetricsRead
+[ "$(writes)" = 0 ]; check $? "and writes nothing"
+out=$(bash "$CI" --also MetricsRead --dry-run 2>&1); grep -q '^  + MetricsRead \[--also\]: ' <<< "$out" && grep -qF 'outside the Canary statements, in Read (--also: MetricsRead)' <<< "$out"
+check $? "and the refusal lists Read as the difference, with MetricsRead only as the named exception"
+
+world
+out=$(bash "$CI" --also MetricsRead --also NoSuchSid --dry-run 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF '(--also MetricsRead: no difference, nothing to allow)' <<< "$out" && grep -qF '(--also NoSuchSid: no difference, nothing to allow)' <<< "$out"
+check $? "--also naming a Sid that does not differ is harmless and reported"
+world 'policy["Version"] = "2008-10-17"'
+refuses "a differing policy Version refuses even beside --also" "Version (2008-10-17 live" bash "$CI" --also Version --dry-run
+
+for bad in "--also" "--also=MetricsRead" "--bogus" "MetricsRead"; do
+  world; refuses "usage on '$bad'" "usage:" bash "$CI" $bad
+done
+[ "$(grep -vc 'sts get-caller-identity' "$FAKE_AWS/calls.log")" = 0 ]; check $? "and a usage error calls nothing"
+
+# A dry run shows both diffs even when one part refuses, and writes nothing; a real run with either part refused writes nothing.
+world 'policy["Statement"] = [dict(s, Action=[a for a in s["Action"] if a != "ec2:DescribeVpcs"]) if s["Sid"] == "Read" else s for s in policy["Statement"]]'
+out=$(bash "$CI" --dry-run 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF 'outside the Canary statements, in Read' <<< "$out" && grep -qF '+bash /tmp/superci-deploy/canary-install.sh "$BUCKET"' <<< "$out" && [ "$(writes)" = 0 ]
+check $? "the dry run of a refused policy still prints the launch template diff, refuses, and writes nothing"
+world 'boot = boot.replace("dnf install -y -q amazon-cloudwatch-agent", "dnf install -y -q amazon-cloudwatch-agent-old")'
+out=$(bash "$CI" --dry-run 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "changed line(s) of the user data are not the canary's" <<< "$out" && grep -q '^  + CanaryAlarms: ' <<< "$out" && [ "$(writes)" = 0 ]
+check $? "the dry run of a refused template still prints the policy diff, refuses, and writes nothing"
+world 'policy["Statement"] = [dict(s, Action=[a for a in s["Action"] if a != "ec2:DescribeVpcs"]) if s["Sid"] == "Read" else s for s in policy["Statement"]]'$'\n''boot = boot.replace("dnf install -y -q amazon-cloudwatch-agent", "dnf install -y -q amazon-cloudwatch-agent-old")'
+out=$(bash "$CI" --dry-run 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF 'outside the Canary statements, in Read' <<< "$out" && grep -qF "changed line(s) of the user data are not the canary's" <<< "$out" && [ "$(writes)" = 0 ]
+check $? "with both parts refused the dry run prints both refusals"
+out=$(bash "$CI" 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF 'outside the Canary statements, in Read' <<< "$out" && grep -qF "changed line(s) of the user data are not the canary's" <<< "$out" && [ "$(writes)" = 0 ]
+check $? "a real run with both parts refused prints both and writes nothing"
+world "$NOMR"$'\n''boot = boot.replace("dnf install -y -q amazon-cloudwatch-agent", "dnf install -y -q amazon-cloudwatch-agent-old")'
+out=$(bash "$CI" --also MetricsRead 2>&1); rc=$?
+[ $rc != 0 ] && grep -q '^  + MetricsRead \[--also\]: ' <<< "$out" && [ "$(writes)" = 0 ]
+check $? "a real run whose policy passes (--also) but whose template refuses writes nothing, the policy neither"
+
 world; echo 111111111111 > "$FAKE_AWS/account"
 refuses "it refuses credentials of another account" "account 111111111111, not ci-runners" bash "$CI" --dry-run
 [ "$(grep -vc 'sts get-caller-identity' "$FAKE_AWS/calls.log")" = 0 ]; check $? "and calls nothing else"

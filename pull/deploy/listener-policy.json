@@ -262,7 +262,7 @@
       "Sid": "CanaryAlarms",
       "Effect": "Allow",
       "Action": "cloudwatch:DescribeAlarms",
-      "Resource": "arn:aws:cloudwatch:*:243891825325:alarm:superci-pull-*"
+      "Resource": "*"
     },
     {
       "Sid": "CanaryState",

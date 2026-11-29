@@ -4,24 +4,33 @@
 #
 #   (a) The listener role's inline policy (superci-pull/superci-pull) becomes listener-policy.json. Both are normalised (an action or
 #       resource list's order and a one-item list against its string do not count) and compared statement by statement, by Sid. It
-#       refuses, writing nothing, when any statement whose Sid does not start with Canary differs.
+#       refuses, writing nothing, when any statement whose Sid does not start with Canary differs, except a statement whose Sid is named
+#       with --also <Sid> (repeatable): that one may differ too, and is printed marked [--also]. A Sid named with --also that does not
+#       differ is reported and changes nothing. The policy's Version is never let through.
 #   (b) The listener's launch template (superci-pull-listener) gets a version made from its live default version (--source-version: EC2
 #       copies that version's data) with only UserData given: listener-boot.sh filled in as up.sh fills it, with @BUCKET@, @EIP_ALLOC@,
 #       @EIP@ and @RUNNER_SGS@ taken from the live user data's own lines, not looked up again. It refuses, writing nothing, unless every
 #       line of the user data that changes names the canary. The new version is read back: when anything but UserData differs from the
 #       default it was made from, it is deleted and the default stays. Otherwise it becomes the default. The AMI never changes here.
 #
-# Both checks run before any write. --dry-run prints both diffs and writes nothing. Run it with the ci-runners credentials exported
-# (for example: eval "$(aws configure export-credentials --profile ci-runners --format env)"): it refuses any other account.
+# Both checks always run, and both diffs are printed, before any write: when one part refuses, the other's diff is still shown, and the
+# script exits 1 with nothing written, with or without --dry-run. --dry-run prints both diffs and writes nothing. Run it with the
+# ci-runners credentials exported (for example: eval "$(aws configure export-credentials --profile ci-runners --format env)"): it
+# refuses any other account.
 #
-#   pull/deploy/canary-iam.sh --dry-run
-#   pull/deploy/canary-iam.sh
+#   pull/deploy/canary-iam.sh [--also <Sid>]... --dry-run
+#   pull/deploy/canary-iam.sh [--also <Sid>]...
 set -euo pipefail
-case "${1:-}" in
-  --dry-run) DRY=1 ;;
-  "") DRY=0 ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
-esac
+DRY=0
+ALSO=()
+usage() { echo "usage: $0 [--also <Sid>]... [--dry-run]" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --also) [ $# -ge 2 ] && [ -n "$2" ] && [ "${2#--}" = "$2" ] || usage; ALSO+=("$2"); shift 2 ;;
+    *) usage ;;
+  esac
+done
 A=aws
 R=us-east-1
 ROLE=superci-pull
@@ -59,8 +68,9 @@ def statements(d):
         out[s.get("Sid") or "(no Sid) " + json.dumps(s, sort_keys=True)] = s
     return out
 
-def policy(live, want):
-    """Prints the statement-level diff of the live policy against the file; exit 3 when a non-Canary statement differs, 4 when none differs."""
+def policy(live, want, *also):
+    """Prints the statement-level diff of the live policy against the file; exit 3 when a statement differs that is neither a Canary one nor
+    named in `also`, 4 when none differs. A differing statement named in `also` is marked [--also]."""
     lv, wv = doc(live), doc(want)
     l, w = statements(lv), statements(wv)
     changed = []
@@ -68,17 +78,21 @@ def policy(live, want):
         if l.get(sid) == w.get(sid):
             continue
         changed.append(sid)
+        tag = " [--also]" if sid in also and not sid.startswith("Canary") else ""
         if sid not in l:
-            print(f"  + {sid}: {json.dumps(w[sid], sort_keys=True)}")
+            print(f"  + {sid}{tag}: {json.dumps(w[sid], sort_keys=True)}")
         elif sid not in w:
-            print(f"  - {sid}: {json.dumps(l[sid], sort_keys=True)}")
+            print(f"  - {sid}{tag}: {json.dumps(l[sid], sort_keys=True)}")
         else:
-            print(f"  ~ {sid}:\n      live {json.dumps(l[sid], sort_keys=True)}\n      file {json.dumps(w[sid], sort_keys=True)}")
-    other = [s for s in changed if not s.startswith("Canary")]
+            print(f"  ~ {sid}{tag}:\n      live {json.dumps(l[sid], sort_keys=True)}\n      file {json.dumps(w[sid], sort_keys=True)}")
+    for a in sorted(set(also) - set(changed)):
+        print(f"  (--also {a}: no difference, nothing to allow)")
+    other = [s for s in changed if not s.startswith("Canary") and s not in also]
     if lv.get("Version") != wv.get("Version"):
         other.append(f"Version ({lv.get('Version')} live, {wv.get('Version')} in the file)")
     if other:
         print("refusing: the live policy differs from listener-policy.json outside the Canary statements, in " + ", ".join(other)
+              + (" (--also: " + ", ".join(sorted(also)) + ")" if also else "")
               + ": that is up.sh's change to make, not this one's", file=sys.stderr)
         sys.exit(3)
     if not changed:
@@ -158,8 +172,9 @@ py() { python3 -I -c "$PY" "$@"; }
 
 echo "policy: role $ROLE, policy $ROLE, live against $here/listener-policy.json"
 $A iam get-role-policy --role-name $ROLE --policy-name $ROLE --query PolicyDocument --output json > "$tmp/live-policy.json"
-rc=0; py policy "$tmp/live-policy.json" "$here/listener-policy.json" || rc=$?
-case $rc in 0) put_policy=1 ;; 4) put_policy=0 ;; *) exit 1 ;; esac
+rc=0; py policy "$tmp/live-policy.json" "$here/listener-policy.json" ${ALSO[@]+"${ALSO[@]}"} || rc=$?
+refused=0
+case $rc in 0) put_policy=1 ;; 4) put_policy=0 ;; *) put_policy=0; refused=1 ;; esac
 
 echo "launch template: $LT_NAME, its default version's user data against $here/listener-boot.sh"
 lt=$($A ec2 describe-launch-templates --region $R --launch-template-names $LT_NAME --query 'LaunchTemplates[0].LaunchTemplateId' --output text)
@@ -167,7 +182,12 @@ lt=$($A ec2 describe-launch-templates --region $R --launch-template-names $LT_NA
 $A ec2 describe-launch-template-versions --region $R --launch-template-id "$lt" --versions '$Default' --output json > "$tmp/default.json"
 src=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["LaunchTemplateVersions"][0]["VersionNumber"])' "$tmp/default.json")
 rc=0; py userdata "$tmp/default.json" "$here/listener-boot.sh" "$tmp/userdata.b64" || rc=$?
-case $rc in 0) put_template=1 ;; 4) put_template=0 ;; *) exit 1 ;; esac
+case $rc in 0) put_template=1 ;; 4) put_template=0 ;; *) put_template=0; refused=1 ;; esac
+
+if [ $refused = 1 ]; then
+  echo "refused: nothing written$([ "$DRY" = 1 ] && echo " (dry run)")" >&2
+  exit 1
+fi
 
 if [ "$DRY" = 1 ]; then
   echo "dry run: nothing written; without --dry-run this would $([ $put_policy = 1 ] && echo "put the policy" || echo "leave the policy") and $([ $put_template = 1 ] && echo "make a version of $lt from version $src with the user data above, as its default" || echo "leave the template")"
