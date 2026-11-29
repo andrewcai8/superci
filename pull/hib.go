@@ -716,7 +716,8 @@ func (st *DispatchSet) Plan(now time.Time) (resume []*Machine, round string, n i
 }
 
 // ResumeRefused ends each resumed machine EC2 refused to start: it stops counting, and the next Deficit launches cold
-// for it.
+// for it. A refusal for capacity (its pool cools) or for the account's quota (its region's bucket cools) ends none: the
+// sleeper is kept and the job is owed the cold launch.
 func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -731,6 +732,14 @@ func (st *DispatchSet) ResumeRefused(refused map[string]error) {
 			m.back, m.phase = true, mHibernated
 			st.counts.ResumeLate++
 			st.owed++
+		case quotaShort(err):
+			// The account's quota, which a stopped machine's start counts against as a cold launch does: the sleeper is
+			// sound, and so is every other in the region of its family's bucket, none of which would start either. Kept, the
+			// bucket cools, and the job it was drawn for is owed a cold launch.
+			m.back, m.phase = true, mHibernated
+			st.counts.ResumeQuota++
+			st.owed++
+			st.coolPool(quotaKey(m.Region, m.Type), time.Now())
 		case capacityShort(err):
 			// No room in its zone for its type: a stopped machine starts nowhere else, but the sleeper is sound. It sleeps
 			// on, its pool cools (iceCool), and the job it was drawn for is owed a cold launch, which may go anywhere.

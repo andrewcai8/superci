@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,30 +56,107 @@ func fleetShortForCapacity(errs map[string]int, err error) bool {
 	return false
 }
 
+// An account's vCPU quota is not a pool's shortage. EC2 refuses a launch or a start past it (VcpuLimitExceeded; the older
+// per-type InstanceLimitExceeded; MaxSpotInstanceCountExceeded for spot) with nothing wrong with the sleeper, as it does
+// for capacity, so a sleeper whose resume it refused is kept and the job owed a cold launch. But the quota is the
+// region's, for the instance family's bucket (the standard bucket holds A, C, D, H, I, M, R, T and Z), not a zone's or a
+// type's: a resume in another zone, or of another type of the bucket, would be refused the same, one call and one wasted
+// draw each. So it cools the region's whole bucket (quotaKey) for iceCool, and Draw and the spread refill pass over it.
+
+// quotaCode says whether an EC2 error code is the account's quota on instances, for a launch or a start.
+func quotaCode(code string) bool {
+	switch code {
+	case "VcpuLimitExceeded", "InstanceLimitExceeded", "MaxSpotInstanceCountExceeded":
+		return true
+	}
+	return false
+}
+
+// quotaShort says whether EC2 refused a start for the account's quota (read through the SDK's retries, as capacityShort).
+func quotaShort(err error) bool { return quotaCode(errCode(err)) }
+
+// fleetShortForQuota says whether a CreateFleet came back refused for the account's quota: as the call's own error or as
+// the fleet's error for what it did not start.
+func fleetShortForQuota(errs map[string]int, err error) bool {
+	if quotaShort(err) {
+		return true
+	}
+	for code := range errs {
+		if quotaCode(code) {
+			return true
+		}
+	}
+	return false
+}
+
+// quotaClass is the quota bucket of an instance type, by its family: "m8azn.3xlarge" and "r8a.2xlarge" are both the
+// standard (A, C, D, H, I, M, R, T, Z) bucket, G and VT share one, and the other families have their own.
+func quotaClass(typ string) string {
+	fam, _, _ := strings.Cut(typ, ".")
+	if i := strings.IndexAny(fam, "0123456789-"); i >= 0 {
+		fam = fam[:i]
+	}
+	switch fam {
+	case "vt":
+		return "g"
+	case "f", "g", "p", "x", "u", "inf", "trn", "dl", "hpc", "mac":
+		return fam
+	}
+	if fam != "" && strings.Contains("acdhimrtz", fam[:1]) {
+		return "standard"
+	}
+	return fam
+}
+
+// quotaKey is the cooling of a region's quota bucket, held in iceUntil beside the pools: a zone "*" no pool has.
+func quotaKey(region, typ string) string { return region + "/*/" + quotaClass(typ) }
+
 // iceKey is a pool a stopped machine can start in: its region, zone and type.
 func iceKey(region, az, typ string) string { return region + "/" + az + "/" + typ }
 
-// iceCooled says whether a pool is cooling at now. The caller holds the lock.
+// iceCooled says whether a pool is cooling at now, itself or by its region's quota bucket. The caller holds the lock.
 func (st *DispatchSet) iceCooled(key string, now time.Time) bool {
-	until, ok := st.iceUntil[key]
-	return ok && now.Before(until)
+	if until, ok := st.iceUntil[key]; ok && now.Before(until) {
+		return true
+	}
+	if parts := strings.Split(key, "/"); len(parts) == 3 && parts[1] != "*" {
+		until, ok := st.iceUntil[quotaKey(parts[0], parts[2])]
+		return ok && now.Before(until)
+	}
+	return false
 }
 
-// coolPool cools a pool EC2 refused for capacity. The caller holds the lock.
+// coolPool cools a pool EC2 refused for capacity, or a region's quota bucket (quotaKey). The caller holds the lock.
 func (st *DispatchSet) coolPool(key string, now time.Time) {
 	if st.iceUntil == nil {
 		st.iceUntil = map[string]time.Time{}
 	}
-	if _, cooling := st.iceUntil[key]; !cooling || !st.iceCooled(key, now) {
-		slog.Warn("pool cooled: EC2 has no capacity in it", "set", st.spec.Name, "pool", key, "for", iceCool.String())
+	if until, cooling := st.iceUntil[key]; !cooling || !now.Before(until) {
+		if strings.Contains(key, "/*/") {
+			slog.Warn("quota cooled: EC2 refused for the account's quota", "set", st.spec.Name, "region_bucket", key, "for", iceCool.String())
+		} else {
+			slog.Warn("pool cooled: EC2 has no capacity in it", "set", st.spec.Name, "pool", key, "for", iceCool.String())
+		}
 	}
 	st.iceUntil[key] = now.Add(iceCool)
 }
 
-// iceClear ends a pool's cooling once EC2 placed or started a machine in it. The caller holds the lock.
+// iceClear ends a pool's cooling once EC2 placed or started a machine in it. An on-demand machine placed also shows room in
+// its region's quota bucket (a spot one does not: spot has quotas of its own). The caller holds the lock.
 func (st *DispatchSet) iceClear(m *Machine) {
 	if len(st.iceUntil) > 0 {
 		delete(st.iceUntil, iceKey(m.Region, m.AZ, m.Type))
+		if m.Lifecycle != "spot" {
+			delete(st.iceUntil, quotaKey(m.Region, m.Type))
+		}
+	}
+}
+
+// logQuota names a launch EC2 refused for the account's quota: its own line and level, for the log's readers, with no
+// notification. The cooling is the callers' (spreadRegion, whose refill cools it), and the counter is ResumeQuota's.
+func logQuota(set, region, step string, errs map[string]int, err error) {
+	if fleetShortForQuota(errs, err) {
+		slog.Warn("launch refused for the account's quota", "set", set, "region", region, "step", step, "errors", errs, "err", errString(err))
 	}
 }
 
@@ -125,7 +203,8 @@ func (st *DispatchSet) backMix(now time.Time) (have map[string]int, cooled map[s
 // region its weighted part, then the others a region's shortfall; within a region each machine goes to the pool (type,
 // zone) that holds the fewest of the pool's machines (have), types in the size's order and zones in theirs on a tie, and
 // a cooling pool takes none. A pool CreateFleet starts fewer in than asked (capacity) is returned among iced, to cool, and
-// its shortfall goes to the others.
+// its shortfall goes to the others; a refusal for the account's quota returns the region's quota bucket (quotaKey) instead,
+// and the rest of the refill leaves the region's pools of that bucket.
 func (sf *SetFleet) LaunchBackSpread(ctx context.Context, round string, n int, have map[string]int, cooled map[string]bool) (got []*Machine, iced []string) {
 	counts := map[string]int{}
 	for k, v := range have {
@@ -189,7 +268,7 @@ func (sf *SetFleet) spreadRegion(ctx context.Context, r *Region, k int, round st
 		for range k {
 			best := -1
 			for i, p := range pools {
-				if !skip[p.key] && (best < 0 || counts[p.key] < counts[pools[best].key]) {
+				if !skip[p.key] && !skip[quotaKey(r.Name, p.typ)] && (best < 0 || counts[p.key] < counts[pools[best].key]) {
 					best = i
 				}
 			}
@@ -229,7 +308,11 @@ func (sf *SetFleet) spreadRegion(ctx context.Context, r *Region, k int, round st
 				if len(ms) < a {
 					counts[p.key] -= a - len(ms)
 					skip[p.key] = true // not asked again this refill, whatever the reason
-					if fleetShortForCapacity(errs, err) {
+					switch {
+					case fleetShortForQuota(errs, err):
+						skip[quotaKey(r.Name, p.typ)] = true
+						iced = append(iced, quotaKey(r.Name, p.typ))
+					case fleetShortForCapacity(errs, err):
 						iced = append(iced, p.key)
 					}
 				}

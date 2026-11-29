@@ -598,6 +598,7 @@ func (sf *SetFleet) createFleet(ctx context.Context, r *Region, n int, kind ec2t
 		time.Sleep(time.Duration(500*(try+1)) * time.Millisecond)
 	}
 	if err != nil {
+		logQuota(sf.spec.Name, r.Name, round, nil, err)
 		return nil, nil, nil, err
 	}
 	now := time.Now()
@@ -624,6 +625,7 @@ func (sf *SetFleet) createFleet(ctx context.Context, r *Region, n int, kind ec2t
 			failed = append(failed, aws.ToString(o.Overrides.SubnetId))
 		}
 	}
+	logQuota(sf.spec.Name, r.Name, round, errs, nil)
 	return ms, errs, failed, nil
 }
 

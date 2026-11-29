@@ -586,6 +586,16 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   the pool, or a machine CreateFleet places there, ends the cooling at once. The sleeper's age still bounds it. Counted as
   `ResumeICE`, not as a fallback. `Draw` takes the size's first type's sleepers before its others. With autoscale, where a
   resume is drawn only for a waiting job, that job is still waiting after the ICE, so it stays owed and launches cold.
+- **No quota** (`hibice.go`). The account's on-demand vCPU quota (`VcpuLimitExceeded`, `InstanceLimitExceeded`; `MaxSpotInstanceCountExceeded`
+  for spot) is a refusal with nothing wrong with the sleeper, so a resume it refuses never ends one: the sleeper stays asleep and
+  counted, and the job is owed a cold launch. Unlike capacity it is the region's and the instance family's bucket's, not a zone's
+  or a type's (the standard bucket holds A, C, D, H, I, M, R, T, Z; G and VT share one; others have their own), so it cools the
+  whole bucket in the region for 10 minutes, not one pool: `Draw` and the spread refill pass over every zone and type of it, and a
+  CreateFleet refused for it, as the call's error or as the fleet's, stops the rest of that refill in the region's bucket. An
+  on-demand machine placed in the region ends the cooling at once (spot has its own quotas, so a spot one does not). Counted as
+  `ResumeQuota`, not as a fallback, and logged as `launch refused for the account's quota` and `quota cooled`, at warning level
+  with no notification. A quota hit also refuses the cold launch the job is owed; that is the quota's to raise or its running
+  machines' to end, and every tick asks again.
 - **Drawable.** `asleep` (and `HibernatedMachines`) is every machine a listing shows stopped. `/state`'s `drawable` and
   `drawable_types` (each of the size's types, at 0 too), and `DrawableMachines` by `Set` and by `Set` and `Type`, are the
   ones `Draw` would take now, by its own rule: less those past their age that wait for the ending cap and those of a
@@ -614,7 +624,7 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   several minutes, so superci-4cpu stays out of `autoscale.sizes` until it sizes the reserve by the refill's lag.
 - **Metrics** (only for a set that keeps a pool): `HibernatedTarget`, `HibernatedMachines`, `HibernatingMachines`,
   `HibernatedBooting`, `ResumingMachines`, and each minute's `Hibernations`, `HibernationFailures`, `Resumes`,
-  `ResumeFailures`, `ResumeLate`, `ResumeICE`, `ResumeFallbacks` (failed and late, not ICE) and the `ResumeLatency` histogram.
+  `ResumeFailures`, `ResumeLate`, `ResumeICE`, `ResumeQuota`, `ResumeFallbacks` (failed and late, not ICE or quota) and the `ResumeLatency` histogram.
 - **Off.** Every listing asks for stopped machines too. When a set keeps no pool (`hibernated` 0, or past the hard stop),
   each stopped pool machine is ended on that tick ("its set keeps no hibernated pool"). A stopped machine without the
   `superci-pull-hib` tag is left alone and named in the log.
