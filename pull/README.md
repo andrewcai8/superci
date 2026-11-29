@@ -1303,8 +1303,10 @@ The build id is the pin's RunsOn build plus the first 8 hex of the sha256 of the
 one build: a second run finds the images by their `superci-pull-image` tag in each region and builds nothing, and an edit to the setup or
 the list is a new build beside the old. `image.sh` never deregisters, deletes or changes an image that exists and never writes `config.json`. It makes a
 builder of the pin, applies the setup, seals it (user, key and cloud-init's record of the boot removed) and makes the candidate, tagged only
-`superci-pull-image-candidate`; then it launches three machines of the largest hibernating type of superci-4cpu and superci-8cpu: one with
-hibernation (hibernated and resumed: the same boot id and the memory it held), one launched as the fleet's are, and one of the pin, and the
+`superci-pull-image-candidate`; then it launches three machines of the largest hibernating type of superci-2cpu, superci-4cpu and superci-8cpu: one with
+hibernation (hibernated and resumed: the same boot id and the memory it held), one launched as the fleet's are, and one of the pin, and a fourth
+with hibernation of their smallest hibernating type by RAM (superci-2cpu's m8a.large, a 48 GB root), hibernated and resumed the same way,
+since hibinit-agent sizes its swap file and the kernel its image by the machine's memory. The
 normal machine must have no swap, no swap file, no `resume=`, no failed unit, the pin's disk use, exactly `hibinit-agent` more enabled and a
 boot no slower than the pin's (both measured on a second boot: a snapshot's first boots are cold, a fresh image's took about 2.5 s longer
 whatever it held). Only then is the candidate tagged `superci-pull-image` and `purpose=superci-pull`, as the pin's copies are, and copied
