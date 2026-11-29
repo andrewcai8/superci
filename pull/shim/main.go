@@ -335,6 +335,19 @@ func (o *outbox) pop() ([]byte, bool) {
 	return chunk, true
 }
 
+// requeue puts back a chunk pop returned and a send did not put on the wire, ahead of the bytes read since, so the next
+// connection sends it. Before PAIRED the chunk is already in hist and rewind replays it; a release that came after the pop
+// dropped it from there, so it returns to chunks.
+func (o *outbox) requeue(chunk []byte) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.paired {
+		return
+	}
+	o.chunks = append([][]byte{chunk}, o.chunks...)
+	o.bytes += len(chunk)
+}
+
 // rewind queues everything sent before PAIRED again, for a fresh connection.
 func (o *outbox) rewind() {
 	o.mu.Lock()
@@ -511,6 +524,7 @@ func (s *shim) serve(ctx context.Context, conn net.Conn, br *bufio.Reader) (code
 			}
 			if c, ok := s.ob.pop(); ok {
 				if send(typePipe, c) != nil {
+					s.ob.requeue(c)
 					conn.Close()
 					return
 				}

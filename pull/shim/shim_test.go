@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -419,14 +420,37 @@ func TestAnIdentityHostTheDispatcherRefusesGetsOne(t *testing.T) {
 	}
 }
 
-func TestThreeMinutesOfFailedResumeEndTheShimWithOne(t *testing.T) {
+// lostDispatcher runs a job whose dispatcher goes away for good after it paired the job and took its bytes. The shim
+// redials as soon as it sees the break, and the fake cannot know whether that redial arrives before or after its listener
+// closes, so a connection after the first is a resume the fake answers by hanging up. redialFirst holds the listener open
+// until the resume has reached the fake, which is the interleaving a loaded host makes now and then.
+func lostDispatcher(t *testing.T, redialFirst bool) {
+	t.Helper()
+	resumed := make(chan struct{})
 	g := newRig(t, "", func(c *fconn) {
+		if c.n > 0 {
+			if got := c.req.Header.Get("X-Superci-Resume"); got != "i-gone.t" {
+				t.Errorf("conn %d resumed with %q, want the pair PAIRED named", c.n, got)
+			}
+			if c.n == 1 {
+				close(resumed)
+			}
+			c.conn.Close()
+			return
+		}
 		c.up()
 		c.send(typePaired, paired("i-gone", "t"))
 		c.pipeUntil(t, "job")
 		c.send(typeStdout, []byte("x"))
-		c.conn.Close()
+		if redialFirst {
+			c.conn.Close()
+			<-resumed
+			c.fake.ln.Close()
+			return
+		}
+		// Nothing can reach the fake after its listener is closed, so the break is the only way the shim learns of it.
 		c.fake.ln.Close()
+		c.conn.Close()
 	})
 	g.pipe.WriteString("job")
 	start := time.Now()
@@ -439,6 +463,108 @@ func TestThreeMinutesOfFailedResumeEndTheShimWithOne(t *testing.T) {
 	}
 	if !strings.Contains(g.stderr.String(), "lost") {
 		t.Errorf("stderr %q says nothing for the job's log", g.stderr.String())
+	}
+}
+
+func TestThreeMinutesOfFailedResumeEndTheShimWithOne(t *testing.T) { lostDispatcher(t, false) }
+
+func TestAResumeThatReachesTheDispatcherBeforeItsListenerClosesIsNotTheFirstConnection(t *testing.T) {
+	lostDispatcher(t, true)
+}
+
+// A scriptedConn is a connection the test drives: its reads and writes go to the hooks. The shim reads, writes, closes
+// and sets deadlines on it, and nothing else.
+type scriptedConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+	read   func(p []byte) (int, error)
+	write  func(p []byte) error
+}
+
+func newScriptedConn(read func(p []byte) (int, error), write func(p []byte) error) *scriptedConn {
+	return &scriptedConn{closed: make(chan struct{}), read: read, write: write}
+}
+
+func (c *scriptedConn) Read(p []byte) (int, error) { return c.read(p) }
+
+func (c *scriptedConn) Write(p []byte) (int, error) {
+	if err := c.write(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *scriptedConn) Close() error                     { c.once.Do(func() { close(c.closed) }); return nil }
+func (c *scriptedConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedConn) SetWriteDeadline(time.Time) error { return nil }
+
+func frameBytes(typ byte, p []byte) []byte {
+	var b bytes.Buffer
+	writeFrame(&b, typ, p)
+	return b.Bytes()
+}
+
+// A chunk the shim popped after PAIRED and could not send is the only copy of those bytes: the outbox dropped it with the
+// pop, so the next connection never carried it. The test breaks the first connection's writes once PAIRED is handled,
+// pipes bytes in, and reads the outbox when the shim redials, with the first connection's writer already returned.
+func TestAPipeChunkWhoseSendFailedAfterPAIREDIsSentOnTheNextConnection(t *testing.T) {
+	g := newRig(t, "", func(c *fconn) {})
+	g.s.pingEvery = time.Hour // a PING must not be the write that fails
+	pairedHandled := make(chan struct{})
+	var failing atomic.Bool
+	reads := 0
+	first := newScriptedConn(nil, func([]byte) error {
+		if failing.Load() {
+			return errors.New("broken pipe")
+		}
+		return nil
+	})
+	first.read = func(p []byte) (int, error) {
+		// The shim reads PAIRED whole and handles it before it asks for the next header.
+		if reads++; reads == 1 {
+			return copy(p, frameBytes(typePaired, paired("i-9", "tok"))), nil
+		} else if reads == 2 {
+			close(pairedHandled)
+		}
+		<-first.closed
+		return 0, io.EOF
+	}
+	var sent syncBuf
+	sentLater := make(chan struct{})
+	var once sync.Once
+	second := newScriptedConn(func(p []byte) (int, error) {
+		<-sentLater
+		return copy(p, frameBytes(typeExit, exitFrame(0))), nil
+	}, func(p []byte) error {
+		sent.Write(p)
+		if strings.Contains(sent.String(), "later") {
+			once.Do(func() { close(sentLater) })
+		}
+		return nil
+	})
+	dials := 0
+	g.s.dial = func(ctx context.Context, resume string) (net.Conn, *bufio.Reader, error) {
+		if dials++; dials == 1 {
+			return first, bufio.NewReader(first), nil
+		}
+		g.s.ob.mu.Lock()
+		held := string(bytes.Join(g.s.ob.chunks, nil))
+		g.s.ob.mu.Unlock()
+		if resume != "i-9.tok" || held != "later" {
+			t.Errorf("redialed with resume %q and %q held, want i-9.tok and the %q whose send failed", resume, held, "later")
+			return nil, nil, dispatcherRefused{http.StatusGone}
+		}
+		return second, bufio.NewReader(second), nil
+	}
+	go func() {
+		<-pairedHandled
+		failing.Store(true)
+		g.pipe.WriteString("later")
+	}()
+	if code := g.run(t); code != 0 {
+		t.Fatalf("exit %d, want the machine's 0", code)
 	}
 }
 
