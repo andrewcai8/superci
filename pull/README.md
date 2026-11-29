@@ -712,9 +712,14 @@ an operator's pin (`autopool.go`). It is empty in `config.json`; `deploy/overrid
   size too. If a size is in both lists, autopool sets its running pool and autoscale its reserve.
 - **Scale-down never ends a machine mid-job.** The pool is only a target. `surplus` ends machines with no job (booting
   or waiting) that have been past desired for 20 s. Desired always counts every job waiting or running.
-- **Pins still win.** `POST /override?set=<set>&pool=<n>` sets the pool over the rule, for an emergency, until the config
-  changes or the listener restarts. The rule goes on measuring under the pin, so `pool=-1` returns at once to what demand
-  asks. The snapshot shows `follow: true` for a followed set.
+- **Pins still win, and restore main's behaviour.** `POST /override?set=<set>&pool=<n>` sets the pool over the rule, for
+  an emergency, until the config changes or the listener restarts (`pool=-1` drops it). While a set is pinned it has
+  main's pool and main's draw rule: the pool is the pin, and its whole shortfall resumes sleepers (`toResume` tests `pinned`),
+  not just the jobs that would wait, so `pool=30` on superci-8cpu is main's pin of 30 with main's resumes. The reserve is
+  the same either way. The rule goes on measuring under the pin, so `pool=-1` returns at once to what demand asks and to
+  autopool's draw. A pin does not remove `autopool.sizes` from the config: that still takes a release (the override is
+  baked into the image), and a restart drops the pin and returns the set to the rule. The snapshot shows `follow: true`
+  for a followed set, pinned or not.
 - **Restarts.** The pool is carried like a burst: the next listener holds it for its first window.
 - **Why superci-4cpu keeps its pin.** A 4cpu resume is cheap (128 s of an m8azn.xlarge, about $0.015) and fast (8 s), and
   its reserve is 300 m8azn.xlarge sleepers. Replayed on that reserve, the pin of 25 with main's draw, every top-up a resume,

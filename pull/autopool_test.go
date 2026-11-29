@@ -107,13 +107,13 @@ func TestAFollowedSetResumesOnlyForAWaitingJobAndKeepsItsReserve(t *testing.T) {
 	now := time.Now()
 	sleepers := []string{"i-0h1", "i-0h2", "i-0h3", "i-0h4"}
 	st := hibDispatchSet(4, sleepers...)
-	st.SetFollow(true)
+	st.SetFollow(true, false)
 	st.SetPool(2)
 	if resume, _, n := st.Plan(now); len(resume) != 0 || n != 2 {
 		t.Fatalf("no job waiting: resumed %d and launched %d cold, want the pool's 2 launched cold", len(resume), n)
 	}
 	st2 := hibDispatchSet(4, sleepers...)
-	st2.SetFollow(true)
+	st2.SetFollow(true, false)
 	st2.SetPool(2)
 	waitJob(st2, "job-1", now)
 	if resume, _, n := st2.Plan(now); len(resume) != 1 || n != 2 {
@@ -123,8 +123,8 @@ func TestAFollowedSetResumesOnlyForAWaitingJobAndKeepsItsReserve(t *testing.T) {
 		t.Fatalf("reserve target %d, want hibernated (4): autopool sizes the running pool only", st2.backTarget())
 	}
 	st3 := hibDispatchSet(4, sleepers...)
-	st3.SetFollow(true)
-	st3.SetFollow(false)
+	st3.SetFollow(true, false)
+	st3.SetFollow(false, false)
 	st3.SetPool(2)
 	if resume, _, n := st3.Plan(now); len(resume) != 2 || n != 0 {
 		t.Fatalf("autopool off again: resumed %d and launched %d cold, want main's whole deficit resumed", len(resume), n)
@@ -137,7 +137,7 @@ func TestAFollowedSetResumesOnlyForAWaitingJobAndKeepsItsReserve(t *testing.T) {
 func TestShrinkingAFollowedPoolNeverEndsAMachineWithAJob(t *testing.T) {
 	now := time.Now()
 	st := dispatchSet("i-0a", "i-0b", "i-0c", "i-0d")
-	st.SetFollow(true)
+	st.SetFollow(true, false)
 	for _, id := range []string{"i-0a", "i-0b", "i-0c", "i-0d"} {
 		conn, _ := net.Pipe()
 		st.waiting(st.machines[id], &wire{conn: conn, done: make(chan struct{})}, now)
@@ -355,7 +355,7 @@ func TestAFollowedSetResumesOnlyWhatDrawableAllowsAndTheSnapshotCountsTheSame(t 
 	st.mu.Lock()
 	st.coolPool(iceKey("us-east-1", "us-east-1b", "m8a.2xlarge"), now)
 	st.mu.Unlock()
-	st.SetFollow(true)
+	st.SetFollow(true, false)
 	st.SetPool(0)
 	for i := range 5 {
 		waitJob(st, fmt.Sprintf("job-%d", i), now)
@@ -371,5 +371,28 @@ func TestAFollowedSetResumesOnlyWhatDrawableAllowsAndTheSnapshotCountsTheSame(t 
 		if m.AZ == "us-east-1b" || m.Born.Before(now.Add(-time.Hour)) {
 			t.Errorf("Draw resumed %s in %s born %s: of the cooling pool or past its age", m.ID, m.AZ, m.Born.Format(time.RFC3339))
 		}
+	}
+}
+
+// A step down never takes the pool below need: with need still between the stepped value and the pool, the pool lands
+// on need, not on the step (max(need, target-step), autopool.go).
+func TestAFollowedPoolStepsDownToNeedAndNoFurtherWhenNeedIsAboveTheStep(t *testing.T) {
+	t0 := time.Now()
+	st := dispatchSet()
+	arriveAt(st, 20, t0)
+	at := func(d time.Duration) int { return st.Follow(t0.Add(d), testFollow, 0, 200) }
+	if n := at(0); n != 20 {
+		t.Fatalf("20 jobs at once: pool %d, want 20", n)
+	}
+	if n := at(2 * time.Minute); n != 20 {
+		t.Fatalf("need fell to 0 with the window: pool %d, want 20 held", n)
+	}
+	arriveAt(st, 17, t0.Add(11*time.Minute+50*time.Second))
+	if n := at(11*time.Minute + 55*time.Second); n != 20 {
+		t.Fatalf("need below the pool for 9 m 55 s: pool %d, want 20 held", n)
+	}
+	// A quarter of 20 is 5, so the step lands on 15, below need's 17: the pool stops at 17.
+	if n := at(12 * time.Minute); n != 17 {
+		t.Fatalf("a step of 5 from 20 with need 17: pool %d, want need's 17", n)
 	}
 }

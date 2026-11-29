@@ -488,13 +488,14 @@ func (st *DispatchSet) backTarget() int {
 }
 
 // toResume is how many sleepers Draw may resume now: the running pool's whole deficit, or with autoscaling or autopool
-// only the jobs waiting that no machine will reach sooner than a resume (one waiting on /work, resuming, or booting and
-// due within resumeSoon by the set's launch time). The rest of the deficit, the pool's own replacements, launches cold:
+// (not while an operator pins the autopool set's pool, which draws as main does) only the jobs waiting that no machine
+// will reach sooner than a resume (one waiting on /work, resuming, or booting and due within resumeSoon by the set's
+// launch time). The rest of the deficit, the pool's own replacements, launches cold:
 // it costs a boot, where a resume costs a refill's boot, its wait for EC2 to take its hibernation and the hibernation.
 // The caller holds the lock.
 func (st *DispatchSet) toResume(now time.Time) int {
 	n := st.desired() - st.live()
-	if !(st.auto || st.follow.on) || n <= 0 {
+	if !(st.auto || (st.follow.on && !st.follow.pinned)) || n <= 0 {
 		return n
 	}
 	launch := st.launchTime(launchDefault)

@@ -27,9 +27,10 @@ import (
 //
 // A size autopool names also takes autoscale's draw rule (toResume): only a job that would wait resumes a sleeper, and
 // the pool's own top-ups launch cold. Its hibernated reserve is untouched: sizes.<label>.hibernated, or autoscale's
-// profile where autoscale.sizes names the size too. A pin (POST /override?set=&pool=) still sets the pool, over the
-// rule, until the config changes or the listener restarts; the rule goes on measuring under it, so dropping the pin
-// (pool=-1) returns at once to what demand asks.
+// profile where autoscale.sizes names the size too. A pin (POST /override?set=&pool=) sets the pool over the rule
+// and takes the set back to main's draw rule, where the pool's whole shortfall resumes sleepers, until the config
+// changes or the listener restarts; the rule goes on measuring under it, so dropping the pin (pool=-1) returns at once
+// to what demand asks and to its draw rule.
 type AutoPoolRule struct {
 	Sizes    []string `json:"sizes"`
 	Quantile float64  `json:"quantile"`
@@ -75,22 +76,24 @@ func (r AutoPoolRule) validate(sizes map[string]SizeConfig) error {
 
 // followed is a set's autopool state: the pool it holds, since when need has been below it, and its last step down.
 type followed struct {
-	on     bool
+	on bool
+	// pinned says the operator pins the set's pool (setPools): the set keeps measuring, but draws as main does.
+	pinned bool
 	target int
 	below  time.Time
 	down   time.Time
 }
 
-// SetFollow turns autopool on or off for the set: on, only a job that would wait draws a sleeper (toResume). Off, its
-// state is dropped, so turning it on again starts from need.
-func (st *DispatchSet) SetFollow(on bool) {
+// SetFollow turns autopool on or off for the set: on, only a job that would wait draws a sleeper (toResume), unless
+// pinned, when the set draws as main does. Off, its state is dropped, so turning it on again starts from need.
+func (st *DispatchSet) SetFollow(on, pinned bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if !on {
 		st.follow = followed{}
 		return
 	}
-	st.follow.on = true
+	st.follow.on, st.follow.pinned = true, pinned
 }
 
 // Follow is the running pool autopool's rule holds at now (AutoPoolRule), within floor and top: the hour's bounds.
