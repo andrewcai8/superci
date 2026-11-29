@@ -55,7 +55,7 @@ type DispatchSet struct {
 	toPark       []*dmachine
 	resumeWaits  []float64
 	drawOff      bool                 // an operator turned the pool's draws off (POST /override draw=off): Draw resumes nothing
-	iceUntil     map[string]time.Time // by pool (iceKey): no sleeper of it is drawn, and the spread refill skips it, until then
+	iceUntil     map[string]time.Time // by pool (iceKey) or a region's quota bucket (quotaKey): none of it is drawn, and the spread refill skips it, until then
 	owed         int                  // failed or late resumes not yet launched cold for: Draw leaves them to Deficit
 	// The hibernated pool's bound on age asleep (hibage.go): the image and launch template version the set launches now, by
 	// region and type, and when each machine ended for age or a release in the last minute.
@@ -129,6 +129,9 @@ type DispatchCounts struct {
 	// ResumeICE is resumes EC2 refused for capacity in the sleeper's pool (InsufficientInstanceCapacity): the sleeper is
 	// kept, and the job owed a cold launch. Not a fallback (ResumeFallbacks is failed and late).
 	ResumeICE int
+	// ResumeQuota is resumes EC2 refused for the account's vCPU quota (VcpuLimitExceeded): the sleeper is kept, its region's
+	// quota bucket cools, and the job is owed a cold launch. Not a fallback.
+	ResumeQuota int
 	// Asleep machines ended for their age, and for a release (an image or launch template version the set no longer
 	// launches): the bound on a hibernated machine's age (hibage.go).
 	ExpiredAge   int
