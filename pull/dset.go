@@ -92,6 +92,11 @@ type dmachine struct {
 	parkAfter time.Time // of the hibernated pool: no hibernation is asked before this (a not-ready refusal)
 	parkTries int       // not-ready refusals of its hibernation so far
 	parkedAt  time.Time // when EC2 took its hibernation
+	// refill says it is a refill of the hibernated pool a listing found still booting after a restart (adoptParked): the
+	// process before may have asked its hibernation already, so it parks at /work even with a job waiting, and a listing
+	// that shows it stopping or stopped is its sleep. It ends when it parks, sleeps, or a job of the process before
+	// reattaches to it.
+	refill bool
 }
 
 type machinePhase int
@@ -245,7 +250,7 @@ func (st *DispatchSet) Seen(region string, listed []*Machine, began, now time.Ti
 		if m == nil {
 			m = &dmachine{Machine: l, since: now}
 			if l.Hib {
-				m = adoptParked(l, now)
+				m = adoptParked(l, now, st.backReserved[l.Round] == 0 && st.pairs[l.ID] == nil)
 				if m.phase == mHibernated {
 					st.hibProven = true // a machine of the pool went to sleep before this process
 				}
@@ -261,7 +266,7 @@ func (st *DispatchSet) Seen(region string, listed []*Machine, began, now time.Ti
 			continue
 		}
 		if l.Hib {
-			st.listedParked(m, l.State)
+			st.listedParked(m, l.State, now)
 		}
 		m.IP, m.Type, m.AZ, m.Lifecycle, m.Seen = l.IP, l.Type, l.AZ, l.Lifecycle, now
 		m.Born, m.Image = bornImage(m.Machine, l)
@@ -333,7 +338,7 @@ func (st *DispatchSet) waiting(m *dmachine, mw *wire, now time.Time) bool {
 		}
 	}
 	switch {
-	case m.back && !st.wanted(now):
+	case m.back && (m.refill || !st.wanted(now)):
 		st.park(m, mw, now)
 	case m.phase == mResuming:
 		st.resumeWaits = append(st.resumeWaits, now.Sub(m.resumed).Seconds())
@@ -674,6 +679,9 @@ func (st *DispatchSet) adopt(inst, token, job string, c jobClaim, now time.Time)
 	}
 	if _, gone := st.ended[job]; gone {
 		return nil
+	}
+	if m := st.machines[inst]; m != nil && m.refill { // a refill that took a job before the restart: it is no refill
+		m.back, m.refill = false, false
 	}
 	s := &session{set: st, id: job, head: jobHead{ID: job, Run: c.Run, Name: c.Name, Repo: c.Repo, WorkflowRef: c.Ref, Event: c.Event}, agent: c.Agent, machine: inst,
 		token: token, phase: running, handed: now, arrived: now, live: true, away: [2]time.Time{now, now}, adopted: true}

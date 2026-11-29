@@ -582,6 +582,19 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   then 60 s, until 6 minutes after its launch, and only then ended (only one EC2 named; a machine left out by its age, or
   by a refusal that names none, is never ended for it). Any other refusal ends it at once, and counts toward the
   breaker. A hibernation EC2 took but has not listed stopped within 3 minutes of the call ends the machine too.
+- **Restart.** A new listener adopts the pool from its first listing: a machine EC2 lists stopped is asleep, one stopping is
+  hibernating, and one running or pending is a refill still booting when it was never resumed (its LaunchTime within a minute
+  of its root volume's attach time: a start moves LaunchTime and never the attach, and a resumed sleeper's start is at least
+  its boot, EC2's not-ready window and its hibernation, about 1m48s, after it) and no job of the old process is reattached to
+  it. A refill counts in the reserve (`back_booting`), so the refill launches none for it, and at `/work` it parks even with
+  a job waiting, since the old process may already have asked its hibernation; a listing that shows it stopping or stopped
+  makes it hibernating (timed by the 3 minutes from that listing) or asleep. A refill whose job reattaches leaves the reserve.
+  The surplus trim skips a refill (it neither ends one nor counts it), so turning the pool off or lowering its reserve at
+  a restart cannot end one whose job's agent has not reconnected: it is trimmed once it parks, and a refill that does neither
+  ends as "no connection".
+  A running pool machine resumed before, or whose listing shows no root attach time, is a running machine of the set, as
+  any is: unknown is used. Before this, every in-flight refill came to `/work` as a running machine and the refill launched
+  one more for each (Nov 29 02:26Z: 135 launched two seconds after the start, 145 idle against a pool of 25).
 - **Resume.** Each launcher tick draws the oldest hibernated machines for the running pool's deficit before it launches
   cold (`Plan`): a resuming machine counts as supply. Starts are batched (50 a call) and a throttle is asked again with
   backoff, so none is dropped. The agent sees that it slept (`CLOCK_BOOTTIME` past `CLOCK_MONOTONIC`) and asks

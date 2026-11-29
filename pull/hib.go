@@ -37,6 +37,10 @@ import (
 //   - A resume EC2 refuses, or one whose machine has not asked /work within resumeLate, is ended: it stops counting, and
 //     the next Plan launches cold for it (st.owed), never another resume. A hibernation EC2 refuses, or that EC2 has not finished within parkLate,
 //     ends its machine too.
+//   - A restart adopts what the first listing shows (adoptParked): stopped asleep, stopping hibernating, and running or
+//     pending on its first launch with no job reattached a refill still booting, which parks at /work even with a job
+//     waiting (the process before may have asked its hibernation). A machine resumed before, or whose resume is unknown,
+//     is a running machine of the set.
 
 const (
 	// resumeLate is how long a resumed machine has to ask /work. The lab's resumes of hydrated, pinned machines on
@@ -579,7 +583,7 @@ func (st *DispatchSet) LaunchedBack(round string, got []*Machine, now time.Time)
 // park takes a pool machine that came to /work for its hibernation (waiting's caller holds the lock): it is never
 // in the idle queue, and its connection is left to break when it sleeps.
 func (st *DispatchSet) park(m *dmachine, mw *wire, now time.Time) {
-	m.wire, m.phase, m.since = mw, mHibernating, now
+	m.wire, m.phase, m.since, m.refill = mw, mHibernating, now, false
 	st.toPark = append(st.toPark, m)
 }
 
@@ -876,8 +880,10 @@ func (st *DispatchSet) expire(now time.Time) {
 }
 
 // listedParked is what a listing of a pool machine says: stopped once its hibernation is done. One running that sleeps
-// in this process was started by someone else, and one leaving running for good ends.
-func (st *DispatchSet) listedParked(m *dmachine, state string) {
+// in this process was started by someone else, and one leaving running for good ends. A refill adopted booting after a
+// restart (adoptParked) that EC2 lists stopping or stopped had its hibernation taken by the process before: it is
+// hibernating, timed by parkLate from this listing, or asleep.
+func (st *DispatchSet) listedParked(m *dmachine, state string, now time.Time) {
 	switch {
 	case m.phase == mHibernating && state == string(ec2types.InstanceStateNameStopped):
 		m.phase = mHibernated
@@ -886,34 +892,70 @@ func (st *DispatchSet) listedParked(m *dmachine, state string) {
 		st.end(m, "it runs, and was not resumed by this listener")
 	case m.back && (state == string(ec2types.InstanceStateNameShuttingDown) || state == string(ec2types.InstanceStateNameTerminated)):
 		st.end(m, "EC2 lists it "+state)
+	case m.refill && m.phase == mBooting && state == string(ec2types.InstanceStateNameStopping):
+		m.phase, m.parkedAt, m.refill = mHibernating, now, false
+	case m.refill && m.phase == mBooting && state == string(ec2types.InstanceStateNameStopped):
+		m.phase, m.refill = mHibernated, false
+		st.parkDone()
 	}
 }
 
+// freshLaunch is how far apart a pool machine's LaunchTime and its root volume's attach time (Born) may be for it to be
+// never resumed. EC2 sets LaunchTime again on each start, and the attach time is the first launch's (rootAttached), so on
+// a first launch the two are the same launch, seconds apart at most (inferred: EC2 attaches the root while the instance
+// is pending). A resumed sleeper's LaunchTime is at least its boot, EC2's not-ready-to-hibernate window and its
+// hibernation after its Born: the lab's machines were still refused at 1m41s and the hibernation took 7 s or more (hibReady,
+// parkLate), so at least 1m48s. A minute is past the first and under the second.
+const freshLaunch = time.Minute
+
+// neverResumed says whether a listed pool machine is still on its first launch: its LaunchTime and root attach time are
+// within freshLaunch. A listing that shows no attach time (or no LaunchTime) leaves it unknown, which reads as resumed.
+func neverResumed(l *Machine) bool {
+	if l.Born.IsZero() || l.Launched.IsZero() {
+		return false
+	}
+	d := l.Launched.Sub(l.Born)
+	return d <= freshLaunch && d >= -freshLaunch
+}
+
 // adoptParked is a pool machine a listing found that this process did not launch, as after a restart: one stopped or
-// stopping sleeps (a running one is any machine of the set, which comes to /work).
-func adoptParked(l *Machine, now time.Time) *dmachine {
+// stopping sleeps. One running or pending that was never resumed (neverResumed) and that may be a refill (no round of
+// this process launched it, and no job of the process before is reattached to it) is a refill still booting: it is the
+// pool's, not the running pool's supply, and it parks when it comes to /work (dmachine.refill). Any other running one, a
+// sleeper the process before resumed or one whose resume is unknown, is any machine of the set, which comes to /work.
+func adoptParked(l *Machine, now time.Time, mayRefill bool) *dmachine {
 	m := &dmachine{Machine: l, since: now}
 	switch l.State {
 	case string(ec2types.InstanceStateNameStopped):
 		m.back, m.phase = true, mHibernated
 	case string(ec2types.InstanceStateNameStopping):
 		m.back, m.phase = true, mHibernating
+	case string(ec2types.InstanceStateNameRunning), string(ec2types.InstanceStateNamePending):
+		m.back = mayRefill && neverResumed(l)
+		m.refill = m.back
 	}
 	return m
 }
 
 // backSurplus ends the newest pool machines past the pool's target. A set that keeps no pool (hibernated 0, or past the
-// hard stop) ends every one a listing shows, asleep or not, so turning a pool off strands none.
+// hard stop) ends every one a listing shows, asleep or not, so turning a pool off strands none. A refill adopted after a
+// restart (dmachine.refill) is neither ended nor counted here: the process before may have handed it a job whose agent has
+// not reconnected yet, and ending it would lose that job (410 to the resume). It parks at /work and is trimmed from then
+// on, its job's reattach clears it (adopt), and one that does neither ends as "no connection" (Reconcile).
 func (st *DispatchSet) backSurplus() {
-	excess := st.backLive() - st.backTarget()
-	if excess <= 0 {
-		return
-	}
+	refills := 0
 	var back []*dmachine
 	for _, m := range st.machines {
-		if m.back && m.phase != mEnding {
+		switch {
+		case m.back && m.phase != mEnding && m.refill:
+			refills++
+		case m.back && m.phase != mEnding:
 			back = append(back, m)
 		}
+	}
+	excess := st.backLive() - refills - st.backTarget()
+	if excess <= 0 {
+		return
 	}
 	slices.SortFunc(back, func(a, b *dmachine) int { return b.Launched.Compare(a.Launched) })
 	why := "the hibernated pool's surplus"
