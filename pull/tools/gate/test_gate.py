@@ -5096,5 +5096,162 @@ class TokenOnTheListener(unittest.TestCase):
         self.assertIn("localhost:8080/github/token?scope=variables", calls[0])
 
 
+class CostIsReportOnly(unittest.TestCase):
+    """andrew's ruling (Nov 29): about as fast and reliable is good enough, so cost never holds, demotes or rolls back a key. A split whose superci legs
+    cost hundreds of times Blacksmith's is still KEEP and ramp-ready, which is what canaryd promotes on, and its cost is printed beside the verdict."""
+    job, workflow = SplitWindow.job, SplitWindow.workflow
+    setUp, run_gate, line = SplitWindow.setUp, SplitWindow.run_gate, SplitWindow.line
+
+    def window(self, usd):
+        """12 runs a half, each with 8 shards of 8cpu legs of equal walls on both fleets, and a job.record of each superci leg costing `usd`."""
+        runs, records = [], []
+        for half, first in (("superci", 100), ("blacksmith", 200)):
+            for r in range(12):
+                rid, jobs = first + r, []
+                for k in range(8):
+                    at, wall = NOW - 3000 + 60 * r, 60.0 * (1 + 0.01 * ((r + k) % 5))
+                    label = "superci-8cpu" if half == "superci" else "blacksmith-8vcpu-ubuntu-2404"
+                    j = gh_job(rid * 100 + k, rid, 1, "success", at, at + 2, at + 2 + wall, fleet=half, name=f"unit-tests ({k}, {label}, 8)", sha=f"sha{rid}", branch="pr")
+                    j.update(labels=[label], steps=[], **({"runner_name": f"superci-id-8cpu-{k}"} if half == "superci" else {}))
+                    jobs.append(j)
+                    if half == "superci":
+                        records.append({"run": rid, "job": f"rec-{rid}-{k}", "name": j["name"], "labels": [label], "runner": j["runner_name"], "conclusion": "success",
+                                        "workflow_ref": "Authentic-Intelligence/megpt-mono/.github/workflows/lint-test-backend.yml@refs/pull/1/merge",
+                                        "queue_time": j["created_at"], "start_time": j["started_at"], "finish_time": j["completed_at"], "partial": False, "dispatch": True,
+                                        "queue_ms": 2000, "wall_ms": int(wall * 1000), "set": "superci-8cpu", "usd": usd, "busy_usd": usd})
+                runs.append((rid, "pr", "success", jobs))
+        return runs, records
+
+    def test_a_key_far_over_blacksmiths_cost_is_still_kept_and_ramp_ready(self):
+        lines, saved = {}, G.window_spend
+        self.addCleanup(setattr, G, "window_spend", saved)
+        for usd in (0.001, 5.0):
+            runs, records = self.window(usd)
+            G.window_spend = lambda profile, lo, hi, usd=usd: (usd * 96 * 10, 24, 24)  # the listener's SpendPerHourUSD over the window: idle pools included, ten times the jobs'
+            code, out = self.run_gate(runs, records=records)
+            self.assertEqual(code, G.KEEP, out)
+            lines[usd] = (self.line(out, "canary "), self.line(out, "  cost superci-8cpu"))
+        self.assertEqual(lines[5.0][0], "canary unit-tests@50: KEEP   [ramp: ready]", "a promotable KEEP (canaryd.promotable) at any cost")
+        self.assertEqual(lines[5.0][0], lines[0.001][0], "the verdict is the same at a fifth of a cent a job and at $5")
+        ratio = float(re.search(r"busy ([\d.]+)x", lines[5.0][1]).group(1))
+        self.assertGreater(ratio, 100, f"superci is far over Blacksmith's cost, and the check says so: {lines[5.0][1]}")
+        self.assertRegex(out, r"cost of the window .*: AWS \d{3,}\.\d\dx", "the window's whole spend too, report-only")
+
+# GitHub for gate.py run as the canary runs it: a world file of runs and their jobs, the App's core budget (START less each read), and a log of
+# each read with the budget left before it. GET /rate_limit is no read, as on GitHub.
+WORLD_GH = r'''#!/usr/bin/env python3
+import fcntl, json, os, re, sys
+from datetime import datetime, timezone
+w = json.load(open(os.environ["WORLD"]))
+args = sys.argv[1:]
+lock = open(os.environ["WORLD"] + ".lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX)  # gate.py reads with 12 workers: the budget is one counter
+count = int(open(os.environ["WORLD"] + ".count").read() or 0) if os.path.exists(os.environ["WORLD"] + ".count") else 0
+if args[:2] == ["api", "rate_limit"]:
+    print(w["start"] - count); sys.exit(0)
+path = next(a for a in args[1:] if a.startswith("repos/"))
+open(os.environ["WORLD"] + ".count", "w").write(str(count + 1))
+open(os.environ["WORLD"] + ".log", "a").write(f"{w['start'] - count}\t{path}\n")
+lock.close()
+ts = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+m = re.search(r"actions/workflows/([^/]+)/runs\?created=([^.]+)\.\.([^&]+)&per_page=(\d+)(?:&page=(\d+))?", path)
+if m:
+    runs = [r for r in w["runs"] if ts(m.group(2)) <= ts(r["created_at"]) <= ts(m.group(3))]
+    per, page = int(m.group(4)), int(m.group(5) or 1)
+    print(json.dumps({"total_count": len(runs), "workflow_runs": runs[(page - 1) * per: page * per]})); sys.exit(0)
+m = re.search(r"actions/runs/(\d+)/jobs", path)
+if m:
+    jobs = w["jobs"].get(m.group(1), [])
+    print(json.dumps({"total_count": len(jobs), "jobs": jobs})); sys.exit(0)
+print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
+'''
+
+
+class CanaryReads(unittest.TestCase):
+    """gate.py's GitHub reads as the canary makes them at about 120 keys: one listing of a workflow a tick for every check of it, a run's jobs
+    read once, when it has ended, and no read once the App's budget is down to the floor (--min-remaining)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "bin"))
+        with open(os.path.join(self.tmp, "bin", "gh"), "w") as fh:
+            fh.write(WORLD_GH)
+        os.chmod(os.path.join(self.tmp, "bin", "gh"), 0o755)
+        self.world, self.limits = os.path.join(self.tmp, "world.json"), os.path.join(self.tmp, "limits.tsv")
+        with open(self.limits, "w") as fh:
+            fh.write("lint-test-backend.yml\tverify-tools\t200\tx\n")
+        self.now = time.time()
+
+    def set_world(self, runs, start=4000, done=lambda r: True):
+        jobs = {}
+        for r in runs:
+            t = T.iso(T.ts(r["created_at"]) + 5)
+            jobs[str(r["id"])] = [dict(gh_job(r["id"] * 10 + k, 0, 1, "success" if done(r) else None, 0, 1, 61, fleet="blacksmith"), run_id=r["id"], name=name,
+                                       created_at=r["created_at"], started_at=t, completed_at=T.iso(T.ts(t) + 60) if done(r) else None)
+                                  for k, name in enumerate(("verify-tools", "mind-snapshot"))]
+            r["status"] = "completed" if done(r) else "in_progress"
+        with open(self.world, "w") as fh:
+            json.dump({"start": start, "runs": runs, "jobs": jobs}, fh)
+
+    def runs(self, n):
+        return [{"id": 100 + i, "created_at": T.iso(self.now - 7000 + 20 * i), "head_branch": "main", "head_sha": f"s{i}", "event": "pull_request"} for i in range(n)]
+
+    def gate(self, job, *extra):
+        env = dict(os.environ, PATH=os.path.join(self.tmp, "bin") + os.pathsep + os.environ["PATH"], WORLD=self.world)
+        return subprocess.run([sys.executable, "-B", os.path.join(HERE, "gate.py"), "--cache", os.path.join(self.tmp, "cache"), "job", job, "--branch-glob", "*",
+                               "--limits", self.limits, "--superci-source", "github", "--since", T.iso(self.now - 7200), *extra],
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def reads(self):
+        try:
+            with open(self.world + ".log") as fh:
+                out = [line.rstrip("\n").split("\t") for line in fh]
+        except FileNotFoundError:
+            out = []
+        open(self.world + ".log", "w").close()
+        return [(int(left), path) for left, path in out]
+
+    def test_the_budget_stops_reads_before_the_floor(self):
+        self.set_world(self.runs(300), start=1700)
+        p = self.gate("verify-tools", "--min-remaining", "1500", "--split", "50")
+        reads = self.reads()
+        self.assertEqual(p.returncode, 2, p.stdout[-500:] + p.stderr[-500:])
+        self.assertIn("used up to its floor", p.stderr)
+        self.assertTrue(reads, "it read until the floor")
+        self.assertGreater(min(left for left, _ in reads), 1500, "no read was made with 1,500 or fewer left: the last one left 1,500 at least")
+        self.assertLess(len(reads), 1 + 3 + 300, "and it stopped before reading every run's jobs")
+
+    def test_the_checks_of_a_tick_share_one_listing_and_read_a_run_once_it_has_ended(self):
+        runs = self.runs(30)
+        self.set_world(runs, done=lambda r: r["id"] < 125)
+        tick = str(int(self.now))
+        self.gate("verify-tools", "--split", "50", "--share-tick", tick, "--min-remaining", "1500")
+        first = [path for _, path in self.reads()]
+        self.assertEqual(sum("/runs?" in path for path in first), 2, f"one listing: its total, then its one page ({first})")
+        self.assertEqual(sorted(int(path.split("runs/")[1].split("/")[0]) for path in first if "/jobs" in path), list(range(100, 125)),
+                         "the jobs of each ended run, and of no run in flight")
+        self.gate("mind-snapshot", "--split", "50", "--share-tick", tick, "--min-remaining", "1500")
+        self.assertEqual(self.reads(), [], "a second key of the workflow in the same tick reads nothing")
+        self.set_world(runs)  # the 5 runs in flight have ended
+        self.gate("verify-tools", "--split", "50", "--share-tick", str(int(self.now) + 900), "--min-remaining", "1500")
+        later = [path for _, path in self.reads()]
+        self.assertEqual(sum("/runs?" in path for path in later), 2, later)
+        self.assertEqual(sorted(int(path.split("runs/")[1].split("/")[0]) for path in later if "/jobs" in path), list(range(125, 130)),
+                         "the next tick reads the runs that ended since, and no run already read")
+
+
+    def test_a_plain_keys_baseline_is_listed_once_and_only_its_recent_window_each_tick(self):
+        runs = [{"id": 100 + i, "created_at": T.iso(self.now - 30 * 3600 + 3600 * i), "head_branch": "main", "head_sha": f"s{i}", "event": "pull_request"} for i in range(30)]
+        self.set_world(runs)
+        since = T.iso(self.now - 4 * 3600)
+        for tick in (int(self.now), int(self.now) + 900):
+            self.gate("verify-tools", "--baseline-until", since, "--share-tick", str(tick), "--window-hours", "24", "--min-remaining", "1500")
+            listings = [path for _, path in self.reads() if "/runs?" in path]
+            if tick == int(self.now):
+                self.assertTrue(any(T.iso(self.now - 28 * 3600)[:13] in p for p in listings), f"the baseline's own window is listed ({listings})")
+            else:
+                self.assertEqual(len(listings), 2, f"the next tick lists only the runs since the last listing ({listings})")
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,9 @@
 #                           is in no entry) and unset. canaryd.py, the listener's timer, keeps them as the canary's state.
 #   ONCE=1                  one tick, then exit 0 (or 3 under STOP_ON_ROLLBACK), however far UNTIL is: canaryd.py keeps the schedule itself.
 #   GATE_CACHE=<dir>        gate.py's --cache, its cache of GitHub answers (canaryd.py gives it a directory it prunes); unset, gate.py's default.
+#   GATE_JOB, GATE_JOB_NAME  the job id and the GitHub name of its legs the gate judges (canaryd.py takes both, and WORKFLOW, from keymap.py); unset, the JOB's key.
+#   GATE_SHARE_TICK=<epoch>  the canaryd tick this check is one of: the gate shares the tick's listing of the workflow and judges finished runs (gate.py --share-tick).
+#   GATE_WINDOW_HOURS=<h>   judge at most the last h hours (gate.py --window-hours).
 # A re-route by hand uses the same token and the same fallback, with no watch, no aws and no actions token:
 #   pull/tools/gate/canary.sh set '["test-go","unit-tests@50"]'    # SUPERCI_JOBS := that JSON array of entries: a job, or a job@10, job@50 or job@90 (any other @ is refused)
 #   pull/tools/gate/canary.sh unset                                # delete SUPERCI_JOBS: every job back to Blacksmith
@@ -276,7 +279,9 @@ while [ "$(date -u +%s)" -lt "$until_s" ]; do
     left=$(ghr api rate_limit --jq .resources.core.remaining) # the budget of the token the check reads with
     [ "$left" -ge 1500 ] || { nocheck "$job" "skipped, $left GitHub reads left"; continue; }
     out="$log/canary-${job//[^A-Za-z0-9._-]/_}-$(date -u +%H%M).txt"
-    gargs=(job "${job%%@*}" --workflow "${WORKFLOW:-lint-test-backend.yml}" --branch-glob '*' --since "$since")
+    # canaryd.py names the key's own workflow, job and leg name (keymap.py), the tick its reads are shared in, and the window it judges; the gate stops reading at the floor too
+    gargs=(job "${GATE_JOB:-${job%%@*}}" --workflow "${WORKFLOW:-lint-test-backend.yml}" ${GATE_JOB_NAME:+--job-name "$GATE_JOB_NAME"} ${GATE_SHARE_TICK:+--share-tick "$GATE_SHARE_TICK"}
+      ${GATE_WINDOW_HOURS:+--window-hours "$GATE_WINDOW_HOURS"} --min-remaining 1500 --branch-glob '*' --since "$since")
     if [ "${job%%@*}" = "$job" ]; then gargs+=(--baseline-until "$since"); else gargs+=(--split "${job#*@}"); fi # a split has one window and no earlier baseline
     python3 -B "$here/gate.py" --profile ci-runners ${pt[@]+"${pt[@]}"} ${GATE_CACHE:+--cache "$GATE_CACHE"} "${gargs[@]}" --canary ${LIMITS:+--limits "$LIMITS"} >"$out" 2>&1
     code=$?

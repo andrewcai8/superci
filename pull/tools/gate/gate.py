@@ -15,7 +15,9 @@ only, CloudWatch, EC2-adjacent S3 listings and alarms of the ci-runners account 
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import dataclasses
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -24,6 +26,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "timeline"))
@@ -1204,6 +1207,8 @@ class NameReader:
             return Read(why=f"not read: the {self.limit} log reads of --max-test-reads are used up")
         except UnicodeDecodeError as e:
             return Read(why=f"log not read (it is not valid UTF-8: {str(e)[:100]})")
+        except BudgetFloor:
+            raise
         except SystemExit as e:
             if "budget is used up" in str(e) or "rate limit" in str(e).lower():
                 raise SystemExit(f"stopping: {e}")
@@ -1646,11 +1651,114 @@ def runs_of(gh, workflow, lo, hi):
         page += 1
 
 
+def job_matcher(pattern):
+    """A test of a GitHub job name: is it a leg of the job named `pattern`? A plain name is matches()'s rule; a name with `*` (keymap.py's
+    pattern of a name written with an expression, `page *`) matches anything there, with GitHub's ` (<matrix values>)` after it or not."""
+    if "*" not in pattern:
+        return lambda name: matches(name, pattern)
+    rx = re.compile("".join(".*" if part == "*" else re.escape(part) for part in re.split(r"(\*)", pattern)) + r"(?: \(.*\))?")
+    return lambda name: rx.fullmatch(name) is not None
+
+
+class BudgetFloor(SystemExit):
+    """The App's core read budget is down to the floor this command keeps: no more GitHub reads. Exit 2, a refusal (no check), never a verdict."""
+
+
+class ReadBudget:
+    """GitHub.guard: before every STEP-th call it asks GET /rate_limit (which no budget counts) and refuses the call when fewer than floor + STEP
+    core reads remain. Calls are counted under a lock, so jobs_of's workers make at most STEP calls between two asks, and the command never
+    spends the budget under the floor. The budget is the installation's, shared with every session on it."""
+    STEP = 50
+
+    def __init__(self, floor, step=STEP):
+        self.floor, self.step, self.made, self.left, self.lock = floor, step, 0, None, threading.Lock()
+
+    def remaining(self):
+        p = T.AUTH.gh(["api", "rate_limit", "--jq", ".resources.core.remaining"])
+        if p.returncode or not p.stdout.strip().isdigit():
+            raise BudgetFloor(f"refusing: GitHub's rate limit could not be read ({T.apptoken._clean(p.stderr.strip()[:200])}), so no read is made under the floor of {self.floor}")
+        return int(p.stdout.strip())
+
+    def __call__(self):
+        with self.lock:
+            if self.made % self.step == 0:
+                self.left = self.remaining()
+            if self.left < self.floor + self.step:
+                raise BudgetFloor(f"refusing: the App's GitHub read budget is used up to its floor: {self.left} core reads remained at the last ask, and this "
+                                  f"command keeps {self.floor} (after {self.made} reads of its own); the cache keeps what was read, so the next check goes on from there")
+            self.made += 1
+
+
+RUNS_OVERLAP_S = 900  # a run is listed a moment after it is created: each new listing goes back this far over the last
+RUNS_PENDING_S = 6 * 3600  # a run unfinished at its last listing and newer than this is listed again with the new ones; an older one is read alone
+RUNS_KEPT_S = 3 * 86400  # the index keeps runs this long; a check whose window starts earlier lists its workflow whole again
+RUN_FIELDS = ("id", "created_at", "head_branch", "head_sha", "event", "status", "conclusion", "run_attempt", "path")  # what cmd_job reads of a run: GitHub's run carries its repository too
+
+
+def slim(run):
+    return {k: run.get(k) for k in RUN_FIELDS}
+
+
+def listed_runs(gh, cache_dir, workflow, lo, now, tick):
+    """The runs of `workflow` created in [lo, now], from one index of them per workflow in the gate's cache (runs-<workflow>.json), so every
+    check of a canary tick shares one listing of each workflow. A tick (its start, epoch) lists a workflow once: the runs created since the
+    last listing, less RUNS_OVERLAP_S, and since the oldest run that was unfinished then, so each run's status is as GitHub has it now; an
+    unfinished run older than RUNS_PENDING_S is read alone. An index that starts after `lo` is replaced by a whole listing from `lo`."""
+    f = os.path.join(cache_dir, "runs-" + re.sub(r"[^\w.-]", "_", workflow) + ".json")
+    with open(f + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(f) as fh:
+                idx = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            idx = None
+        if idx is None or idx["lo"] > lo:
+            idx = {"lo": lo, "hi": now, "at": now, "runs": {str(r["id"]): slim(r) for r in runs_of(gh, workflow, lo, now)}}
+        elif idx["at"] < tick:
+            pending = [r for r in idx["runs"].values() if r.get("status") != "completed"]
+            recent = [T.ts(r["created_at"]) for r in pending if T.ts(r["created_at"]) >= now - RUNS_PENDING_S]
+            for r in pending:
+                if T.ts(r["created_at"]) < now - RUNS_PENDING_S:
+                    idx["runs"][str(r["id"])] = slim(gh.api(f"actions/runs/{r['id']}", keep=False))
+            idx["runs"].update({str(r["id"]): slim(r) for r in runs_of(gh, workflow, int(min([idx["hi"] - RUNS_OVERLAP_S] + recent)), now)})
+            idx["hi"] = idx["at"] = now
+        if idx["lo"] < now - RUNS_KEPT_S <= lo:
+            idx["lo"] = now - RUNS_KEPT_S
+            idx["runs"] = {i: r for i, r in idx["runs"].items() if T.ts(r["created_at"]) >= idx["lo"]}
+        with open(f + ".tmp", "w") as fh:
+            json.dump(idx, fh)
+        os.replace(f + ".tmp", f)
+    return sorted((r for r in idx["runs"].values() if lo <= T.ts(r["created_at"]) <= now), key=lambda r: r["created_at"])
+
+
+def shared_text(cache_dir, name, max_age, fetch):
+    """fetch()'s text, kept in the gate's cache as `name` and read again only once it is older than max_age seconds (ci-limits.tsv, read once an hour for every check)."""
+    f = os.path.join(cache_dir, name)
+    with contextlib.suppress(FileNotFoundError):
+        if time.time() - os.path.getmtime(f) <= max_age:
+            with open(f) as fh:
+                return fh.read()
+    text = fetch()
+    with open(f + ".tmp", "w") as fh:
+        fh.write(text)
+    os.replace(f + ".tmp", f)
+    return text
+
+
 def sample(items, n):
     """At most n items spread evenly through the list, the same ones on every rerun (so the GitHub cache serves them)."""
     if len(items) <= n:
         return list(items)
     return [items[int(i * len(items) / n)] for i in range(n)]
+
+
+def stable_sample(runs, n):
+    """At most n runs, those of smallest hash of their id, in their order: a run picked for one window is picked for any window of as many runs
+    that holds it, so the checks of a tick whose baselines overlap read nearly the same runs (sample's even spread moves with the window)."""
+    if len(runs) <= n:
+        return list(runs)
+    keep = set(sorted((hashlib.sha1(str(r["id"]).encode()).hexdigest(), r["id"]) for r in runs)[:n])
+    return [r for r in runs if (hashlib.sha1(str(r["id"]).encode()).hexdigest(), r["id"]) in keep]
 
 
 def jobs_of(gh, runs, workers=12, attempts="latest", fresh=False):
@@ -1663,6 +1771,8 @@ def jobs_of(gh, runs, workers=12, attempts="latest", fresh=False):
     def one(r):
         try:
             return gh.run_jobs(r["id"], attempts, fresh=True) if fresh else gh.run_jobs(r["id"], attempts)
+        except BudgetFloor:
+            raise
         except SystemExit as e:
             if "budget is used up" in str(e) or "rate limit" in str(e).lower():
                 raise SystemExit(f"stopping: {e}")
@@ -1832,17 +1942,32 @@ def cmd_job(a):
     if split is not None and a.max_runs:
         raise SystemExit("refusing: --max-runs with --split: every run of the window is read, since a sample would skew the halves and their ratio")
     gh = T.GitHub(a.repo, T.Cache(a.cache))
+    if a.min_remaining:
+        gh.guard = ReadBudget(a.min_remaining)
+    want = job_matcher(a.job_name or a.job)
     since = T.ts(a.since) if a.since else now - 86400
     b_hi = T.ts(a.baseline_until) if a.baseline_until else now
     b_lo = b_hi - 3600 * a.baseline_hours
+    if a.window_hours:
+        since = max(since, now - 3600 * a.window_hours)  # the canary judges the last hours, so a check reads a bounded window however long ago its key was routed
     if split is not None:
         b_lo, b_hi = since, now
     since, b_lo, floor_lines = clamp_window(a.job, since, b_lo, b_hi, split=split is not None)
-    limits = parse_limits(open(a.limits).read() if a.limits else gh_raw(LIMITS_PATH))
+    limits = parse_limits(open(a.limits).read() if a.limits else shared_text(a.cache, "ci-limits.tsv", 3600, lambda: gh_raw(LIMITS_PATH)) if a.share_tick else gh_raw(LIMITS_PATH))
     ceiling = limits.get((a.workflow, a.job))
     events = resolve_source(a, since, now) == "events"
     # With the listener's job records the superci window needs no GitHub call: only Blacksmith's side is listed and read.
-    listed = runs_of(gh, a.workflow, b_lo if events else min(since, b_lo), now)
+    lo = b_lo if events else min(since, b_lo)
+    if a.share_tick:
+        # The recent window from the tick's shared index; a plain key's baseline, a window that has ended, from its own listing, which runs_of caches for good.
+        listed = listed_runs(gh, a.cache, a.workflow, since, now, a.share_tick)
+        if lo < since:
+            recent = {r["id"] for r in listed}
+            listed = sorted([r for r in runs_of(gh, a.workflow, lo, min(b_hi, since)) if r["id"] not in recent] + listed, key=lambda r: r["created_at"])
+        listed = [r for r in listed if r.get("status") == "completed"]  # a run in flight is judged once it ends, so its jobs are read once, when they no longer change
+    else:
+        listed = runs_of(gh, a.workflow, lo, now)
+    done_ids = {r["id"] for r in listed}
     # The branch only picks which runs are read whole, to bound GitHub calls; which jobs are superci's is decided by the job's own fleet and group below.
     if split is not None:
         # One window of runs, whatever fleet each ran on, every one read: the branch glob bounds both halves alike.
@@ -1851,16 +1976,17 @@ def cmd_job(a):
     else:
         s_runs = [] if events else [r for r in listed if T.ts(r["created_at"]) >= since and fnmatch.fnmatch(r.get("head_branch") or "", a.branch_glob)]
         b_runs = [r for r in listed if b_lo <= T.ts(r["created_at"]) <= b_hi and r["id"] not in {x["id"] for x in s_runs}]
-        b_runs = sample(b_runs, a.max_runs or (EVENTS_BASELINE_RUNS if events else 300))
+        b_runs = (stable_sample if a.share_tick else sample)(b_runs, a.max_runs or (EVENTS_BASELINE_RUNS if events else 300))
     runs = s_runs + b_runs
     by_run = {r["id"]: r for r in runs}
-    jobs = [(j, by_run[rid]) for rid, js in jobs_of(gh, runs, attempts="all").items() for j in js if matches(j["name"], a.job)]
+    jobs = [(j, by_run[rid]) for rid, js in jobs_of(gh, runs, attempts="all").items() for j in js if want(j["name"])]
     dispatched, unmatched = 0, []
     listed_legs, record_legs = [j for j, r in jobs], []  # a split places each run by every leg of it: GitHub's, superci's included, and the records'
     if events:
         jobs = [(j, r) for j, r in jobs if not is_superci(j, a.superci_group)]  # a sampled baseline run can hold superci jobs too: they come from the records alone
         recs = [e for e in job_records(a.profile, since, now + 600) if record_workflow(e) == a.workflow and fnmatch.fnmatch(record_branch(e), a.branch_glob)
-                and matches(e.get("name") or "", a.job) and (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) >= since]
+                and want(e.get("name") or "") and (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) >= since
+                and (not a.share_tick or not e.get("dispatch") or e.get("run") in done_ids)]
         if split is not None:
             recs = [e for e in recs if e.get("run") in window_ids]  # a record of a run the window does not hold is not in its halves
         records, dispatched, unmatched = with_github_created(gh, recs, a.superci_group)
@@ -1884,7 +2010,7 @@ def cmd_job(a):
         if not events:
             try:
                 window_recs = [e for e in job_records(a.profile, since, now + 600) if record_workflow(e) == a.workflow and fnmatch.fnmatch(record_branch(e), a.branch_glob)
-                               and matches(e.get("name") or "", a.job) and e.get("run") in window_ids]
+                               and want(e.get("name") or "") and e.get("run") in window_ids]
             except Exception as e:  # a read of the records that fails leaves GitHub's wall, said aloud: the check still runs
                 window_recs, wall_from = [], f"GitHub's started to completed (the listener's records were not read: {type(e).__name__}), which includes a dispatched job's wait for a machine"
             else:
@@ -2065,6 +2191,11 @@ def build_parser():
     j = sub.add_parser("job", help="gate 1: speed parity of one job against Blacksmith")
     j.add_argument("job")
     j.add_argument("--workflow", default="lint-test-backend.yml")
+    j.add_argument("--job-name", help="the GitHub name of the job's legs, `*` matching anything (keymap.py's `name`; default: JOB)")
+    j.add_argument("--share-tick", type=float, default=0, help="the start (epoch) of the canary tick this check is one of: the workflow's runs come from one listing a tick (listed_runs), "
+                   "a run is judged once it has ended, and ci-limits.tsv is read once an hour, so the tick's checks share their reads through --cache")
+    j.add_argument("--min-remaining", type=int, default=0, help="make no GitHub read once fewer core reads than this remain (ReadBudget); exit 2")
+    j.add_argument("--window-hours", type=float, default=0, help="judge at most the last this many hours of the superci window")
     j.add_argument("--since", help="start of the superci window (default: the last 24 h)")
     j.add_argument("--branch-glob", required=True, help="read whole the runs since --since from branches matching this glob ('main' for a canary on main, 'ci/superci-load-pull-*' for load branches); "
                    "a job counts as superci's by its own runner group, so this bounds the GitHub calls and nothing else. Required: with no glob every run would be read whole and --max-runs would bound nothing")
@@ -2107,7 +2238,11 @@ def main(argv=None):
     # for a window the listener's records do not cover, and then refuses at its first call.
     if a.personal_token or a.cmd != "scale":
         T.AUTH.require()
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except BudgetFloor as e:
+        print(e.code, file=sys.stderr)
+        return T.apptoken.REFUSED
 
 
 if __name__ == "__main__":
