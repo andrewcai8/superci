@@ -126,7 +126,17 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 				d("HibernatedDrawOff", b2f(s.Draw != nil), cwtypes.StandardUnitCount, set),
 				d("HibernatedExpired", float64(c.ExpiredAge+c.ExpiredImage), cwtypes.StandardUnitCount, set),
 				d("HibernatedExpiredAge", float64(c.ExpiredAge), cwtypes.StandardUnitCount, set),
-				d("HibernatedExpiredImage", float64(c.ExpiredImage), cwtypes.StandardUnitCount, set))
+				d("HibernatedExpiredImage", float64(c.ExpiredImage), cwtypes.StandardUnitCount, set),
+				d("DrawableMachines", float64(s.Drawable), cwtypes.StandardUnitCount, set))
+			types := make([]string, 0, len(s.DrawableTypes))
+			for typ := range s.DrawableTypes {
+				types = append(types, typ)
+			}
+			sort.Strings(types)
+			for _, typ := range types { // each of the size's types, at 0 too (Snapshot), so a type drawn dry reads 0, not missing
+				data = append(data, d("DrawableMachines", float64(s.DrawableTypes[typ]), cwtypes.StandardUnitCount, set,
+					cwtypes.Dimension{Name: aws.String("Type"), Value: aws.String(typ)}))
+			}
 			data = append(data, histogram("ResumeLatency", m.ResumeWaits[s.Set], at, []cwtypes.Dimension{set})...)
 		}
 		if s.Auto { // an autoscaled set (autoscale.go): the reserve it keeps this minute

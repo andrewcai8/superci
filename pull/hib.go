@@ -676,13 +676,8 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 	}
 	var sleeping []hibCand
 	for _, m := range st.machines {
-		// One past its age is never resumed, even while the ending cap keeps it a minute more (hibage.go): its ending is
-		// expireAsleep's alone, so the age bound is one rule with one reason, one count and one cap.
-		if m.back && m.phase == mHibernated {
-			// A sleeper of a pool EC2 has just refused for capacity is not drawn while it cools (hibice.go).
-			if s := st.sleptTooLong(m, now); s != hibPastAge && !st.iceCooled(iceKey(m.Region, m.AZ, m.Type), now) {
-				sleeping = append(sleeping, hibCand{m, s, st.typeRank(m.Type)})
-			}
+		if s, ok := st.drawable(m, now); ok {
+			sleeping = append(sleeping, hibCand{m, s, st.typeRank(m.Type)})
 		}
 	}
 	slices.SortFunc(sleeping, drawOrder)
@@ -693,6 +688,20 @@ func (st *DispatchSet) Draw(now time.Time) []*Machine {
 		out = append(out, m.Machine)
 	}
 	return out
+}
+
+// drawable says whether Draw may resume m now, and its state: a machine of the pool asleep, not past its age, and not of
+// a pool EC2 has just refused for capacity. One past its age is never resumed, even while the ending cap keeps it a
+// minute more (hibage.go): its ending is expireAsleep's alone, so the age bound is one rule with one reason, one count and
+// one cap. A cooling pool's sleeper is sound but cannot start until the pool warms (hibice.go). The draw switch is not
+// asked: /state shows it apart (Draw). Snapshot counts with this, so what /state calls drawable is what Draw takes.
+// The caller holds the lock.
+func (st *DispatchSet) drawable(m *dmachine, now time.Time) (hibState, bool) {
+	if !m.back || m.phase != mHibernated {
+		return hibFresh, false
+	}
+	s := st.sleptTooLong(m, now)
+	return s, s != hibPastAge && !st.iceCooled(iceKey(m.Region, m.AZ, m.Type), now)
 }
 
 // Plan is one launcher tick's decision for the running pool: the hibernated machines to resume (Draw), then the cold
