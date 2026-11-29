@@ -598,6 +598,13 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   than asked, so one zone's or one type's shortage costs a share of the pool, not all of it. Each type launches from its
   own hibernated template, at the size's `hibernated_mbps`.
 - **Cost.** A hibernated machine costs its root only (about $0.069/h for 128 GiB at 1,000 MiB/s); the spend counts it so.
+- **Size.** The reserve keeps a sleeper asleep for the next job only while the draws of one refill fit in it: a drawn sleeper's
+  replacement is asleep after its boot, EC2's not-ready-to-hibernate window (about +121 to +154 s after launch) and the
+  hibernation, 3.2 minutes at the median of the day and, in the Nov 28 wave, 5 at the median and 7 at the p90 (the parks come in
+  bursts, one for each retry of the not-ready ladder). `hibernated` is the most sleepers out at once plus one, with a margin:
+  superci-4cpu 300 (261 + 1, +14%; the 180 it had went to 0 asleep at 22:58Z). A sleeper is its root only, 0.063 USD an hour for
+  76 GiB at 1,000 MiB/s. `autoscale` would size it from one minute's burst, at most 105 an hour, which is under a refill's
+  several minutes, so superci-4cpu stays out of `autoscale.sizes` until it sizes the reserve by the refill's lag.
 - **Metrics** (only for a set that keeps a pool): `HibernatedTarget`, `HibernatedMachines`, `HibernatingMachines`,
   `HibernatedBooting`, `ResumingMachines`, and each minute's `Hibernations`, `HibernationFailures`, `Resumes`,
   `ResumeFailures`, `ResumeLate`, `ResumeICE`, `ResumeFallbacks` (failed and late, not ICE) and the `ResumeLatency` histogram.
