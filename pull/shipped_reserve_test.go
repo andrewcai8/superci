@@ -18,20 +18,23 @@ import (
 //     at the size's rates stays within 500 USD a day, so a mistyped count is caught here and not on the bill.
 //   - #102's autoscale does not size it: it takes one minute's burst of hand-offs (105 at the wave's hour), not a refill's
 //     several minutes, and it is capped by this key.
-func TestTheShippedFourCPUReserveOutlastsARefillOfTheNov28Wave(t *testing.T) {
+//
+// It reads the routed config (deploy/override.routed.json): the shipped override keeps no reserve while nothing routes to superci
+// (shipped_routing_test.go), and the size a re-route needs must stay pinned all the same.
+func TestTheRoutedFourCPUReserveOutlastsARefillOfTheNov28Wave(t *testing.T) {
 	const (
 		peakOut      = 261 // the most sleepers out of the reserve at once, Nov 28 (hour 22Z), at the wave's measured refill lag
 		margin       = 1.14
 		memoryMiB    = 16 * 1024 // m8azn.xlarge and m8a.xlarge
 		maxUSDPerDay = 500.0
 	)
-	c, err := LoadConfig("deploy/override.json")
+	c, err := LoadConfig("deploy/override.routed.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	i := slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == "superci-4cpu" })
 	if i < 0 {
-		t.Fatal("no superci-4cpu in deploy/override.json")
+		t.Fatal("no superci-4cpu in deploy/override.routed.json")
 	}
 	spec := c.Sets()[i]
 	want := int(math.Ceil((peakOut + 1) * margin))

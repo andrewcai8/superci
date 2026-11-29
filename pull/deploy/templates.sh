@@ -11,13 +11,17 @@
 #   <deployment>-<size>-hib-<type>  (a size of the merged config, config.json under deploy/override.json, with dispatch true and
 #                                hibernated above 0, and a type of that size: the hibernated pool's templates, hib.go ensureHibTemplates)
 #                                $Default and $Latest name the commit's pin as a dispatch template's do, and each is what makes it a
-#                                hibernated pool's: HibernationOptions.Configured true and an encrypted root. A hib template of a size
-#                                whose hibernated is 0 (the pool is off), or of a type that left the size, is retired.
+#                                hibernated pool's: HibernationOptions.Configured true and an encrypted root. A hib template of a type
+#                                that left the size is retired.
+#   <deployment>-<size>-hib-<type>  (a size whose hibernated is 0, or that is not a dispatch size, but whose types still hold <type>) is
+#                                kept, a note: no pool runs now, and `retire` refuses to delete it (the size still launches the type), so
+#                                the listener's next turn-on of the pool reuses it. Its versions are not read.
 #   superci-pull-listener        the version its Auto Scaling group launches names an image that exists and is available
 #                                (Amazon's AL2023, not the pin); its DeprecationTime is printed as a note
 #   another deployment's         (tagged superci-pull-deployment=<other>: a dev listener's) is noted, not checked
 #   any other                    is retired: fails, with the delete-launch-template line to run by hand. `check` never deletes it;
-#                                `retire` (below) deletes the hibernated pool's of a type that left its size.
+#                                `retire` (below) deletes the hibernated pool's of a type that left its size. `check` fails only what
+#                                `retire` would delete or is not its to judge, never a template `retire` keeps for its size's type.
 # Prints a line per check and exits 1 when any fails.
 #
 #   pull/deploy/templates.sh check [--pre-upload] [--commit <rev>]
@@ -336,18 +340,24 @@ for region in sorted(config["regions"]):
             kind = "dispatch"
         elif hib_of(name) and hib_of(name)[1] in hib_types.get(hib_of(name)[0], []):
             kind = "hib"
+        elif hib_of(name) and hib_of(name)[1] in (merged[hib_of(name)[0]].get("types") or []):
+            kind = "kept"  # the size keeps no pool now, but still launches the type: retire refuses it (see retire), so check does not fail it
         else:
             kind = "retired"
         if action == "retire":
-            if kind == "retired":
+            if kind in ("retired", "kept"):
                 retire(region, t)
+            continue
+        if kind == "kept":
+            if scope == "all":
+                h = hib_of(name)
+                note("%s %s (%s): kept for the next turn-on of the pool: its size %s keeps no hibernated pool (hibernated 0 or not a dispatch size) but still launches %s, "
+                     "so retire does not delete it and the listener reuses it at the turn-on; its versions are not read" % (region, name, t["LaunchTemplateId"], h[0], h[1]))
             continue
         if kind == "retired":
             if scope == "all":
                 h = hib_of(name)
-                if h and h[0] not in hib_types:
-                    why = "its size %s keeps no hibernated pool (hibernated 0 or not a dispatch size)" % h[0]
-                elif h:
+                if h:
                     why = "%s is not one of the types of its size %s" % (h[1], h[0])
                 else:
                     why = "no size of config.json, no identity host and no listener names it"

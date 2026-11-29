@@ -14,10 +14,7 @@
       ],
       "on_demand": true,
       "dispatch": true,
-      "hibernated": 300,
-      "hibernated_types": [
-        "m8azn.xlarge"
-      ]
+      "hibernated": 0
     },
     "superci-8cpu": {
       "cpu": 8,
@@ -29,7 +26,7 @@
       ],
       "on_demand": true,
       "dispatch": true,
-      "hibernated": 120
+      "hibernated": 0
     }
   }
 }

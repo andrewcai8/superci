@@ -20,8 +20,9 @@ import (
 // superci-8cpu is the exception while its instance-type trial runs (TestTheShippedSuperci8cpuIsTheInstanceTypeTrial): its types are
 // m8a.2xlarge alone, so it has no second type to spread over, and hibernated_types (which may name only the size's own types) is unset,
 // which is the size's types in order: the reserve is m8a.2xlarge's. The trial's verdict brings the spread back or keeps the type.
-func TestTheShippedReservesSpreadOverTheirSizesLeadTypes(t *testing.T) {
-	c, err := LoadConfig("deploy/override.json")
+// It reads the routed config (deploy/override.routed.json), the reserve a re-route restores (shipped_routing_test.go).
+func TestTheRoutedReservesSpreadOverTheirSizesLeadTypes(t *testing.T) {
+	c, err := LoadConfig("deploy/override.routed.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +32,7 @@ func TestTheShippedReservesSpreadOverTheirSizesLeadTypes(t *testing.T) {
 	} {
 		i := slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == set })
 		if i < 0 {
-			t.Fatalf("no %s in deploy/override.json", set)
+			t.Fatalf("no %s in deploy/override.routed.json", set)
 		}
 		spec := c.Sets()[i]
 		if !slices.Equal(spec.HibernatedTypes, want) {
