@@ -66,6 +66,7 @@ At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
     (and the spend cap's rollback in it) never waits on them. A write that landed and whose record did not (a crash) is found by the next
     fresh read, which then needs no write, so a promotion is written and counted once. A promoted key is checked on as a plain one and can
     still roll back. A due promotion whose key observe sees routed anew (another percent, or taken out) is dropped: it was earned by the old routing.
+    `touch STATE_DIR/hold-promotions` (first line: why) holds every promotion; rollbacks, checks and due promotions go on, and `rm` releases them.
 """
 import argparse
 import contextlib
@@ -639,6 +640,8 @@ def keep(state, key, lines, fallback):
         metric(state, "CanaryRollbackFailed", 1, key)
     elif outcome == "keep" and "@" in k["entry"] and promotable(primary["text"]):
         state.setdefault("promote", {}).setdefault(key, {"entry": k["entry"], "at": primary["at"], "verdict": primary["text"][:300]})
+    if "@" in k["entry"] and not (outcome == "keep" and promotable(primary["text"])):  # any other verdict (a failed rollback among them) ends a promotion a hold left due
+        cancel_promotion(state, key, "its latest check is not [ramp: ready]")
     note(state, key=key, outcome=outcome, text=(after or primary)["text"], out=primary["out"])
 
 
@@ -669,12 +672,31 @@ def write_jobs(entries):
     return apptoken._clean(p.stderr.strip()[:300]) if p.returncode else None
 
 
+HOLD_FILE = "hold-promotions"
+
+
+def hold_file_reason():
+    """Why an operator holds promotions, or None: STATE_DIR/hold-promotions exists (a dangling link too). Its first line, cleaned of control characters
+    and cut at 300, is the reason shown. Read at each call, so removing the file releases them at once; one that cannot be read still holds."""
+    where = path(HOLD_FILE)
+    if not os.path.lexists(where):
+        return None
+    try:
+        with open(where, errors="replace") as fh:
+            why = fh.readline(300)
+    except OSError as e:
+        why = f"unreadable: {e}"
+    why = "".join(c for c in why if c.isprintable()).strip()
+    return f"{where}: {why or 'no reason given'}"
+
+
 def held(state):
-    """Why promotions wait, or None: the spend cap's rollback is in flight (cap_inflight) or the last observe saw the cap (cap_check)."""
+    """Why promotions wait, or None: the spend cap's rollback is in flight (cap_inflight) or the last observe saw the cap (cap_check), or an
+    operator's hold-promotions file is in STATE_DIR. A hold stops only the write of a promotion: checks, rollbacks and due promotions go on."""
     cap = state.get("cap_check") or {}
     if state.get("cap_inflight") or cap.get("capped") or cap.get("stopped"):
         return "the listener's spend cap holds (observe rolls every key back)"
-    return None
+    return hold_file_reason()
 
 
 def promote():
@@ -1064,7 +1086,8 @@ def ago(text, t):
     return f"{int(t - epoch(text))} s ago" if text else "never"
 
 
-def status(state, as_json=False):
+def status(state, as_json=False, local=True):
+    """`local` is false for the copy in S3, which cannot say whether the listener's hold-promotions file is there."""
     if state is None:
         print("no canary state")
         return 1
@@ -1074,6 +1097,9 @@ def status(state, as_json=False):
     jobs, ticked = state.get("jobs") or {}, state.get("ticked") or {}
     t, e = now(), interval(state) if state.get("keys") is not None else every()
     print(f"SUPERCI_JOBS {jobs.get('value')} (updated {jobs.get('updated_at')}, observed {ago(jobs.get('at'), t)})")
+    hold = hold_file_reason() if local else None
+    if hold:
+        print(f"promotions HELD: {hold} (remove the file to release them)")
     if state.get("observe_error"):
         print(f"  observe failing since {state['observe_error']['at']}: {state['observe_error']['why']}")
     print(f"last tick began {ago(ticked.get('at'), t)}, {'ended ' + ago(ticked['done'], t) if ticked.get('done') else 'running or died'}")
@@ -1225,7 +1251,7 @@ def run(a):
         if q.returncode:
             print(f"cannot read {url}: {q.stderr.strip()[:300]}", file=sys.stderr)
             return 1
-        return status(json.loads(q.stdout), a.json)
+        return status(json.loads(q.stdout), a.json, local=False)
     return status(load(), a.json)
 
 

@@ -1241,6 +1241,7 @@ gate reads it). Read it with `python3 pull/tools/gate/canaryd.py status --s3` (n
 `deploy/ssh.sh 'sudo env CANARY_STATE=/var/lib/superci-canary /opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py status'`.
 A key routed before the canary first looked gets a SINCE that may be late, and its `since_by` says so: set it with
 `canaryd.py since <key> <YYYY-MM-DDTHH:MM:SSZ> [<until>]` over SSH (`until`: the end of a routing that is over, the window `ready` judges it on), with the same prefix as `status` (the files it writes keep the timers' owner).
+To hold promotions (a `[ramp: ready]` KEEP no longer moves a split to the whole job) while rollbacks, checks and notes go on: `deploy/ssh.sh 'echo "why" | sudo tee /var/lib/superci-canary/hold-promotions'` (its first line is the reason, shown in `status` and the tick's log); release them with `deploy/ssh.sh 'sudo rm /var/lib/superci-canary/hold-promotions'`. A promotion marked due meanwhile stays due and is written by the first tick after the file is gone, if the key's latest check is still `[ramp: ready]`.
 It keeps its use of the listener's root volume bounded: gate.py's cache of GitHub answers is `/var/lib/superci-canary/gate-cache`, pruned
 each tick to a day and 2 GB; and a tick with under 3 GB free runs no check and says so. `verify-release.sh` runs `canaryd.py health`,
 which also starts `superci-canary-probe.service` (the tick's own user and environment): the role must answer as ci-runners, read the

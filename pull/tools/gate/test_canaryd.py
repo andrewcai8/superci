@@ -1296,6 +1296,154 @@ class Promote(Listener):
         self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "no promotion is written while the cap's rollback is in flight")
         self.assertIn("unit-tests", self.state().get("promote") or {}, "it stays due")
 
+    def hold(self, reason="unit-tests broke 3 of 3 main runs"):
+        """The operator's hold: STATE_DIR/hold-promotions, its first line the reason."""
+        os.makedirs(self.env["CANARY_STATE"], exist_ok=True)
+        self.write(os.path.join(self.env["CANARY_STATE"], "hold-promotions"), reason + "\nsecond line\n")
+
+    def release(self):
+        os.remove(os.path.join(self.env["CANARY_STATE"], "hold-promotions"))
+
+    def test_a_hold_file_keeps_a_ramp_ready_keep_from_promoting_and_the_promotion_stays_due(self):
+        self.route('["test-go","unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold()
+        self.gate(READY)
+        p = self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["test-go", "unit-tests@50"], []), "SUPERCI_JOBS is unchanged and nothing is written")
+        self.assertEqual(self.metrics("CanaryPromote"), [])
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "the promotion is due")
+        self.assertIn("unit-tests broke 3 of 3 main runs", p.stderr, "and the tick says why it waits")
+        self.assertNotIn("second line", p.stderr, "the first line is the reason")
+        self.assertIn("unit-tests", self.gate_calls(), "the key is still checked")
+
+    def test_a_rollback_goes_on_under_a_hold_and_its_neighbour_is_not_promoted(self):
+        self.route('["test-go@50","unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold()
+        self.gate("if job == 'test-go':\n    print('canary test-go@50: FAIL wall p90 1.9x')\n    raise SystemExit(3)\nprint('canary ' + job + ': KEEP   [ramp: ready]')\n")
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["unit-tests@50"], "test-go is rolled back, and unit-tests is not promoted")
+        self.assertEqual(len(self.state()["keys"]["test-go"]["rollbacks"]), 1)
+        self.assertEqual(len(self.writes()), 1, "the rollback is the one write")
+
+    def test_removing_the_hold_lets_the_due_promotion_through_once(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold()
+        self.gate(READY)
+        self.canaryd("tick")
+        self.age("unit-tests", 600)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "held across ticks")
+        self.release()
+        self.canaryd("tick")  # the key is not due for a check: the promotion an earlier tick left due is what goes in
+        self.assertEqual(self.jobs(), ["unit-tests"], "the first tick after the file is gone writes it")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        self.assertEqual(self.state().get("promote"), {})
+        self.assertEqual(len(self.metrics("CanaryPromote")), 1)
+
+    def test_a_promotion_a_hold_left_due_is_not_written_once_the_latest_check_is_no_longer_ready(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold()
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertIn("unit-tests", self.state().get("promote") or {})
+        self.gate(KEEP)  # the next check: a KEEP short of the ramp rule
+        self.age("unit-tests", 600)
+        self.canaryd("tick")
+        self.release()
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "the verdict is no longer current")
+        self.assertEqual(self.state().get("promote"), {})
+        self.assertIn("promote-cancelled", [r["outcome"] for r in self.state()["recent"]])
+
+    def test_status_prints_the_hold_and_its_reason_and_nothing_without_one(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.assertNotIn("HELD", self.canaryd("status").stdout)
+        self.hold()
+        p = self.canaryd("status")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("promotions HELD:", p.stdout)
+        self.assertIn("unit-tests broke 3 of 3 main runs", p.stdout)
+        self.release()
+        self.assertNotIn("HELD", self.canaryd("status").stdout)
+
+    def test_a_promotion_a_hold_left_due_is_not_written_after_a_check_whose_rollback_failed(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold()
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertIn("unit-tests", self.state().get("promote") or {})
+        self.gate("print('canary ' + job + '@50: FAIL wall p90 1.9x')\nraise SystemExit(3)\n")
+        self.age("unit-tests", 600)
+        self.canaryd("tick", GH_LEAK_ON_WRITE="1")  # GitHub refuses the rollback's write: the key stays at @50
+        self.assertEqual(self.state()["keys"]["unit-tests"]["last"]["outcome"], "rollback-failed")
+        self.release()
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.metrics("CanaryPromote")), (["unit-tests@50"], []), "a key whose latest verdict is ROLL BACK is not promoted")
+        self.assertIn("promote-cancelled", [r["outcome"] for r in self.state()["recent"]])
+
+    def test_a_dangling_link_named_hold_promotions_holds(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        os.symlink("/nonexistent-hold-target", os.path.join(self.env["CANARY_STATE"], "hold-promotions"))
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []))
+        self.assertIn("HELD", self.canaryd("status").stdout)
+
+    def test_a_landed_unrecorded_promotion_under_a_hold_is_still_recorded(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        died = self.tick_alone(CRASH_ON_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertEqual(self.jobs(), ["unit-tests"])
+        self.canaryd("observe")  # the minute timer sees the key plain
+        self.hold()
+        self.tick_alone()
+        self.release()
+        self.tick_alone()
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(len(self.state()["keys"]["unit-tests"].get("promotions", [])), 1, [r for r in self.state()["recent"] if "promot" in r["outcome"]])
+        self.assertEqual(len(self.metrics("CanaryPromote")), 1)
+
+    def test_a_non_utf8_hold_file_still_lets_a_rollback_through(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        with open(os.path.join(self.env["CANARY_STATE"], "hold-promotions"), "wb") as fh:
+            fh.write(b"\xff\xfe caf\xe9 broke\n")
+        self.gate(HARM)
+        p = self.canaryd("tick")
+        self.assertEqual(len(self.state()["keys"]["unit-tests"]["rollbacks"]), 1, p.stderr[-800:])
+        self.assertEqual(self.canaryd("status").returncode, 0)
+
+    def test_a_non_utf8_hold_file_with_a_due_promotion_still_lets_a_rollback_through(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        with open(os.path.join(self.env["CANARY_STATE"], "hold-promotions"), "wb") as fh:
+            fh.write(b"\xff\xfe caf\xe9 broke\n")
+        self.gate(READY)
+        p1 = self.canaryd("tick")
+        self.gate(HARM)
+        self.age("unit-tests", 600)
+        p2 = self.canaryd("tick")
+        self.assertEqual(len(self.state()["keys"]["unit-tests"]["rollbacks"]), 1, (p1.returncode, p2.returncode, p2.stderr[-600:]))
+
+    def test_the_reason_is_one_bounded_line_without_control_characters(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.hold("why \x1b[2J\x07 " + "y" * 5000)
+        held = [line for line in self.canaryd("status").stdout.splitlines() if "HELD" in line]
+        self.assertEqual(len(held), 1)
+        self.assertNotIn("\x1b", held[0])
+        self.assertNotIn("\x07", held[0])
+        self.assertLess(len(held[0]), 600)
+
     def wait_for(self, what, done, p, limit=60):
         """Polls until done() is true; fails with the tick's output when the tick ends first or limit seconds pass."""
         end = time.monotonic() + limit
