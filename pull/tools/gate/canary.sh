@@ -48,6 +48,12 @@
 #                           leaves no job unchecked in that tick; but the watch is over, and a wrapper must restart it for the jobs
 #                           SUPERCI_JOBS still lists. A rollback that could not be written does not stop the watch: the next tick tries again.
 #                           A job already gone from SUPERCI_JOBS when the rollback read it (another watch, a `set`) is not a rollback of this watch.
+#   RESULT=<file>           append one JSON line for each job each tick looks at: {at, outcome, job, text, exit, out, before, after}, the outcome
+#                           one of verdict (exit 0 keep or 3 harm, text the gate's canary line, out its output), rollback (before and after: SUPERCI_JOBS),
+#                           gone (taken out by another before the rollback read it), rollback-failed (text: why), nocheck (text: why), unlisted (its key
+#                           is in no entry) and unset. canaryd.py, the listener's timer, keeps them as the canary's state.
+#   ONCE=1                  one tick, then exit 0 (or 3 under STOP_ON_ROLLBACK), however far UNTIL is: canaryd.py keeps the schedule itself.
+#   GATE_CACHE=<dir>        gate.py's --cache, its cache of GitHub answers (canaryd.py gives it a directory it prunes); unset, gate.py's default.
 # A re-route by hand uses the same token and the same fallback, with no watch, no aws and no actions token:
 #   pull/tools/gate/canary.sh set '["test-go","unit-tests@50"]'    # SUPERCI_JOBS := that JSON array of entries: a job, or a job@10, job@50 or job@90 (any other @ is refused)
 #   pull/tools/gate/canary.sh unset                                # delete SUPERCI_JOBS: every job back to Blacksmith
@@ -171,10 +177,16 @@ notify() { # line: tell the operator (ON_ROLLBACK); a failure is logged and chan
   echo "$out" >&9
   return 0
 }
+result() { # outcome job text [exit out before after]: one JSON line in RESULT, when it is set
+  [ -n "${RESULT:-}" ] || return 0
+  jq -nc --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg outcome "$1" --arg job "$2" --arg text "$(scrub <<<"$3")" --arg exit "${4:-}" --arg out "${5:-}" \
+    --arg before "${6:-}" --arg after "${7:-}" '{at: $at, outcome: $outcome, job: $job, text: $text, exit: $exit, out: $out, before: $before, after: $after}' >> "$RESULT"
+}
 checked() { printf -v "streak_${1//[^A-Za-z0-9_]/_}" %s 0; } # job: a verdict was had, so the run of ticks with no check starts over
 nocheck() { # job why: the tick's log line for a job that was not checked; the 3rd tick running tells the operator, once
   local var="streak_${1//[^A-Za-z0-9_]/_}" n
   echo "$(date -u +%TZ) $1: $2"
+  result nocheck "$1" "$2"
   n=$(( ${!var:-0} + 1 )); printf -v "$var" %s "$n"
   [ "$n" -eq 3 ] && notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary: no check of $1 for 3 ticks running (EVERY ${every}s), so a harm to it would not roll it back: $2"
 }
@@ -254,18 +266,18 @@ while [ "$(date -u +%s)" -lt "$until_s" ]; do
     read_jobs 1; jrc=$?
     case $jrc in
       0) ;;
-      1) checked "$job"; echo "$(date -u +%TZ) $job: SUPERCI_JOBS unset, nothing to check"; continue ;; # unset is not a failure to check: someone sent every job back (the watch's own rollback, `canary.sh unset`)
+      1) checked "$job"; echo "$(date -u +%TZ) $job: SUPERCI_JOBS unset, nothing to check"; result unset "$job" ""; continue ;; # unset is not a failure to check: someone sent every job back (the watch's own rollback, `canary.sh unset`)
       *) nocheck "$job" "SUPERCI_JOBS unread, no check"; continue ;; # 2: GitHub did not answer, 3: no token
     esac
     listed=$jobs_val
-    jq -e --arg k "${job%%@*}" "$key_listed" <<<"$listed" >/dev/null || { checked "$job"; continue; } # off the list (its key at no percent): nothing to check, the run of no-checks ends
+    jq -e --arg k "${job%%@*}" "$key_listed" <<<"$listed" >/dev/null || { checked "$job"; result unlisted "$job" ""; continue; } # off the list (its key at no percent): nothing to check, the run of no-checks ends
     refresh_token || { nocheck "$job" "no GitHub App token, no check ($(head -c 300 "$apperr" | tr '\n' ' '))"; continue; }
     left=$(ghr api rate_limit --jq .resources.core.remaining) # the budget of the token the check reads with
     [ "$left" -ge 1500 ] || { nocheck "$job" "skipped, $left GitHub reads left"; continue; }
     out="$log/canary-${job//[^A-Za-z0-9._-]/_}-$(date -u +%H%M).txt"
     gargs=(job "${job%%@*}" --workflow "${WORKFLOW:-lint-test-backend.yml}" --branch-glob '*' --since "$since")
     if [ "${job%%@*}" = "$job" ]; then gargs+=(--baseline-until "$since"); else gargs+=(--split "${job#*@}"); fi # a split has one window and no earlier baseline
-    python3 -B "$here/gate.py" --profile ci-runners ${pt[@]+"${pt[@]}"} "${gargs[@]}" --canary ${LIMITS:+--limits "$LIMITS"} >"$out" 2>&1
+    python3 -B "$here/gate.py" --profile ci-runners ${pt[@]+"${pt[@]}"} ${GATE_CACHE:+--cache "$GATE_CACHE"} "${gargs[@]}" --canary ${LIMITS:+--limits "$LIMITS"} >"$out" 2>&1
     code=$?
     if [ $code -eq 2 ]; then # a refusal (a token the gate was refused, say), not a verdict: it keeps no job and says so
       nocheck "$job" "NO CHECK (the gate refused: $( (grep -m1 '^refusing' "$out" || tail -1 "$out") | head -c 250 | scrub)) (exit 2, $out)"
@@ -275,20 +287,26 @@ while [ "$(date -u +%s)" -lt "$until_s" ]; do
       checked "$job"
       verdict=$( (grep -E '^canary ' "$out" || tail -1 "$out") | head -c 2000 | scrub) # the log line and the notice carry the gate's words, scrubbed
       echo "$(date -u +%TZ) $job: $verdict (exit $code, $out)"
+      result verdict "$job" "$verdict" "$code" "$out"
     fi
     if [ $code -eq 3 ]; then
       verdict=$(head -c 300 <<<"$verdict" | scrub)
       if remove "$job"; then
         if [ "$rb_state" = done ]; then # an unset variable means someone else already sent every job back: nothing was rolled back here
+          result rollback "$job" "$verdict" "$code" "$out" "$rb_before" "$rb_after"
           notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary rolled $job back to Blacksmith: $verdict. SUPERCI_JOBS was $rb_before, now $rb_after"
           [ "${STOP_ON_ROLLBACK:-0}" = 1 ] && stop=1 # after the rest of this tick's jobs have been checked
+        else
+          result gone "$job" "$verdict" "$code" "$out"
         fi
       else
+        result rollback-failed "$job" "${rb_fail:-ROLLBACK FAILED}" "$code" "$out" "$listed"
         notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary could NOT roll $job back, it is still on superci: $verdict. ${rb_fail:-ROLLBACK FAILED} SUPERCI_JOBS is $listed"
       fi
     fi
   done
   [ "$stop" = 1 ] && exit 3
+  [ "${ONCE:-0}" = 1 ] && break
   [ $(( $(date -u +%s) + every )) -lt "$until_s" ] || break
   sleep "$every"
 done

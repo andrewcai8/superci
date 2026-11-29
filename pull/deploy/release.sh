@@ -7,7 +7,9 @@
 # release bucket from the directory (RELEASE.json last), installs the binary on the listener only if its sha256 is the
 # manifest's, restarts it, retires the launch templates the release leaves behind (templates.sh retire: the hibernated pool's template of a type
 # that left its size; TEMPLATES_SKIP skips it), and ends with verify-release.sh listener, failing if that fails. The instance fetches the
-# same files at boot, so a replacement runs the same. A rollback is a release of an older commit of main: build.sh <dir> <commit>, then this.
+# same files at boot, so a replacement runs the same. After the restart it installs the canary (deploy/canary-install.sh: canaryd.py and its
+# timers) on the listener, and refuses before any upload when the listener's role lacks listener-policy.json's Canary statements (canary-iam.sh
+# puts them). A rollback is a release of an older commit of main: build.sh <dir> <commit>, then this.
 #
 #   pull/deploy/release.sh <release directory> pull/deploy/ssh.sh
 set -euo pipefail
@@ -25,6 +27,17 @@ B=s3://$LISTENER_BUCKET
 T=$DIR/listener
 # The listener refuses to start without its claims bucket (claims.go), so a release before up.sh made it is an outage.
 $A s3api get-bucket-policy --bucket superci-pull-claims-243891825325 --query Policy --output text | grep -q if-none-match || { echo "refusing: the claims bucket or its policy is missing; run pull/deploy/up.sh first" >&2; exit 1; }
+# The canary reads CloudWatch and Logs Insights and keeps its state in the release bucket with the listener's role: a role without the
+# Canary statements would run a canary that never checks. canary-iam.sh puts them (and up.sh, which puts the whole of listener-policy.json).
+role=$(mktemp); trap 'rm -f "$role"' EXIT
+$A iam get-role-policy --role-name superci-pull --policy-name superci-pull --query PolicyDocument --output json > "$role" || { echo "refusing: the listener's role policy could not be read" >&2; exit 1; }
+python3 -I -c '
+import json, sys
+want = {s["Sid"]: s for s in json.load(open(sys.argv[1]))["Statement"] if s["Sid"].startswith("Canary")}
+have = {s.get("Sid"): s for s in json.load(open(sys.argv[2])).get("Statement", [])}
+bad = sorted(sid for sid, s in want.items() if have.get(sid) != s)
+sys.exit("refusing: the listener role lacks or differs in " + ", ".join(bad) + " (listener-policy.json); run pull/deploy/canary-iam.sh --dry-run, then canary-iam.sh" if bad else 0)
+' "$here/listener-policy.json" "$role"
 "$here/manifest.sh" "$DIR" listener > "$DIR/listener.RELEASE.json"
 # The listener carries boot.sh and agent.py and picks the image at its start: a release whose machines would give a job
 # another environment than Blacksmith's stops here, before anything is uploaded (parity.sh). PARITY_SKIP=<reason>
@@ -71,5 +84,17 @@ if [ -n "${TEMPLATES_SKIP:-}" ]; then
   echo "retire: skipped (TEMPLATES_SKIP): no launch template is deleted"
 else
   "$here/templates.sh" retire --commit "$commit" || echo "release: WARNING: a retired launch template could not be deleted (pull/deploy/templates.sh retire); verify-release.sh says which" >&2
+fi
+# The canary (canaryd.py on the listener's timers): installed from the bucket, each file at RELEASE.json's sha256 (canary-install.sh,
+# itself checked here first). A release of a commit from before the canary installs none, and one already installed keeps running.
+# The script lands in a file root makes (mktemp: a new name, root's, mode 600), never a fixed path in /tmp that another user could hold.
+iwant=$(release_json_sha "$T/bin/RELEASE.json" deploy/canary-install.sh)
+if [ -n "$iwant" ]; then
+  $SSH "set -e; f=\$(sudo mktemp /tmp/canary-install.XXXXXXXX); trap 'sudo rm -f \"\$f\"' EXIT
+sudo aws s3 cp --quiet $B/deploy/canary-install.sh \"\$f\"
+[ \"\$(sudo sha256sum \"\$f\" | cut -d' ' -f1)\" = $iwant ] || { echo 'refusing: the bucket canary-install.sh is not the one RELEASE.json names'; exit 1; }
+sudo bash \"\$f\" $LISTENER_BUCKET"
+else
+  echo "canary: release $commit has none to install"
 fi
 SSH=$SSH "$here/verify-release.sh" listener

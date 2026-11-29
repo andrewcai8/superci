@@ -113,6 +113,51 @@ class Claim(unittest.TestCase):
         self.assertTrue(T.build(job(), missing).gaps)
 
 
+class Gather(unittest.TestCase):
+    """Which windows gather rebuilds from CloudTrail: only one where the listener wrote no tl line, never under SUPERCI_TIMELINE_LEGACY=0."""
+
+    def gather(self, listener, env=None, legacy=False):
+        calls = []
+        saved = (T.listener_events, T.legacy_events, T.ec2_events, os.environ.get("SUPERCI_TIMELINE_LEGACY"))
+        T.listener_events = lambda profile, lo, hi, where=None: listener
+        T.legacy_events = lambda profile, lo, hi, regions: (calls.append((lo, hi)), [dict(ev="machine.launched", t=T0, inst="i-0abc")])[1]
+        T.ec2_events = lambda *a, **k: []
+        os.environ.pop("SUPERCI_TIMELINE_LEGACY", None)
+        if env is not None:
+            os.environ["SUPERCI_TIMELINE_LEGACY"] = env
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                ev = T.gather("p", [job()], before=3 * 3600, legacy=legacy)
+        finally:
+            T.listener_events, T.legacy_events, T.ec2_events, old = saved
+            os.environ.pop("SUPERCI_TIMELINE_LEGACY", None)
+            if old is not None:
+                os.environ["SUPERCI_TIMELINE_LEGACY"] = old
+        return ev, calls, err.getvalue()
+
+    def test_a_window_of_resumed_machines_has_tl_lines_and_no_launch_and_is_not_rebuilt(self):
+        # A hibernated machine resumed for the job: the listener's record of the job names it, and no machine.launched is in the window.
+        resumed = [dict(ev="job.record", t=T0 + 60, inst="i-0abc", run=9, job="g7", set="superci-4cpu", runner="superci-4cpu-i-0abc"),
+                   ev("job.running", 19)]
+        got, calls, _ = self.gather(resumed)
+        self.assertEqual(calls, [], "CloudTrail is not asked: the listener's own lines are the window's")
+        self.assertEqual([e["ev"] for e in got], ["job.record", "job.running"])
+        tl = T.build(job(), got)
+        self.assertEqual(tl.wall, 60.0)
+
+    def test_a_window_with_no_tl_line_is_rebuilt_unless_the_canary_says_never(self):
+        _, calls, _ = self.gather([])
+        self.assertEqual(len(calls), 1, "a window from before the listener wrote tl lines is rebuilt, as before")
+        _, calls, err = self.gather([], env="0")
+        self.assertEqual(calls, [])
+        self.assertIn("SUPERCI_TIMELINE_LEGACY=0: no rebuild from CloudTrail", err)
+        _, calls, _ = self.gather([ev("job.running", 19)], legacy=True)
+        self.assertEqual(len(calls), 1, "--legacy still asks")
+        _, calls, _ = self.gather([ev("job.running", 19)], env="0", legacy=True)
+        self.assertEqual(calls, [], "and SUPERCI_TIMELINE_LEGACY=0 wins over it")
+
+
 class Machine(unittest.TestCase):
     def test_a_clock_off_by_seconds_is_moved_onto_the_listeners(self):
         events = cold_events()

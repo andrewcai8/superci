@@ -239,6 +239,38 @@
       ]
     },
     {
+      "Sid": "CanaryLogsInsights",
+      "Effect": "Allow",
+      "Action": ["logs:StartQuery"],
+      "Resource": [
+        "arn:aws:logs:*:243891825325:log-group:/superci-pull/listener",
+        "arn:aws:logs:*:243891825325:log-group:/superci-pull/listener:*",
+        "arn:aws:logs:*:243891825325:log-group:/superci-pull/ec2-state",
+        "arn:aws:logs:*:243891825325:log-group:/superci-pull/ec2-state:*"
+      ]
+    },
+    {
+      "Sid": "CanaryReads",
+      "Effect": "Allow",
+      "Action": [
+        "logs:GetQueryResults",
+        "cloudwatch:GetMetricStatistics"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CanaryAlarms",
+      "Effect": "Allow",
+      "Action": "cloudwatch:DescribeAlarms",
+      "Resource": "arn:aws:cloudwatch:*:243891825325:alarm:superci-pull-*"
+    },
+    {
+      "Sid": "CanaryState",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::superci-pull-243891825325/canary-state/*"
+    },
+    {
       "Sid": "FleetAndSpotRoles",
       "Effect": "Allow",
       "Action": "iam:CreateServiceLinkedRole",

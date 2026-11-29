@@ -1,0 +1,11 @@
+[Unit]
+Description=superci-pull canary: read SUPERCI_JOBS every minute
+
+[Timer]
+OnBootSec=1min
+OnActiveSec=5s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -34,7 +34,7 @@ source_of() {
     bin/superci-pull | bin/superci-shim | bin/pullcache-linux-amd64 | bin/pullcache-linux-arm64 | bin/pullcache-lambda-arm64.zip) echo binary ;;
     bin/up.sh) echo pull/cache/deploy/machine-up.sh ;;
     bin/warm/*.list) echo "pull/readsets/${1#bin/warm/}" ;;
-    deploy/*) echo "pull/$1" ;;
+    deploy/* | tools/*) echo "pull/$1" ;;
     config/config.json) echo pull/deploy/override.json ;;
     *) return 1 ;;
   esac
