@@ -641,9 +641,11 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   all (`backSurplus` ends every sleeper when the target is 0). `deploy/override.routed.json` holds the routed config whole, and the
   sizing and spread tests (`shipped_reserve_test.go`, `shipped_spread_test.go`) read it, so the reserve's size stays pinned while it
   is off. `shipped_routing_test.go` holds the two files to differing only in a size's `hibernated`, `hibernated_types` and
-  `hibernated_mbps`, and the shipped reserve to none or the routed one exactly. **Restore it in the release before the re-route**:
-  copy those keys of each size from `deploy/override.routed.json` into `deploy/override.json`, release, and wait for the pool to
-  fill (the machines take about 3 to 7 minutes each to boot and sleep) before `SUPERCI_JOBS` is set.
+  `hibernated_mbps`, and the shipped reserve to none or the routed one exactly. An unrouted release keeps the pool's launch templates
+  (`<deployment>-<size>-hib-<type>`): their types are still launched, so `templates.sh retire` refuses to delete them, and the
+  listener reuses them at the turn-on; `verify-release.sh` notes each as kept and passes. **Restore it in the release before the
+  re-route**: copy those keys of each size from `deploy/override.routed.json` into `deploy/override.json`, release, and wait for the
+  pool to fill (the machines take about 3 to 7 minutes each to boot and sleep) before `SUPERCI_JOBS` is set.
 - **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, or of a type its set no longer launches (a
   config release that drops a type: its pool has no template to compare), is ended ("it slept past its maximum
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'
@@ -1128,8 +1130,9 @@ that older commit's pin, which is why `verify-release.sh` reads the commit from 
 `config.json`); a hibernated pool's `<deployment>-<size>-hib-<type>` (a dispatch size of the merged config, `config.json` under
 `deploy/override.json`, with `hibernated` above 0, and a type of that size) is checked as a dispatch template is, and its
 `$Default` and `$Latest` also have `HibernationOptions.Configured` true and an encrypted root (the listener makes them after its
-restart, so `--pre-upload` leaves them out; one whose size has `hibernated` 0, or whose type left the size, is retired once the
-pool is off); the listener's template names, at the version its group launches, an image that exists and is available
+restart, so `--pre-upload` leaves them out; one whose type left the size is retired; one whose size has `hibernated` 0 but still
+launches the type is a `note` ("kept for the next turn-on of the pool"), not a failure: `retire` does not delete it, and its
+versions are not read); the listener's template names, at the version its group launches, an image that exists and is available
 (Amazon's AL2023; its `DeprecationTime` is printed); another template of the namespace is retired, fails, and prints the
 `delete-launch-template` line. `check` never deletes. A type that leaves a size leaves its hibernated template behind (the listener
 makes templates and never deletes one), so `release.sh` runs `deploy/templates.sh retire --commit <the commit>` after the listener's

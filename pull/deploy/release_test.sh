@@ -236,7 +236,8 @@ W clean
 # The hibernated pool's templates, <deployment>-<size>-hib-<type> (Nov 28: the release of #98 failed verify-release.sh on all ten
 # live ones as retired, while the pool they launch was filling). A dispatch size of the merged config (config.json under
 # deploy/override.json) with hibernated above 0 has one per type; each is checked as a dispatch template is, and by the data that
-# makes it a hibernated pool's. A size whose pool is off, or a type that left it, is retired.
+# makes it a hibernated pool's. A type that left its size is retired. A size whose pool is off keeps its templates for the next turn-on
+# (templates.sh retire refuses them, because the size still launches the type), so check notes them and does not fail them.
 HOV="$W/pull/deploy/override.json"
 ovcommit() { # a python statement over o, the override's JSON: commits the override it makes, prints the commit; the work tree stays as it was
   python3 -I -c 'import json,sys; p=sys.argv[1]; o=json.load(open(p)); exec(sys.argv[2]); json.dump(o,open(p,"w"),indent=2)' "$HOV" "$1"
@@ -267,15 +268,25 @@ W 'hibs()'; W 'T("us-east-1", "superci-pull-superci-4cpu-hib-r8a.xlarge")["versi
 ok "and passes before an upload even when a hibernated template would fail after the restart" TC --pre-upload --commit "$C"
 refuses "(which the check after the restart refuses)" "us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge v1 (\$Default): HibernationOptions.Configured is not true" TC --commit "$C"
 W clean; W 'hibs()'
-# The pool turned off: its templates are retired, and only its size's. --commit reads the commit's override, not this checkout's.
+# The pool turned off (the checked-in override while nothing routes to superci): its templates are kept for the next turn-on, as `retire`
+# keeps them, so check notes each and passes. --commit reads the commit's override, not this checkout's.
 : > "$FAKE_AWS/calls.log"
 out=$(TC --commit "$OFF" 2>&1); rc=$?
-[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge, default v1, latest v1) is retired: its size superci-4cpu keeps no hibernated pool (hibernated 0 or not a dispatch size); delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-4cpu-hib-m8azn.xlarge" <<< "$out" &&
-  grep -qF "FAIL  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge " <<< "$out" && ! grep -q "FAIL  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out"
-check $? "templates.sh --commit retires the hibernated templates of a size whose hibernated is 0, with the delete line, and only those"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && ! grep -qF "retired" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 6 ] &&
+  grep -qF "note  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge): kept for the next turn-on of the pool: its size superci-4cpu keeps no hibernated pool (hibernated 0 or not a dispatch size) but still launches m8azn.xlarge" <<< "$out" &&
+  grep -qF "note  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge (" <<< "$out" && ! grep -q "note  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out" &&
+  grep -qF "launch templates ok: all" <<< "$out"
+check $? "templates.sh --commit passes the hibernated templates of a size whose hibernated is 0 as a note each (kept for the next turn-on), and only that size's"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
 ok "(the checkout's own override is still on, so the same templates pass without --commit)" TC
 ! grep -q 'delete-launch-template' "$FAKE_AWS/calls.log"; check $? "and deleted nothing"
-ok "a retired hibernated template is not checked before an upload either" TC --pre-upload --commit "$OFF"
+ok "a kept hibernated template is not checked before an upload either" TC --pre-upload --commit "$OFF"
+# A template of a type that left the size still fails there: only the types the size launches are kept.
+W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-r7i.xlarge", "'$P1'"))'
+out=$(TC --commit "$OFF" 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-4cpu-hib-r7i.xlarge (lt-superci-pull-superci-4cpu-hib-r7i.xlarge, default v1, latest v1) is retired: r7i.xlarge is not one of the types of its size superci-4cpu; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-4cpu-hib-r7i.xlarge" <<< "$out" &&
+  [ "$(grep -c '^FAIL' <<< "$out")" = 1 ] && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 6 ]
+check $? "templates.sh --commit still fails a template of a type that left a size whose hibernated is 0, with its delete line, and keeps the rest as notes"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+W clean; W 'hibs()'
 # A type that left its size (superci-8cpu's m8azn.3xlarge, for its instance-type trial): the template the old release made stays in EC2, and is
 # retired, with its delete line, in both regions; the type that stays passes. The listener never deletes it, and no check here does.
 W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-8cpu-hib-m8azn.3xlarge", "'$P1'")); w["us-east-2"]["templates"].append(H("superci-pull-superci-8cpu-hib-m8azn.3xlarge", "'$P2'"))'
@@ -284,9 +295,11 @@ out=$(TC 2>&1); rc=$?
   [ "$(grep -c '^FAIL' <<< "$out")" = 2 ] && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out"
 check $? "templates.sh retires a hibernated template of a type that left its size (2 regions, and the delete line), and passes the type that stays"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 W clean; W 'hibs()'
-# Not a dispatch size's: a hib-named template of a size that is not a dispatch size, or one no size names.
+# Not a dispatch size's: a hib-named template of a size that is not a dispatch size (kept, as above), or one no size names.
 NOD=$(ovcommit 'o["sizes"]["superci-8cpu"]["dispatch"] = False; o["sizes"]["superci-8cpu"]["hibernated"] = 0')
-refuses "templates.sh retires a hibernated template of a size that is not a dispatch size" "superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge, default v1, latest v1) is retired" TC --commit "$NOD"
+out=$(TC --commit "$NOD" 2>&1); rc=$?
+[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && grep -qF "note  us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge): kept for the next turn-on of the pool: its size superci-8cpu keeps no hibernated pool (hibernated 0 or not a dispatch size) but still launches m8a.2xlarge" <<< "$out"
+check $? "templates.sh keeps, as a note, a hibernated template of a size that is not a dispatch size and still launches its type"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-96cpu-hib-m8a.xlarge", "'$P1'")); w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-", "'$P1'"))'
 out=$(TC 2>&1); rc=$?
 [ $rc != 0 ] && grep -qF "superci-pull-superci-96cpu-hib-m8a.xlarge (lt-superci-pull-superci-96cpu-hib-m8a.xlarge, default v1, latest v1) is retired: no size of config.json" <<< "$out" &&
@@ -634,5 +647,38 @@ cp "$RELEASED" "$T/released.before"; : > "$FAKE_AWS/calls.log"
 refuses "release.sh refuses an empty TEMPLATES_SKIP" "TEMPLATES_SKIP needs a reason" RB env PARITY_SKIP="parity is not under test" TEMPLATES_SKIP=
 refuses "and a TEMPLATES_SKIP of spaces" "TEMPLATES_SKIP needs a reason" RB env PARITY_SKIP="parity is not under test" TEMPLATES_SKIP="  "
 cmp -s "$RELEASED" "$T/released.before" && ! grep -q 's3 cp .*s3://superci-pull-243891825325\|run-instances' "$FAKE_AWS/calls.log"; check $? "and uploaded nothing"
+
+# The config that ships. This suite's main carries the routed override (deploy/override.routed.json) for its hibernated-pool legs, so none of
+# them ran deploy/override.json as it is checked in: no hibernated reserve while nothing routes to superci. A release of a commit that holds
+# the checked-in override, with the hibernated pool's templates the old release made still in EC2 (the listener makes templates and never
+# deletes one): templates.sh retire keeps each, as their types are still launched, so verify-release.sh must pass, noting each.
+W clean; W 'hibs()'
+[ "$(python3 -I -c 'import json,sys; o=json.load(open(sys.argv[1]))["sizes"]; print(o["superci-4cpu"]["hibernated"], o["superci-8cpu"]["hibernated"])' "$here/override.json")" = "0 0" ]
+check $? "(the checked-in deploy/override.json keeps no hibernated reserve, for superci-4cpu or superci-8cpu)"
+cp "$here/override.json" "$HOV"; git -C "$W" -c user.name=t -c user.email=t@t commit -q -am "the shipped override"; SHIP=$(git -C "$W" rev-parse HEAD); git -C "$W" reset -q --hard "$C"
+git -C "$W" push -q -f "$T/origin.git" "$SHIP:refs/heads/main"
+cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
+out=$(TC --commit "$SHIP" 2>&1); rc=$?
+[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 8 ] && grep -qF "launch templates ok: all" <<< "$out"
+check $? "templates.sh --commit of the shipped override passes the pool's 8 templates as notes"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
+rm -rf "$T/ship"; cp -r "$R" "$T/ship"; rm -f "$T/ship/listener/bin/RELEASE.json"
+printf '{"commit":"%s","built":"2026-11-25T00:00:00Z"}\n' "$SHIP" > "$T/ship/REVISION"
+printf '#!/bin/sh\n# %s\ncase "$1" in -version) echo %s ;; -validate) cat > /dev/null; echo valid ;; esac\n' "$SHIP" "$SHIP" > "$T/ship/listener/bin/superci-pull"
+(cd "$here/.." && CGO_ENABLED=0 GOFLAGS=-buildvcs=false go build -trimpath -ldflags="-s -w -X main.revision=$SHIP" -o "$T/ship/listener/bin/superci-shim" ./shim)
+cp "$here/override.json" "$T/ship/listener/config/config.json"
+: > "$FAKE_AWS/calls.log"
+out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/ship" "$here/testdata/ssh" 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "release verified: listener" <<< "$out" && ! grep -q 'FAIL' <<< "$out" && [ "$(json "$RELEASED" commit)" = "$SHIP" ] && [ "$(deletes)" = 0 ] &&
+  grep -qF "retire: 0 deleted, 8 refused" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 8 ] &&
+  grep -qF "note  us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge): kept for the next turn-on of the pool" <<< "$out"
+check $? "release.sh of the shipped override, with the pool's templates in EC2, retires none, passes verify-release.sh, and notes the 8 it kept"; [ $rc = 0 ] || echo "$out" | tail -14 | sed 's/^/      /'
+kept=0
+for r in us-east-1 us-east-2; do
+  for n in superci-pull-superci-4cpu-hib-m8azn.xlarge superci-pull-superci-4cpu-hib-m8a.xlarge superci-pull-superci-4cpu-hib-r8a.xlarge superci-pull-superci-8cpu-hib-m8a.2xlarge; do
+    inworld $r $n || { kept=1; echo "      $r $n is gone"; }
+  done
+done
+check $kept "and every one of them is still in EC2, for the turn-on that reuses them"
+ok "and verify-release.sh listener passes it once more" V listener
 W clean
 exit $failed
