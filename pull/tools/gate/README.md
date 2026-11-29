@@ -8,6 +8,7 @@ carry the load. Python 3 standard library, `gh`, and `aws --profile ci-runners` 
 gate job <job> --branch-glob 'ci/superci-load-pull-*' [--workflow lint-test-backend.yml] [--since T]
          [--baseline-hours 24] [--baseline-until T] [--max-runs 600] [--limits ci-limits.tsv]      gate 1, one job
          [--split 10|50|90]                                                                        ... a split key: one window, no baseline
+         [--until T]                                                                               ... a window that is over (not with --canary)
 gate scale --from T --to T --trace trace.json [--workflow superci-load.yml] [--branch-glob 'ci/superci-load-pull-*']
                                                                                                gate 2, a replay window
 gate replay-trace --hour T [--hours 1] [--bucket 60] [--out trace.json]                         a real hour's arrivals
@@ -187,8 +188,11 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   distribution, and p = (1 + the assignments at least as slow as the observed) / (1 + draws). The draws are seeded from the window's run ids (and the row and size), so a
   window read again has the same p. Once enough assignments are as slow for p > alpha to be certain the draws stop (the verdict is the one all 2000 give, and the p printed
   is the estimate from the draws made, which the row's value prints as `p > alpha, stopped at N of 2000 draws`, never as a p); a FAIL always has every draw made and prints its p, and the two rows of 52 shards at 24 runs a half take under a second. It is NOISE (`not enough shards paired yet`)
-  until `MIN_PAIRED_SHARDS` (8) shards are paired, so that no verdict hangs on one or two shards. It is also NOISE until each half has `MIN_SHARD_RUNS` (10) runs, and the run floor is per size: a size is judged (gets a p and can FAIL) only when each half has `MIN_SHARD_RUNS`
+  until `MIN_PAIRED_SHARDS` (8) shards are paired, so that no verdict hangs on one or two shards, or, for a job with fewer shards than that (test-go 1, verify-tools 3, mind-snapshot 4), until all of its own are (`shard_floor`). It is also NOISE until each half has `MIN_SHARD_RUNS` (10) runs, and the run floor is per size: a size is judged (gets a p and can FAIL) only when each half has `MIN_SHARD_RUNS`
   distinct non-cancelled runs with at least one leg of that size among its paired shards, so a size short of runs reads `4cpu 0.979x over 24 (4 and 4 runs with 4cpu legs, under 10 a half: not judged)`.
+  Fewer shards must not make a weaker test, so a size of a job under 8 shards also waits for the runs a half that catch a true 15% slowdown at 0.95 power at the row's alpha (`power_need`):
+  2 (z(1 - alpha) + z(0.95))^2 s^2 / d^2, with d = log(1.15 / (1 + margin)) and s the spread one run adds to the statistic, measured on the window (each leg over its half's shard median, the
+  run-permutation spread of that) and taken at its upper 95% bound. The test itself is unchanged; such a size only waits for more runs, and says how many (`10 and 10 of 36`). A job of 8 shards or more keeps the floor above.
   megpt-mono gives 4cpu legs to merge-queue copies and non-PR runs alone (a PR run has 28 legs, all 8cpu): a window of 12 runs a half with 4 queue copies a half has 8 runs of 4cpu, C(8, 4) = 70
   assignments and a least p of 0.014, over the 0.005 the size fails at, so 4cpu could only PASS. The judged sizes share the alpha (the Bonferroni divisor counts them alone); the row is NOISE while none is judged.
   The detail lines under the row give the shards paired and the worst 10 ratios. The row is **report-only** in a split (below: `queue + wall (per shard)` is the rollback row); it still says how fast the machine is. **`wall p90 (ceiling)`** stays as `wall p90` had it: superci's own p90 within the job's ceiling in `ci-limits.tsv` (no row without a ceiling),
@@ -197,7 +201,7 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   For each shard with at least `MIN_TAIL_LEGS` (10) legs on both halves (a p90 of fewer is its one or two largest legs) the ratio is superci's p90 wall over Blacksmith's;
   per size, exactly as the median row (the same run-permutation test, on each shard's p90), the row FAILs when the mean of the logs of those ratios is above
   `log(1 + TAIL_MARGIN)` at `FALSE_ROLLBACK_RATE` divided by the sizes judged. `TAIL_MARGIN` is 0.10, the `P90_FACTOR` of the pooled rows: a shard's p90 of 10 to 20 legs is noisier than its median, and at 0.05 equal halves rolled
-  back 1.7% of 300 seeds at 10 runs a half (0.10: none of 1800). It is NOISE until a size has `MIN_PAIRED_SHARDS` shards with enough legs and each half has `MIN_SHARD_RUNS`
+  back 1.7% of 300 seeds at 10 runs a half (0.10: none of 1800). It is NOISE until a size has `MIN_PAIRED_SHARDS` shards (or a smaller job's floor and run need, above) with enough legs and each half has `MIN_SHARD_RUNS`
   runs with legs of the size (the same per-size floor as the median row's), and is report-only (the queue + wall tail row is the one that rolls back). A cold tail of 15% at 1.5x on every shard rolls back in 93% of simulated windows at 24 runs a half, 98% at 30 and 40% at 12 (300 seeds each; the signed-rank rows: 84%, 92%, 40%),
   with the median row passing throughout. The shards of a window of 10 to 15 runs have few legs on one half, so the row is often NOISE early in a canary.
 - **`queue + wall (per shard)`** and **`queue + wall tail (per shard)`** (a split only; `E2E_ROW`, `E2E_TAIL_ROW`) judge speed end to end, the time from GitHub's `created_at` to the end
@@ -224,7 +228,7 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   carry none, are judged per size and ready to ramp as `4cpu`, not `unsized`. Shards are still paired on the name with the fleet label left out; a shard is of the size of
   its first leg, superci's half first. A leg with neither is `unsized`, as before.
 - **`ramp readiness`** (a split only, **report-only**, in no `ROLLBACK_ROWS`) says whether the job may go from its share to the whole: every machine size with a superci leg
-  in the window is *ready* when `queue + wall (per shard)` judged it (`MIN_PAIRED_SHARDS` shards, `MIN_SHARD_RUNS` runs a half that carry legs of that size) and did not FAIL it, and `queue + wall tail (per shard)` did the same;
+  in the window is *ready* when `queue + wall (per shard)` judged it (`MIN_PAIRED_SHARDS` shards, `MIN_SHARD_RUNS` runs a half that carry legs of that size; a smaller job's floor and run need, above) and did not FAIL it, and `queue + wall tail (per shard)` did the same;
   the report-only wall rows do not gate it.
   PASS when every size is ready; else NOISE, and the note names each size and what it lacks (`not ready: 4cpu queue + wall tail not judged (3 of 8 shards with 10 legs a half); 8cpu ready`, or `not ready: 4cpu queue + wall not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), queue + wall tail not judged (...); 8cpu ready`;
   a size a row FAILs is named too, though the rollback acts on that row). The value is each size's state (`4cpu: queue + wall PASS, queue + wall tail not judged; 8cpu: queue + wall PASS, queue + wall tail PASS`). The
@@ -371,9 +375,52 @@ sample. The bound is Blacksmith's median x 1.25 + 20 ms:
 type's list price (not the record's `usd`, though it cross-checks the listener's `busy_usd` rate against the list price, plain root and pool root) against Blacksmith's billed
 $ a job, and the failed legs' logs read for an OOM kill. Its last line is PASS, FAIL (exit 3) or INCONCLUSIVE. `python3 -I test_typetrial.py` tests its pure parts.
 
+## Readiness of a re-route: `ready.py`
+
+A job goes to superci (an entry of `SUPERCI_JOBS`) only when `ready.py` says `READY` for it, and its output goes in the go message. It decides from
+numbers, read-only, and prints one line per gate and key, size or region, `PASS` or `FAIL` with the number, the threshold and the n, a line per key,
+and last `READY` or `NOT READY (<each failing gate>)`; exit 0 only when READY (1 NOT READY, 2 when it could not start: no App token, not the superci account).
+
+```
+ready.py --keys test-go,mind-snapshot@50,verify-tools@50 --since 2026-11-28T23:21:47Z --until 2026-11-29T02:53:22Z   the three keys' last routed window
+ready.py --keys unit-tests@50 --window unit-tests@50=2026-11-29T10:00:00Z                                            a key routed now, or a canary window
+```
+
+| Gate | Scope | PASS when |
+| --- | --- | --- |
+| e2e median, e2e tail | key | the gate's `queue + wall (per shard)` and `queue + wall tail (per shard)` rows PASS (10% margin, run-permutation test at 0.01), from `gate job --split N --since --until` run in-process; a plain key's from the same functions over its window and Blacksmith's 24 h before it. A NOISE is FAIL (not judged) |
+| failures | key | the gate's `failures (superci)` row PASSes over the same legs: a split's two halves by Fisher's exact test, by runs, at 0.01; a plain key by the binomial bound against Blacksmith's run failure rate before its window. Not judged (FAIL) under 10 runs on a side, e2e's run floor |
+| stalls | region | `stallrep.py`'s 20 s rule, Fisher one-sided by run units over the families both ran, superci region against Blacksmith Linux: p > 0.01, or fewer than 2 stalled superci units; FAIL (not judged) under 10 units a side |
+| fallbacks | size | `ResumeFallbacks` (refused or late resumes, not ICE or quota) at most 10% of `Resumes + ResumeFallbacks` in the window: a fallback is a cold boot, and the tail row judges the p90. Not judged under 10 draws |
+| queue p90 | size | superci's queue p90 of the keys' legs of the size at or under Blacksmith's p90 + 3 s (the gate's `queue wait p90` rule), from 20 runs a side |
+| reserve (report-only) | size | `DrawableMachines` now at or over the size's wave need: the most draws out of the reserve at once, plus one, under the Nov 28 wave's refill lag; the larger of the one measured (4cpu: 262) and the one derived from `--need-days` of `job.record` hand-offs a minute. Printed as `INFO`, never blocks: what a short reserve costs shows in the queue p90, fallback and e2e gates, which do |
+| quota | region | `L-1216C47A` at or over the 7-day peak of on-demand standard vCPUs in use (`AWS/Usage`) plus what the keys add at full routing (a split's Blacksmith half at its most legs at once x vCPUs) |
+| canary | plane | `canaryd`'s state: observe and a tick within 180 s (or a tick running), the probe ok, no listed key with a no-check streak, the timers active (on the listener; inferred elsewhere). No state: `canary not on the host` |
+| capped rollback | plane | the last observe read the listener's `/state` (#131's `cap_check`), and either `canaryd.py ready` recorded a pass of `observe --dry-run --listener-state <a copy of the live /state with spend.capped true>` within 3 h (`cap_proof`), or a real capped rollback is recorded (`cap_rollback`) |
+| identities | size | the lower of `IdentitiesLabeled` and `IdentitiesPolling` over the hosts at or over the routed keys' measured peak concurrent legs of the size (`ROUTED_PEAK_LEGS`, fullmove `REPORT.md` (a), Nov 15-29): 4cpu 419 (the 60-key list's running + waiting maximum in the replay), 8cpu 432 (the larger of the list's 278 and the whole size's busiest minute). Only a size a key runs on is checked; a FAIL names the size, what it holds and what it needs |
+| identity target (report-only) | size | how far the size is from `IDENTITY_TARGET`, what to top up towards: the list's peaks / 0.7 (identity-starved fires at 70%) plus headroom, 4cpu 700 and 8cpu 500. Printed as `INFO`, never blocks |
+| cost (report-only) | plane | `../cost/costline.py`'s rolling 7-day list-priced $/job, with Blacksmith's billed $/job for the same jobs, each set's line and the last 24 h's split under it. Printed as `INFO` in every run, kept in the JSON (`cost`) and in canaryd's hourly row; never makes a key or the plane NOT READY, and nothing is held or rolled back on cost (the listener's spend caps are the runaway guard) |
+
+GitHub reads: a key is judged against its own workflow, job and legs (`keymap.py`), over at most the last `--window-hours` (canaryd's 24) of its window,
+from one listing of each workflow shared by every key and the stall round of the run (`gate.py --share-tick`), and each finished run's jobs read once into
+`--cache`. On the listener `canaryd.py ready` passes `GATE_CACHE`, which the canary's ticks have filled for the same window, so a run adds about one listing
+a workflow and the logs of slow setup steps (for the 60 routed keys over 23 workflows at peak: 58 listing reads; the jobs of runs finished since the last tick
+are read once by whichever comes first). Before reading any jobs it counts the finished runs the cache lacks (`read_plan`) and refuses up front when they
+would cross the floor, naming each workflow's count: a cold 24 h run from an operator's host is refused, not left at the floor with no key judged
+(Nov 29 11:34Z: two keys of `lint-test-backend.yml`, 3,021 runs' jobs, 3,550 reads, no verdict).
+
+A key is READY when its own gates, every size it ran on, every region and the plane pass, the report-only rows aside ("If it's about as fast, that's good enough. If it's stable and reliable, we should just ship": andrew, Nov 29); a size no key ran on is printed and gates nothing. A read
+that fails is a FAIL that says why, never a pass. GitHub is read on the App's token (on the listener `SUPERCI_TOKEN_LOCAL=1`), never under 1,500
+remaining: `stallrep.GitHub.guarded` asks the budget before the first read and every 50, counting the gate's reads too, and a gate that reaches the
+floor FAILs. Each key's gate output is kept under `--out`. On the listener `canaryd.py ready` runs it hourly (`superci-canary-ready.timer`) and keeps
+its verdict in the state; by hand it runs from the operator's host as ci-runners.
+
+**Stalls, by hand.** `stallrep.py --since T [--until T] [--five]` prints the same count as a line, with the 20 s rule pooled, per region and, with
+`--five`, the 5 s rule's silences in `Set up job` and checkout; each leg's verdict is kept in `--state` and the jobs listings in the gate's `--cache`.
+
 ## Tests
 
-`python3 -I test_gate.py`: a PASS and a FAIL for every criterion of both gates, the canary's rollback rows and alarms (canary 4b's refusals keep it), the noise rule, the exclusion of a failure
+`python3 -I test_ready.py`: each readiness gate's PASS and FAIL on fixtures, the verdict, the exit code and the in-process gate call. `python3 -I test_stallrep.py`: the stall rules, the per-region test, the read floor and a round. `python3 -I test_gate.py`: a PASS and a FAIL for every criterion of both gates, the canary's rollback rows and alarms (canary 4b's refusals keep it), the noise rule, the exclusion of a failure
 Blacksmith shares (and not one superci or main-on-superci shares), reruns, timeouts and cancellations, the required flags, minute coverage of the registration datapoints, the alarm history, the trace extraction and the bench's per-bucket workflow, the recorded
 canary fixtures in `fixtures/`, and a split key's one window (halves by run and fleet, a routing-fault row, the ratio's exact test, red on Blacksmith main from the B half,
 and `canary.sh`'s key matching and `set` validation). `python3 -I test_spawn.py`: a warmed fleet passes, one cold machine in five fails, the bound's edge,

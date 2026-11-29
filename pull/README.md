@@ -1227,14 +1227,19 @@ them. Each `observe` run first reads the listener's own `localhost:8080/state` (
 set `stopped`, it sends every key `SUPERCI_JOBS` lists back to Blacksmith in that run (one `canary.sh unset`, one `CanaryRollback` a key), whatever
 each key's check schedule, without waiting for the `superci-pull-spend-capped` alarm, which stays as a second route. A `/state` it cannot read
 rolls nothing back and is kept as `cap_check.error` and counted in `CanaryCapStateUnreadable`. `canaryd.py observe --dry-run --listener-state FILE`
-prints the rollback it would make and writes nothing. Read it with `python3 pull/tools/gate/canaryd.py status --s3` (no SSH), or on the listener with
+prints the rollback it would make and writes nothing. A third timer runs `canaryd.py ready` an hour after the last one ended: `tools/gate/ready.py`, the readiness check of a re-route
+([its gates](tools/gate/README.md#readiness-of-a-re-route-readypy)), over each key's window (its SINCE to when it left `SUPERCI_JOBS`, or to
+now), for `CANARY_READY_KEYS` in `superci-canary-ready.service` (empty: every key the state knows). Its verdict is the state's `ready`, a
+line of `status`, and `ReadyVerdict` (1 READY, 0 NOT READY), with ready.py's cost line (report-only) beside it. Before each run it proves the capped rollback without
+making one: `canaryd.py observe --dry-run --listener-state` on a copy of the live `/state` with `spend.capped` true, kept as `cap_proof` (ready.py's `capped rollback`
+gate reads it). Read it with `python3 pull/tools/gate/canaryd.py status --s3` (no SSH), or on the listener with
 `deploy/ssh.sh 'sudo env CANARY_STATE=/var/lib/superci-canary /opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py status'`.
 A key routed before the canary first looked gets a SINCE that may be late, and its `since_by` says so: set it with
-`canaryd.py since <key> <YYYY-MM-DDTHH:MM:SSZ>` over SSH, with the same prefix as `status` (the files it writes keep the timers' owner).
+`canaryd.py since <key> <YYYY-MM-DDTHH:MM:SSZ> [<until>]` over SSH (`until`: the end of a routing that is over, the window `ready` judges it on), with the same prefix as `status` (the files it writes keep the timers' owner).
 It keeps its use of the listener's root volume bounded: gate.py's cache of GitHub answers is `/var/lib/superci-canary/gate-cache`, pruned
 each tick to a day and 2 GB; and a tick with under 3 GB free runs no check and says so. `verify-release.sh` runs `canaryd.py health`,
 which also starts `superci-canary-probe.service` (the tick's own user and environment): the role must answer as ci-runners, read the
-`superci-pull-` alarms and run `gh`. The canary's IAM statements (`Canary*` in `deploy/listener-policy.json`) and the launch template's
+`superci-pull-` alarms and run `gh`. The canary's IAM statements (`Canary*` in `deploy/listener-policy.json`; `CanaryReadyQuota`, `CanaryReadyLogGroups` and `CanaryReadyListMetrics` are what `ready.py` reads besides the tick's: the vCPU quota of its two regions, the listener's log group and `list-metrics`, each as narrow as AWS allows (`canary_iam_test.sh` says why where a `*` is left)) and the launch template's
 canary boot line go in with `deploy/canary-iam.sh --also MetricsRead --dry-run`, then the same without `--dry-run` (`--also` names a statement besides `Canary*` that may differ), which changes nothing else (not the AMI).
 
 **`superci-pull-pool-at-floor`.** The pool is not following the jobs. Read `curl -s localhost:8080/state | jq '.sets[]'`
@@ -1548,7 +1553,7 @@ whose message says "burst"); `bench/measure.py BRANCH SINCE UNTIL listener.jsonl
 
 ### The tools read GitHub on the App's budget
 
-The gate, the timeline, the logs tool and the canary (`tools/gate/gate.py`, `tools/timeline/timeline.py`, `tools/logs/logs.py`, `tools/gate/canary.sh`) read GitHub
+The gate, the timeline, the logs tool, the stall report, the readiness check and the canary (`tools/gate/gate.py`, `tools/timeline/timeline.py`, `tools/logs/logs.py`, `tools/gate/stallrep.py`, `tools/gate/ready.py`, `tools/gate/canary.sh`) read GitHub
 on the App's installation budget, not on the operator's personal token, which every session on the operator's host shares
 (it reached 0 on Nov 27 at 18:13Z, writes refused too, and a re-route and the canary's checks waited on it).
 

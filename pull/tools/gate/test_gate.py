@@ -779,7 +779,7 @@ class GateJobEndToEnd(unittest.TestCase):
     """cmd_job over a canned GitHub: what it reads and what it prints."""
     now = None
 
-    def run_gate(self, superci_runs, blacksmith_runs):
+    def run_gate(self, superci_runs, blacksmith_runs, extra=()):
         now = self.now = __import__("time").time()
         runs, FakeGitHub.runs_jobs = [], {}
         for i, jobs in enumerate(superci_runs + blacksmith_runs):
@@ -801,7 +801,7 @@ class GateJobEndToEnd(unittest.TestCase):
                 limits = os.path.join(d, "limits.tsv")
                 with open(limits, "w") as fh:
                     fh.write("lint-test-backend.yml\tverify-tools\t200\tx\n")
-                a = G.build_parser().parse_args(["--cache", d, "job", "verify-tools", "--branch-glob", "ci/*", "--limits", limits, "--since", T.iso(now - 7200), "--superci-source", "github"])
+                a = G.build_parser().parse_args(["--cache", d, "job", "verify-tools", "--branch-glob", "ci/*", "--limits", limits, "--since", T.iso(now - 7200), "--superci-source", "github", *extra])
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     code = a.fn(a)
@@ -819,6 +819,14 @@ class GateJobEndToEnd(unittest.TestCase):
         rerun_run = [gh_job(901, 0, 1, "failure", 1_000_000.0, 1_000_001.0, 1_000_031.0), gh_job(902, 0, 2, "success", 1_000_000.0, 1_000_400.0, 1_000_480.0)]
         code, out = self.run_gate(self.superci(5) + [rerun_run], self.blacksmith(8))
         self.assertRegex(out, r"failures \(superci\)\s+1 of 6 \(1 legs\)")
+
+    def test_until_ends_the_superci_window_of_a_plain_job(self):
+        # run_gate shifts each job's times in place, so each call gets jobs of its own
+        late = lambda: [[gh_job(990 + i, 0, 1, "failure", 1_001_700.0, 1_001_701.0, 1_001_731.0)] for i in range(2)]  # created 100 s before now
+        code, out = self.run_gate(self.superci(5) + late(), self.blacksmith(8))
+        self.assertRegex(out, r"failures \(superci\)\s+2 of 7")
+        code, out = self.run_gate(self.superci(5) + late(), self.blacksmith(8), extra=["--until", T.iso(__import__("time").time() - 600)])
+        self.assertRegex(out, r"failures \(superci\)\s+0 of 5", "jobs created after --until are not superci's window")
 
     def test_the_jobs_of_every_attempt_are_read(self):
         seen = []
@@ -3332,6 +3340,23 @@ class SplitWindow(unittest.TestCase):
         self.assertRegex(out, r"n \(superci runs\)\s+6\b", "the mixed run's superci leg is not a superci run")
         self.assertRegex(out, r"split ratio.*6 of 12 runs = 50\.0%", "nor in the ratio's count")
 
+    def test_until_ends_the_one_window_of_a_split_and_a_run_after_it_is_in_neither_half(self):
+        late = self.run_of(900, ["blacksmith"], red={0}, when=600)  # created 10 min before NOW, after --until
+        code, out = self.run_gate(self.runs("superci", 6, 100) + self.runs("blacksmith", 6, 200) + [late], canary=False,
+                                  extra=["--until", T.iso(NOW - 1200)])
+        self.assertEqual(self.windows, [(NOW - 7200, NOW - 1200)], "one listing, of the window up to --until")
+        self.assertNotIn(900, SplitGitHub.read, "a run created after --until is not read")
+        self.assertIn("Blacksmith 0/6 runs = 0.0%", out, "nor in the Blacksmith half")
+        self.assertIn(f"to {T.iso(NOW - 1200)}", out)
+
+    def test_until_is_refused_with_canary_and_when_it_is_not_past(self):
+        code, out = self.run_gate(self.runs("superci", 6, 100), extra=["--until", T.iso(NOW - 1200)])
+        self.assertIn("refusing: --until with --canary", out)
+        code, out = self.run_gate(self.runs("superci", 6, 100), canary=False, extra=["--until", T.iso(NOW + 60)])
+        self.assertIn("is not a past UTC time", out)
+        code, out = self.run_gate(self.runs("superci", 6, 100), canary=False, extra=["--until", "yesterday"])
+        self.assertIn("is not a past UTC time", out)
+
     def test_a_clean_split_has_a_passing_routing_row(self):
         code, out = self.run_gate(self.runs("superci", 6, 100) + self.runs("blacksmith", 6, 200))
         self.assertRegex(out, r"PASS\s+routing faults \(runs on both fleets\)\s+0 of 12 runs")
@@ -3888,11 +3913,12 @@ class PerShardWall(unittest.TestCase):
         rows, reasons = verdict_of(*self.halves(0.7))
         self.assertEqual((want(rows, "wall (per shard)").status, reasons), (G.PASS, []))
 
-    def test_fewer_shards_paired_than_the_minimum_is_noise_and_sends_nothing_back(self):
+    def test_a_job_under_the_minimum_shards_waits_for_the_runs_its_power_needs_and_sends_nothing_back(self):
+        # A job of 7 shards is judged on all 7 (its own count), but only once its runs catch a true 15% slowdown at 0.95 power: 10 runs a half are short.
         rows, reasons = verdict_of(*self.halves(1.5, shards=MIN_SHARDS - 1))
         r = want(rows, "wall (per shard)")
         self.assertEqual(r.status, G.NOISE, r)
-        self.assertIn("not enough shards paired yet", r.note)
+        self.assertRegex(r.note, r"not enough runs yet: no size has the runs a half its legs need \(8cpu: 10 and 10 of \d+; under 8 shards")
         self.assertEqual(reasons, [])
         rows, reasons = verdict_of(*self.halves(1.5, shards=MIN_SHARDS))
         self.assertEqual(want(rows, "wall (per shard)").status, G.FAIL, "the minimum itself judges")
@@ -3985,6 +4011,125 @@ class FalseRollbackAndPower(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# A job with fewer shards than MIN_PAIRED_SHARDS (test-go has 1, verify-tools 3, mind-snapshot 4) is judged on all of its shards, once each half has the runs
+# that catch a true POWER_SLOWDOWN at POWER: never a weaker test, only more runs before a verdict (POWER in gate.py).
+# ---------------------------------------------------------------------------------------------------------------------
+
+def small_job_halves(seed, runs, slow, shards=1, run_sigma=0.02, leg_sigma=0.02, base=300.0, queue=5.0):
+    """(S, B) of one window of a job with `shards` legs a run, `runs` runs a half, superci's legs `slow` times Blacksmith's: each run a lognormal weight
+    (run_sigma) shared by its legs, each leg its own (leg_sigma). A 1-shard job's legs are named as test-go's, with its size from the runner label."""
+    rng = random.Random(seed)
+    halves = []
+    jid = 1
+    for fleet, mult, first in (("superci", slow, 10_000), ("blacksmith", 1.0, 20_000)):
+        obs = []
+        for r in range(runs):
+            weight = rng.gauss(0, run_sigma)
+            for i in range(shards):
+                obs.append(G.Obs(job_id=jid, run_id=first + r, sha="s", branch="pr", fleet=fleet, ok=True, queue=queue,
+                                 wall=base * mult * math.exp(weight + rng.gauss(0, leg_sigma)), name="test-go" if shards == 1 else f"mind-snapshot ({i})", size="4cpu"))
+                jid += 1
+        halves.append(obs)
+    return halves
+
+
+def e2e_statuses(seeds, runs, slow, **kw):
+    """{row: Counter of statuses} of the two queue + wall rows over `seeds` windows."""
+    out = {G.E2E_ROW: collections.Counter(), G.E2E_TAIL_ROW: collections.Counter()}
+    for seed in range(seeds):
+        S, B = small_job_halves(seed, runs, slow, **kw)
+        out[G.E2E_ROW][G.e2e_row(S, B, 600.0).status] += 1
+        out[G.E2E_TAIL_ROW][G.e2e_tail_row(S, B, 600.0).status] += 1
+    return out
+
+
+POWER = getattr(G, "POWER", 0.95)
+
+
+class SmallJobFloor(unittest.TestCase):
+    def test_a_one_shard_job_with_ten_runs_a_half_is_judged(self):
+        S, B = small_job_halves(1, SHARD_RUNS, 1.0, run_sigma=0.004, leg_sigma=0.004)
+        for row in (G.e2e_row(S, B, 600.0), G.e2e_tail_row(S, B, 600.0)):
+            self.assertEqual(row.status, G.PASS, f"{row.name}: {row.value} | {row.note}")
+            self.assertEqual([(x.size, x.shards, x.judged, getattr(x, "floor", None)) for x in row.sizes], [("4cpu", 1, True, 1)], row.name)
+
+    def test_a_one_shard_job_whose_spread_needs_more_runs_waits_for_them(self):
+        S, B = small_job_halves(1, SHARD_RUNS, 1.0, run_sigma=0.06, leg_sigma=0.11)
+        r = G.e2e_row(S, B, 600.0)
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertTrue(r.sizes and r.sizes[0].short_runs, f"short of runs, not of shards: {r.value} | {r.note}")
+        need = r.sizes[0].short_runs[2]
+        self.assertGreater(need, SHARD_RUNS, "at the Nov 28 spreads ten runs a half cannot catch 15% at 0.95 power")
+        self.assertIn(f"4cpu: 10 and 10 of {need}; under 8 shards, the runs that catch a true 15% slowdown at 0.95 power", r.note)
+        self.assertIn(f"(10 and 10 runs with 4cpu legs, under {need} a half: not judged)", r.value)
+
+    def test_the_run_need_is_the_one_sided_two_sample_size_at_the_spreads_upper_bound(self):
+        self.assertTrue(hasattr(G, "runs_for_power") and hasattr(G, "spread_bound"), "the gate derives a job's run need from its power")
+        z = __import__("statistics").NormalDist().inv_cdf
+        d = math.log(1.15 / 1.10)
+        self.assertEqual(G.runs_for_power(0.05, G.E2E_MARGIN, 0.01), math.ceil(2 * (z(0.99) + z(0.95)) ** 2 * 0.05 ** 2 / d ** 2))
+        self.assertGreater(G.runs_for_power(0.05, G.E2E_MARGIN, 0.005), G.runs_for_power(0.05, G.E2E_MARGIN, 0.01), "a smaller alpha needs more runs")
+        self.assertGreater(G.spread_bound(0.05, 20), G.spread_bound(0.05, 80), "the bound tightens with runs")
+        self.assertGreater(G.spread_bound(0.05, 80), 0.05)
+        self.assertIsNone(G.spread_bound(0.05, 4))
+
+    def test_a_true_15_percent_slowdown_is_caught_at_the_stated_power(self):
+        # 100 windows of a 1-shard job, 60 runs a half, superci 15% slower: a judged window FAILs at POWER or more, and the median row judges nearly all.
+        got = e2e_statuses(100, 60, 1.15)
+        for name, c in got.items():
+            judged = c[G.PASS] + c[G.FAIL]
+            self.assertGreater(judged, 0, (name, c))
+            self.assertGreaterEqual(c[G.FAIL] / judged, POWER, (name, c))
+        self.assertGreaterEqual(got[G.E2E_ROW][G.FAIL], 95, got)
+
+    def test_a_four_shard_job_slowed_15_percent_is_caught_at_the_stated_power(self):
+        c = e2e_statuses(60, 45, 1.15, shards=4, run_sigma=0.03, leg_sigma=0.04)[G.E2E_ROW]
+        self.assertGreater(c[G.PASS] + c[G.FAIL], 0, c)
+        self.assertGreaterEqual(c[G.FAIL] / (c[G.PASS] + c[G.FAIL]), POWER, c)
+        self.assertGreaterEqual(c[G.FAIL], 57, c)
+
+    def test_no_slowdown_passes_and_false_rolls_back_no_more_than_today(self):
+        got = e2e_statuses(100, 40, 1.0)
+        self.assertLessEqual(got[G.E2E_ROW][G.FAIL], round(100 * G.FALSE_ROLLBACK_RATE), got)
+        self.assertGreaterEqual(got[G.E2E_ROW][G.PASS], 90, f"judged, and passed: {got}")
+        self.assertLessEqual(got[G.E2E_TAIL_ROW][G.FAIL], round(100 * G.FALSE_ROLLBACK_RATE), got)
+        # at exactly the margin, the test's worst case, its rate is FALSE_ROLLBACK_RATE: at most 3 of 100 (P(X >= 4) is under 2% at 1%)
+        at = e2e_statuses(100, 60, 1.0 + G.E2E_MARGIN)
+        self.assertLessEqual(at[G.E2E_ROW][G.FAIL], 3, at)
+        self.assertGreaterEqual(at[G.E2E_ROW][G.PASS], 90, at)
+
+    def test_a_job_of_eight_shards_or_more_keeps_the_old_rule(self):
+        # A job of 8 shards (unit-tests has 28) keeps floor 8 and is judged at 10 runs a half at the Nov 28 spreads, with no power need, as before.
+        S, B = small_job_halves(3, SHARD_RUNS, 1.0, shards=MIN_SHARDS, run_sigma=0.06, leg_sigma=0.11)
+        r = G.e2e_row(S, B, 600.0)
+        self.assertEqual([(x.judged, getattr(x, "floor", MIN_SHARDS), x.short_runs) for x in r.sizes], [(True, MIN_SHARDS, None)], r)
+        self.assertTrue(hasattr(G, "shard_floor"), "the floor is the job's own shard count under the minimum")
+        self.assertEqual(G.shard_floor(S, B), MIN_SHARDS)
+        S7, B7 = small_job_halves(3, SHARD_RUNS, 1.0, shards=MIN_SHARDS - 1)
+        self.assertEqual(G.shard_floor(S7, B7), MIN_SHARDS - 1)
+
+    def test_a_key_under_eight_shards_can_reach_ramp_ready_and_so_be_promoted(self):
+        # canaryd promotes a split on `KEEP   [ramp: ready]` (canaryd.promotable); under the 8-shard floor such a key could never get there.
+        for name, shards in (("mind-snapshot", 4), ("test-go", 1)):
+            S, B = small_job_halves(2, SHARD_RUNS, 1.0, shards=shards, run_sigma=0.004, leg_sigma=0.004)
+            rows = G.evaluate_job(S, B, 600.0, [0.5] * 10, split=True)
+            line = G.canary_line(name, 50, G.canary_verdict(rows, {}), [], [], rows)
+            self.assertEqual(line, f"canary {name}@50: KEEP   [ramp: ready]", f"{shards} shards")
+        S, B = small_job_halves(2, SHARD_RUNS, 1.0, run_sigma=0.06, leg_sigma=0.11)
+        rows = G.evaluate_job(S, B, 600.0, [0.5] * 10, split=True)
+        line = G.canary_line("test-go", 50, G.canary_verdict(rows, {}), [], [], rows)
+        self.assertRegex(line, r"^canary test-go@50: KEEP   \[ramp: not ready: 4cpu queue \+ wall not judged \(10 superci and 10 Blacksmith runs with 4cpu legs, under \d+ a half\)",
+                         "at the Nov 28 spreads ten runs a half are not enough: it waits for more, never a weaker test")
+
+    def test_a_shard_of_the_job_not_paired_leaves_the_size_unjudged(self):
+        S, B = small_job_halves(1, SHARD_RUNS, 1.0, shards=4, run_sigma=0.004, leg_sigma=0.004)
+        B = [o for o in B if o.name != "mind-snapshot (3)"]
+        r = G.e2e_row(S, B, 600.0)
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("not enough shards paired yet: no size has 4 (most: 3)", r.note)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # A split's tail: a per-shard median does not see 15% of the legs on cold machines, so the p90 of each shard is judged too (TAIL_ROW).
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -4047,7 +4192,7 @@ class TailPerShard(unittest.TestCase):
         rows, reasons = verdict_of(*self.halves(2, shards=MIN_SHARDS - 1))
         r = want(rows, "wall tail (per shard)")
         self.assertEqual((r.status, reasons), (G.NOISE, []), r)
-        self.assertIn("not enough shards yet", r.note)
+        self.assertRegex(r.note, r"not enough runs yet: no size has the runs a half its legs need \(8cpu: 10 and 10 of \d+; under 8 shards", "a 7-shard job waits for its power")
         rows, reasons = verdict_of(*self.halves(2, shards=MIN_SHARDS))
         self.assertEqual(want(rows, "wall tail (per shard)").status, G.FAIL, "the minimum itself judges")
         S, B = self.halves(2)

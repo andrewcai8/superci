@@ -79,10 +79,10 @@ for a in amd64 arm64; do printf '#!/bin/sh\necho %s\n' "$C" > "$R/cache/bin/pull
 printf 'bootstrap %s\n' "$C" > "$T/bootstrap"; (cd "$T" && python3 -I -m zipfile -c "$R/cache/bin/pullcache-lambda-arm64.zip" bootstrap)
 chmod 755 "$R"/listener/bin/* "$R"/cache/bin/*
 for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf \
-  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service canary-install.sh canary-aws-config; do
+  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service superci-canary-ready.service superci-canary-ready.timer canary-install.sh canary-aws-config; do
   cp "$W/pull/deploy/$f" "$R/listener/deploy/$f"
 done
-for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/timeline/timeline.py tools/timeline/apptoken.py; do
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
   mkdir -p "$(dirname "$R/listener/$f")"; cp "$W/pull/$f" "$R/listener/$f"
 done
 cp "$W/pull/deploy/override.json" "$R/listener/config/config.json"
@@ -534,8 +534,8 @@ check $? "and that docker parity passed (docker_parity PASS)"
 cmp -s "$R/listener/bin/superci-pull" "$FAKE_HOST/usr/local/bin/superci-pull"; check $? "the listener runs the released binary"
 # The canary: installed from the bucket by the release, its timers started and one observation run, and verify-release.sh checks it.
 CH=$FAKE_HOST/opt/superci-canary
-for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/timeline/timeline.py tools/timeline/apptoken.py; do cmp -s "$W/pull/$f" "$CH/$f" || echo "differs: $f"; done | grep -q . ; check $((1 - $?)) "release.sh installs the canary's tools on the listener, as the commit has them"
-units_ok() { for u in superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service; do cmp -s "$W/pull/deploy/$u" "$FAKE_HOST/etc/systemd/system/$u" || return 1; done; }
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py; do cmp -s "$W/pull/$f" "$CH/$f" || echo "differs: $f"; done | grep -q . ; check $((1 - $?)) "release.sh installs the canary's tools on the listener, as the commit has them"
+units_ok() { for u in superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service superci-canary-ready.service superci-canary-ready.timer; do cmp -s "$W/pull/deploy/$u" "$FAKE_HOST/etc/systemd/system/$u" || return 1; done; }
 cmp -s "$W/pull/deploy/canary-aws-config" "$CH/aws-config" && [ "$(readlink "$CH/bin/python3")" = "$CANARY_PYTHON" ] && units_ok
 check $? "and its units, its AWS profile and its python3"
 grep -qxF "enable --now superci-canary-observe.timer superci-canary.timer" "$FAKE_HOST/systemctl.log" && grep -qxF "start superci-canary-observe.service" "$FAKE_HOST/systemctl.log" &&

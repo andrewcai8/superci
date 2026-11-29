@@ -271,6 +271,27 @@
       "Resource": "arn:aws:s3:::superci-pull-243891825325/canary-state/*"
     },
     {
+      "Sid": "CanaryReadyQuota",
+      "Effect": "Allow",
+      "Action": "servicequotas:GetServiceQuota",
+      "Resource": [
+        "arn:aws:servicequotas:us-east-1:243891825325:ec2/L-1216C47A",
+        "arn:aws:servicequotas:us-east-2:243891825325:ec2/L-1216C47A"
+      ]
+    },
+    {
+      "Sid": "CanaryReadyLogGroups",
+      "Effect": "Allow",
+      "Action": "logs:DescribeLogGroups",
+      "Resource": "arn:aws:logs:us-east-1:243891825325:log-group:*"
+    },
+    {
+      "Sid": "CanaryReadyListMetrics",
+      "Effect": "Allow",
+      "Action": "cloudwatch:ListMetrics",
+      "Resource": "*"
+    },
+    {
       "Sid": "FleetAndSpotRoles",
       "Effect": "Allow",
       "Action": "iam:CreateServiceLinkedRole",
