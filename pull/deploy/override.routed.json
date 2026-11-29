@@ -1,5 +1,22 @@
 {
   "sizes": {
+    "superci-2cpu": {
+      "cpu": 2,
+      "split": 1,
+      "max": 600,
+      "disk_gb": 40,
+      "types": [
+        "m8a.large",
+        "r8a.large"
+      ],
+      "on_demand": true,
+      "dispatch": true,
+      "hibernated": 1130,
+      "hibernated_types": [
+        "m8a.large"
+      ],
+      "hibernated_mbps": 250
+    },
     "superci-4cpu": {
       "cpu": 4,
       "split": 1,
