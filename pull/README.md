@@ -641,7 +641,12 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   bursts, one for each retry of the not-ready ladder). `hibernated` is the most sleepers out at once plus one, with a margin:
   superci-4cpu 300 (261 + 1, +14%; the 180 it had went to 0 asleep at 22:58Z). A sleeper is its root only, 0.063 USD an hour for
   76 GiB at 1,000 MiB/s. `autoscale` would size it from one minute's burst, at most 105 an hour, which is under a refill's
-  several minutes, so superci-4cpu stays out of `autoscale.sizes` until it sizes the reserve by the refill's lag.
+  several minutes, so superci-4cpu stays out of `autoscale.sizes` until it sizes the reserve by the refill's lag. superci-2cpu's
+  routed reserve is 1,130 m8a.large sleepers at 250 MiB/s (987 + 1, +14%), about 0.012 USD an hour each and 328 a day in all. No
+  2 vCPU job runs on superci yet, so its draws are Blacksmith's 2 vCPU job starts of Nov 27 18:42-18:48Z, the busiest window found
+  that week: 317 a minute at the most, against at most 70 jobs running at once, since each takes a machine for seconds. That is a
+  floor (jobs of runs created before the window are not in it); the readiness check derives the need again from the size's own
+  hand-offs once it routes.
 - **Metrics** (only for a set that keeps a pool): `HibernatedTarget`, `HibernatedMachines`, `HibernatingMachines`,
   `HibernatedBooting`, `ResumingMachines`, and each minute's `Hibernations`, `HibernationFailures`, `Resumes`,
   `ResumeFailures`, `ResumeLate`, `ResumeICE`, `ResumeQuota`, `ResumeFallbacks` (failed and late, not ICE or quota) and the `ResumeLatency` histogram.
@@ -658,7 +663,12 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   (`<deployment>-<size>-hib-<type>`): their types are still launched, so `templates.sh retire` refuses to delete them, and the
   listener reuses them at the turn-on; `verify-release.sh` notes each as kept and passes. **Restore it in the release before the
   re-route**: copy those keys of each size from `deploy/override.routed.json` into `deploy/override.json`, release, and wait for the
-  pool to fill (the machines take about 3 to 7 minutes each to boot and sleep) before `SUPERCI_JOBS` is set.
+  pool to fill (the machines take about 3 to 7 minutes each to boot and sleep) before `SUPERCI_JOBS` is set. A size the routed file
+  names and the shipped file does not (superci-2cpu) is not turned on: the listener runs it as `config.json`'s scale set, which
+  ci-cache-warm's superci legs use. Making it a dispatch set deletes that scale set, so it is turned on in the release of its
+  cutover: register its identities parked (Identity hosts), copy its entry from `deploy/override.routed.json` into
+  `deploy/override.json` (with its reserve keys, or with none of them to turn it on unrouted), release, then relabel the identities
+  to its label.
 - **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, or of a type its set no longer launches (a
   config release that drops a type: its pool has no template to compare), is ended ("it slept past its maximum
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'

@@ -17,6 +17,9 @@ import (
 // 4vcpu's wall on Nov 28 against pool m8azn.xlarge's 0.96x, so m8a.xlarge, and r8a.xlarge after it, stay in its types as the
 // cold-launch fallback only.
 //
+// superci-2cpu's reserve keeps m8a.large alone, spread over the zones: r8a.large (the same CPU, 16 GiB, 31% dearer, a 56 GB root
+// asleep) stays in its types as the cold-launch fallback only.
+//
 // superci-8cpu is the exception while its instance-type trial runs (TestTheShippedSuperci8cpuIsTheInstanceTypeTrial): its types are
 // m8a.2xlarge alone, so it has no second type to spread over, and hibernated_types (which may name only the size's own types) is unset,
 // which is the size's types in order: the reserve is m8a.2xlarge's. The trial's verdict brings the spread back or keeps the type.
@@ -29,6 +32,7 @@ func TestTheRoutedReservesSpreadOverTheirSizesLeadTypes(t *testing.T) {
 	for set, want := range map[string][]string{
 		"superci-8cpu": nil, // the trial: m8a.2xlarge alone, no hibernated_types
 		"superci-4cpu": {"m8azn.xlarge"},
+		"superci-2cpu": {"m8a.large"},
 	} {
 		i := slices.IndexFunc(c.Sets(), func(s SetSpec) bool { return s.Name == set })
 		if i < 0 {
