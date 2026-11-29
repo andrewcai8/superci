@@ -75,6 +75,8 @@ type DispatchSet struct {
 	auto    bool
 	reserve int
 	profile *Profile
+	// The running pool that follows demand (autopool.go), on for a size autopool names.
+	follow followed
 }
 
 // A dmachine is one machine of a dispatch set: EC2's facts, and where it is in its one job's life.
@@ -1070,6 +1072,9 @@ type DispatchSnapshot struct {
 	Reserve int      `json:"reserve,omitempty"`
 	Profile *Profile `json:"profile,omitempty"`
 
+	// Follow is true for a set whose running pool autopool sizes (autopool.go), and absent otherwise.
+	Follow bool `json:"follow,omitempty"`
+
 	// The hibernated pool (hib.go), absent from a set that keeps none: its size, and its machines booting for it,
 	// put to hibernate, asleep, and drawn from it and resuming.
 	Hibernated  int `json:"hibernated,omitempty"`
@@ -1110,6 +1115,7 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 	if st.auto {
 		out.Auto, out.Reserve, out.Profile = true, st.backTarget(), st.profile
 	}
+	out.Follow = st.follow.on
 	if now.Before(st.breakerUntil) {
 		out.HibBreakerOpen, out.HibBreakerError = true, st.breakerErr
 	}

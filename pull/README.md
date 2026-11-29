@@ -678,11 +678,56 @@ empty: every size runs as before, and a size it does not name is untouched. Turn
   legs wait for a resume at either speed, rose from about 13 to 23 s. superci-8cpu's jobs run on 250 MiB/s anyway; superci-4cpu
   keeps 1,000, which its jobs need (The root volume, below).
 - **Pins** stay: `/override?set=&pool=` sets an autoscaled set's running pool until the config changes, and not its reserve.
+  A size `autopool.sizes` also names takes its running pool from autopool's rule (The running pool follows demand, below).
 - **Replay** (Nov 27 and 28, both sets, @50 and 100%; `v4/prauto/PROOF.md`): against today's pins (60 and 90) the week of 5
   Fridays and 2 Saturdays costs 26% less at @50 and 9% less at 100%, and 28% and 23% less than the #98 sizing, with p50 and p90
   within 1 s of Blacksmith's every day. It is still 5 to 8 times Blacksmith's billed $/job: one on-demand m8azn.3xlarge
   boot and job alone is 1.9 times what Blacksmith bills for the job, and Blacksmith's quiet-day p90 of 6 s takes a ready
   pool, not a reserve.
+
+### The running pool follows demand
+
+`autopool.sizes` names the dispatch sizes whose running pool the listener sizes from their own recent jobs, in place of
+an operator's pin (`autopool.go`). It is empty in `config.json`; `deploy/override.json` names `superci-8cpu`.
+`superci-4cpu` keeps its pin (below).
+
+- **Need.** Every 15 s, the set's jobs of the last `window_minutes` (30) give, for each job, how many jobs arrived within
+  the set's launch time up to and including it (the 90th percentile of its last 64 launches, about 43 s for an m8a.2xlarge on Nov 29). Need
+  is that count at `quantile` (0.95): the pool that gives that share of the window's jobs a ready machine, since each
+  job's own replacement launches cold and is ready one launch time later. It is `meter.burst`'s count without its hold.
+- **Up at once.** A pool short of need is raised to it on that tick.
+- **Down with hysteresis.** The pool falls only once need has stayed below it for `down_after_seconds` (900), and then by
+  at most `down_step` (25%) of itself, at least one machine, every `down_every_seconds` (60). It never goes below need.
+  The gaps between one push's runs and the tail of a queue therefore do not flap it. Each machine ended and launched
+  again costs a boot (about 41 s of an m8a.2xlarge) for nothing. From 40 machines with no job coming, the pool is 30 after 15 minutes and 9 after 20.
+
+- **Idle.** `idle_after_seconds` makes the pool 0 once the set has had no job for that long. It ships at 0 (off): the
+  replay found no setting of it that both saved money and kept Saturday's p90 within Blacksmith's.
+- **Bounds.** The pool stays within `pools.<label>` for the hour. The floor counts only while a job came within the
+  window, and a lowered cap bounds the pool on the next tick.
+- **Draws.** A size autopool names takes autoscale's draw rule (`toResume`). Only a job that would otherwise wait resumes
+  a sleeper. The pool's own top-ups launch cold: a resume costs its refill's boot and hibernation, about 158 s awake
+  (117 s more than a cold launch on superci-8cpu, about $0.016 of an m8a.2xlarge).
+- **The reserve is untouched.** It is `sizes.<label>.hibernated`, or autoscale's profile when `autoscale.sizes` names the
+  size too. If a size is in both lists, autopool sets its running pool and autoscale its reserve.
+- **Scale-down never ends a machine mid-job.** The pool is only a target. `surplus` ends machines with no job (booting
+  or waiting) that have been past desired for 20 s. Desired always counts every job waiting or running.
+- **Pins still win.** `POST /override?set=<set>&pool=<n>` sets the pool over the rule, for an emergency, until the config
+  changes or the listener restarts. The rule goes on measuring under the pin, so `pool=-1` returns at once to what demand
+  asks. The snapshot shows `follow: true` for a followed set.
+- **Restarts.** The pool is carried like a burst: the next listener holds it for its first window.
+- **Why superci-4cpu keeps its pin.** A 4cpu resume is cheap (128 s of an m8azn.xlarge, about $0.015) and fast (8 s), and
+  its reserve is 300 m8azn.xlarge sleepers. Replayed on that reserve, the pin of 25 with main's draw, every top-up a resume,
+  is 6.63x Blacksmith's billed $/job at a p90 of 4.0 s; the same rule as 8cpu is 7.16x at 3.3 s, and its lean setting
+  (quantile 0.88, `down_after` 300 s) 6.43x at a p90 of 10.9 s. None beat the pin at equal speed. Like every pin, a release
+  or restart drops it, and the operator sets it again.
+- **Replay** (`v4/autopool2/PROOF.md`; 5 Fridays at full rollout and 2 Saturdays from `job.record`, to Nov 29 01:36Z, on
+  today's fleet: superci-8cpu on m8a.2xlarge with 120 sleepers), superci-8cpu:
+  - **Cost:** 2.81x Blacksmith's billed $/job, against 3.08x for the pin of 30. Saturday is 4.98x against 6.28x.
+  - **Speed:** Friday's p90 is 3.3 s against the pin's 10.6 s, and the worst 10 minutes' p90 19.7 s against 33.9 s.
+    Saturday's p90 is 2.3 s for both. Its p99 is 19.8 s against 12.3 s.
+  - **The floor no pool reaches:** busy plus a cold boot and the job's own volume is 0.74x on m8a.2xlarge, and the
+    reserve's volumes add 0.51x.
 
 ## Hydration
 

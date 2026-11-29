@@ -31,5 +31,8 @@
       "dispatch": true,
       "hibernated": 120
     }
+  },
+  "autopool": {
+    "sizes": ["superci-8cpu"]
   }
 }
