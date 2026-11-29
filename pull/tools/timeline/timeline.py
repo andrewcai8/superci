@@ -21,7 +21,6 @@ import argparse
 import bisect
 import collections
 import concurrent.futures
-import contextlib
 import datetime as dt
 import gzip
 import hashlib
@@ -287,9 +286,7 @@ class Cache:
         f = os.path.join(self.path, hashlib.sha1(key.encode()).hexdigest() + ".json")
         if keep and not fresh and os.path.exists(f):
             with open(f, "rb") as fh:
-                data = fh.read()
-            with contextlib.suppress(OSError):
-                os.utime(f)  # an answer still read is still in use: a pruner that drops the oldest by mtime (canaryd's) keeps it
+                data = fh.read()  # a hit leaves the mtime alone: an entry ages from its write, so a pruner by age (canaryd's day) fetches it again
             return json.loads(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
         v = fetch()
         if keep and (worth is None or worth(v)):

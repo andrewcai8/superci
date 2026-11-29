@@ -37,7 +37,7 @@ case "$*" in
     esac ;;
   "variable set"*) for a; do last=$a; done; printf %s "$last" > "$JOBS"; date -u +%Y-%m-%dT%H:%M:%SZ > "$JOBS.updated"
     if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
-    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep 60
+    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep "${HANG_SECONDS:-60}"
     echo ok ;;
   "variable delete"*) rm -f "$JOBS"
     if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
@@ -586,6 +586,23 @@ class Disk(Listener):
         self.assertIn(f"--cache {cache} job test-go", call, "gate.py caches where the prune bounds it")
         self.assertIn("SUPERCI_TIMELINE_LEGACY=0", call, "and never rebuilds a timeline from CloudTrail")
 
+    def test_a_cached_answer_read_again_still_ages_out_a_day_after_it_was_written(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
+        import timeline as T
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        cache = os.path.join(self.env["CANARY_STATE"], "gate-cache")
+        c = T.Cache(cache)
+        c.get("actions/runs/1/attempts/1/jobs", lambda: {"jobs": ["first attempt"]})
+        [f] = [os.path.join(cache, n) for n in os.listdir(cache)]
+        t = time.time()
+        os.utime(f, (t - 23 * 3600, t - 23 * 3600))  # written 23 hours ago
+        self.assertEqual(c.get("actions/runs/1/attempts/1/jobs", lambda: self.fail("a hit fetches nothing")), {"jobs": ["first attempt"]})
+        m = os.stat(f).st_mtime
+        os.utime(f, (m - 2 * 3600, m - 2 * 3600))  # two hours go by
+        self.assertEqual(self.canaryd("tick").returncode, 0)
+        self.assertFalse(os.path.exists(f), "an answer read again is still dropped a day after its write, so a run re-run since is read anew")
+
     def test_a_tick_under_the_free_space_floor_runs_no_check_and_says_why(self):
         self.route('["test-go"]')
         self.canaryd("observe")
@@ -1040,6 +1057,86 @@ class Promote(Listener):
         self.canaryd("tick")
         self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "no promotion is written while the cap's rollback is in flight")
         self.assertIn("unit-tests", self.state().get("promote") or {}, "it stays due")
+
+    def wait_for(self, what, done, p, limit=60):
+        """Polls until done() is true; fails with the tick's output when the tick ends first or limit seconds pass."""
+        end = time.monotonic() + limit
+        while not done():
+            if p.poll() is not None or time.monotonic() > end:
+                self.fail(f"{what} never came (tick exit {p.poll()}): {p.stderr.read() if p.poll() is not None else ''}")
+            time.sleep(0.05)
+
+    def test_a_promotion_is_written_when_its_workflows_checks_end_even_if_a_later_check_hangs_and_the_tick_is_killed(self):
+        self.route('["unit-tests@50","aura-code-ci/gates@50"]')  # lint-test-backend.yml and aura-code-ci.yml: aura-code-ci's goes first
+        self.canaryd("observe")
+        pgid = os.path.join(self.tmp, "hung-check-pgid")
+        self.gate(f"import time\nif job == 'unit-tests':\n    open({pgid!r}, 'w').write(str(os.getpgid(0)))\n    time.sleep(600)\n"
+                  + READY)
+        p = subprocess.Popen([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), "tick"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, 9))
+        self.wait_for("the second workflow's check", lambda: os.path.exists(pgid) and os.path.getsize(pgid), p)
+        # systemd's TimeoutStartSec stops the unit: its whole cgroup, the tick and the hung check's group, is killed
+        os.killpg(p.pid, 9)
+        with open(pgid) as fh:
+            os.killpg(int(fh.read()), 9)
+        p.communicate()
+        self.assertEqual(self.jobs(), ["unit-tests@50", "aura-code-ci/gates"],
+                         "the promotion was written once aura-code-ci.yml's checks ended, before the hung check of the next workflow")
+        s = self.state()
+        self.assertEqual([pr["entry"] for pr in s["keys"]["aura-code-ci/gates"]["promotions"]], ["aura-code-ci/gates@50"], "and recorded")
+        self.assertEqual([d["Dimensions"][0]["Value"] for d in s["outbox"] if d["MetricName"] == "CanaryPromote"], ["aura-code-ci/gates"])
+        self.assertEqual(s.get("promote"), {})
+        self.assertIsNotNone(s["keys"]["unit-tests"]["inflight"], "the tick died inside the later check")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+
+    def test_observe_does_not_wait_on_a_slow_promotion(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        p = subprocess.Popen([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), "tick"],
+                             env=dict(self.env, HANG_ON_WRITE="1", HANG_SECONDS="30"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, 9))
+        self.wait_for("the promotion's write", lambda: bool(self.writes()), p)
+        t = time.monotonic()
+        o = self.canaryd("observe")
+        took = time.monotonic() - t
+        self.assertEqual(o.returncode, 0, o.stderr)
+        self.assertIsNone(p.poll(), "the promotion's write is still in flight")
+        self.assertLess(took, 10, "observe (the spend cap's rollback runs in it) does not queue on the state's lock behind the write")
+        self.assertEqual(self.state()["keys"]["unit-tests"]["entry"], "unit-tests", "observe saw the promotion's write")
+        _, err = p.communicate(timeout=90)
+        self.assertEqual(p.returncode, 0, err)
+        s = self.state()
+        self.assertEqual([pr["entry"] for pr in s["keys"]["unit-tests"]["promotions"]], ["unit-tests@50"],
+                         "the promotion observe saw before its record is still recorded, once")
+        self.assertEqual(s.get("promote"), {})
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_a_due_promotion_is_dropped_when_the_key_is_routed_anew(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        state = os.path.join(self.env["CANARY_STATE"], "state.json")
+        s = self.state()
+        s["cap_inflight"] = {"at": D.iso(D.now()), "reason": "the listener's /state: spend.capped", "keys": ["unit-tests"], "before": '["unit-tests@50"]'}
+        self.write(state, json.dumps(s))
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "held back by the cap, the promotion is due")
+        s = self.state()
+        s["cap_inflight"] = None
+        self.write(state, json.dumps(s))
+        self.route('["unit-tests@10"]', "2026-11-28T05:00:00Z")  # re-routed by hand: down to 10%, then back to 50%
+        self.canaryd("observe")
+        self.route('["unit-tests@50"]', "2026-11-28T05:10:00Z")
+        self.canaryd("observe")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "the new routing is not promoted on the old one's KEEP")
+        self.assertEqual(self.state().get("promote"), {})
+        self.assertIn("promote-cancelled", [r["outcome"] for r in self.state()["recent"]])
+
 
 class Budget(Listener):
     def test_a_tick_checks_nothing_once_the_budget_is_at_the_floor_and_a_check_may_take(self):
