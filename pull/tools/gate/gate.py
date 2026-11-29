@@ -107,6 +107,11 @@ SHARD_ROW, CEILING_ROW = "wall (per shard)", "wall p90 (ceiling)"
 # alarms still guard a starved queue and the ceiling row a job's timeout. E2E_MARGIN is 10%: the slowdown in the time a job takes that is not worth a rollback.
 E2E_ROW, E2E_TAIL_ROW = "queue + wall (per shard)", "queue + wall tail (per shard)"
 E2E_MARGIN = 0.10
+# A plain key (no split: its Blacksmith side is the 24 h before the window) takes the same 10% on its two p50 rows, `wall p50` and `queue wait p50` (plain_median_row): the pooled p50 at
+# most Blacksmith's x 1 + E2E_MARGIN, and a median over that is a FAIL only when margin_p, a one-sided run-permutation test (a rank sum) of the runs' medians at FALSE_ROLLBACK_RATE against the margin,
+# says it is beyond chance (NOISE short of MIN_RUNS runs a half). Nov 29 14:28:05Z unit-tests, the largest 8cpu key, rolled back on `wall p50: 61.0 s vs <= B p50 60.0 s`: 1.7% slower.
+# `wall p90`, `wall p90 (ceiling)` (megpt's own time limit for a required check) and `failures (superci)` are unchanged. The split's per-shard, per-size test reads shards paired inside one window, which a plain key's two
+# samples (today's superci, yesterday's Blacksmith) are not, and the pooled p50 is what the row always was; so the test is the split's (whole runs exchanged, a seeded draw, DrawnP) on run medians, ranked (margin_p).
 # A split is ready to go from its share to the whole job (the ramp rule) when each machine size on superci's half has been judged, by E2E_ROW and by E2E_TAIL_ROW,
 # over MIN_PAIRED_SHARDS shards and MIN_SHARD_RUNS runs a half that carry legs of that size, and neither row FAILs it (the report-only wall rows do not gate it). RAMP_ROW says so, and is report-only (in no ROLLBACK_ROWS): the
 # canary line carries it as `[ramp: ready]` or `[ramp: not ready: ...]`.
@@ -838,6 +843,68 @@ def split_excess_p(s_failed, s_runs, b_failed, b_runs):
     return sum(math.comb(k, i) * math.comb(n - k, s_runs - i) for i in range(s_failed, min(k, s_runs) + 1)) / total
 
 
+def run_medians(obs, ceiling, sample):
+    """{run id: the median of the sample's values over the run's legs}: the run-level sample a plain key's p50 rows are tested on (the legs of a run share its
+    weight, so a run is one observation, as run_spread reads it). A run with no value in the sample is left out."""
+    by = collections.defaultdict(list)
+    for o in obs:
+        by[o.run_id] += sample([o], ceiling)
+    return {run: T.q(v, 50) for run, v in by.items() if v}
+
+
+def margin_p(S, B, ceiling, sample, margin, alpha, row, permutations=PERMUTATIONS):
+    """The one-sided run-permutation p-value that superci's runs are slower than Blacksmith's by more than `margin`, for the legs S and B of a plain key (a superci
+    window and an earlier Blacksmith baseline, so no shard of one has a pair in the other). The sample is each run's median (run_medians), superci's divided by
+    1 + margin so that the null is "superci is exactly at the margin"; the statistic is the sum of superci's ranks among all the runs (Wilcoxon's, ties at their
+    mean rank). Not a median, which is the same for every assignment with the majority of the slow runs on a side, so a clean step between the halves could not
+    reach p = 0.01 even at 20 runs a half (p = 0.375 in the test that found it); and not a mean, which one Blacksmith run that waited 317 s (the Nov 25 verify-tools
+    window has three over 90 s) lifts until a queue 4x Blacksmith's is no longer beyond chance. Whole runs are exchanged between the halves, each half keeping its run
+    count, and the p-value is (1 + the draws whose statistic is at least the observed) / (1 + draws), as permutation_p's. The draws stop once p > alpha is certain
+    (a DrawnP says so), and the generator is seeded from the window's run ids and `row`. 1.0 when a half has no run."""
+    sv, bv = run_medians(S, ceiling, sample), run_medians(B, ceiling, sample)
+    if not sv or not bv:
+        return DrawnP(1.0)
+    values = [v / (1 + margin) for _, v in sorted(sv.items())] + [v for _, v in sorted(bv.items())]
+    n, k = len(values), len(sv)
+    order = sorted(range(n), key=values.__getitem__)
+    rank, i = [0.0] * n, 0
+    while i < n:
+        j = i
+        while j + 1 < n and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        for x in order[i:j + 1]:
+            rank[x] = (i + j) / 2 + 1
+        i = j + 1
+    t_obs = sum(rank[:k])
+    rng = random.Random(int.from_bytes(hashlib.sha256(json.dumps([row, sorted(sv), sorted(bv)]).encode()).digest()[:8], "big"))
+    over = done = 0
+    for done in range(1, permutations + 1):
+        if sum(rank[x] for x in rng.sample(range(n), k)) >= t_obs - 1e-9:
+            over += 1
+            if 1 + over > alpha * (1 + permutations):
+                break
+    return DrawnP((1 + over) / (1 + done), done, permutations)
+
+
+def plain_median_row(name, S, B, ceiling, sample, noise, sv, bv, min_runs=MIN_RUNS, margin=E2E_MARGIN, alpha=FALSE_ROLLBACK_RATE):
+    """A plain key's p50 row (`wall p50`, `queue wait p50`): superci's pooled p50 `sv` at most Blacksmith's p50 `bv` x (1 + margin), the split's E2E_MARGIN: a
+    slowdown under it is not a rollback, whatever it is next to Blacksmith's own spread. A pass whose margin is inside the run-to-run spread `noise` is still
+    NOISE (at_most). An over-the-margin median FAILs only when both halves have min_runs runs and margin_p says it is beyond chance at `alpha`
+    (FALSE_ROLLBACK_RATE, as every split row): short of runs, or within chance, it is NOISE, which the canary never rolls back on."""
+    bp, sp = T.q(bv, 50), T.q(sv, 50)
+    bound = None if bp is None else bp * (1 + margin)
+    row = at_most(name, sp, bound, f"<= B p50 {bp:.1f} s x {1 + margin:g}" if bp is not None else "<= B p50 x 1.1", noise)
+    if row.status != FAIL or bound is None or sp is None:
+        return row
+    ns, nb = len(run_medians(S, ceiling, sample)), len(run_medians(B, ceiling, sample))
+    if min(ns, nb) < min_runs:
+        return dataclasses.replace(row, status=NOISE, note=f"{row.note}, but {ns} superci and {nb} Blacksmith runs are under {min_runs} each: too few to tell it from chance")
+    p = margin_p(S, B, ceiling, sample, margin, alpha, name)
+    if p > alpha:
+        return dataclasses.replace(row, status=NOISE, note=f"{row.note}, but not beyond chance over the {margin:.0%} margin ({p_text(p, alpha)}, {ns} and {nb} runs)")
+    return dataclasses.replace(row, note=f"{row.note}; beyond chance over the {margin:.0%} margin ({p_text(p, alpha)}, {ns} and {nb} runs)")
+
+
 def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, split=False):
     """Gate 1's rows from the superci runs S and Blacksmith's B of one job, the job's ceiling in seconds (None when it has no
     row in ci-limits.tsv), the unexplained seconds of each superci job and `tests` (Tests, or None for a job with no test-name
@@ -870,9 +937,9 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
             if ceiling is not None:
                 rows.append(at_most(CEILING_ROW, T.q(sw, 90), ceiling, f"<= ceiling {ceiling:g} s", wall_noise))
         else:
-            rows.append(at_most("wall p50", T.q(sw, 50), T.q(bw, 50), f"<= B p50 {T.q(bw, 50):.1f} s", wall_noise))
+            rows.append(plain_median_row("wall p50", S, B, ceiling, wall_sample, wall_noise, sw, bw))
             rows.append(at_most("wall p90", T.q(sw, 90), bound90, f"<= {th90}", wall_noise))
-        rows.append(at_most("queue wait p50", T.q(sq, 50), T.q(bq, 50), f"<= B p50 {T.q(bq, 50):.1f} s", queue_noise))
+        rows.append(plain_median_row("queue wait p50", S, B, ceiling, lambda obs, _ceiling: queue_sample(obs), queue_noise, sq, bq))
         rows.append(at_most("queue wait p90", T.q(sq, 90), T.q(bq, 90) + QUEUE_P90_SLACK_S, f"<= B p90 {T.q(bq, 90):.1f} + {QUEUE_P90_SLACK_S:g} s", queue_noise))
         if split:
             nb = len({o.run_id for o in B if not o.cancelled})

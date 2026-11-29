@@ -5146,9 +5146,87 @@ class SizeFromTheLabel(unittest.TestCase):
         self.assertEqual(G.label_size(None), "")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# A plain key's p50 rows take the split's 10% (E2E_MARGIN): at most Blacksmith's p50 x 1.1, and a median over that is a rollback only when a run-permutation test at
+# FALSE_ROLLBACK_RATE says it is beyond chance. Nov 29 14:28:05Z: unit-tests rolled back on `wall p50: 61.0 s vs <= B p50 60.0 s`, 1.7% slower.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def plain_halves(s_wall, b_wall=60.0, s_queue=2.0, b_queue=2.0, s_runs=20, b_runs=40, half=0.5):
+    """(S, B) of a plain key, a run a leg: superci's walls spread a little around `s_wall` and Blacksmith's around `b_wall`, their queue waits tight around theirs."""
+    return (fleet(spread_around(s_wall, half, s_runs), spread_around(s_queue, 0.05, s_runs)),
+            fleet(spread_around(b_wall, half, b_runs), spread_around(b_queue, 0.05, b_runs), fleet="blacksmith"))
+
+
+def plain_verdict(S, B, ceiling=200.0):
+    rows = G.evaluate_job(S, B, ceiling, [0.5] * 10)
+    return rows_by_name(rows), G.canary_verdict(rows, {}), rows
+
+
+class PlainKeyMargin(unittest.TestCase):
+    def test_a_plain_key_at_61_s_against_blacksmiths_60_s_keeps(self):
+        S, B = plain_halves(61.0)
+        rows, reasons, rows_list = plain_verdict(S, B)
+        self.assertEqual(reasons, [], "1.7% slower is inside the 10% margin: not a rollback (on d132747: `wall p50: 61.0 s vs <= B p50 60.0 s`)")
+        self.assertNotEqual(rows["wall p50"].status, G.FAIL)
+        self.assertTrue(G.canary_line("unit-tests", None, reasons, [], [], rows_list).startswith("canary unit-tests: KEEP"))
+
+    def test_a_plain_key_9_percent_slower_keeps_and_one_17_percent_slower_rolls_back(self):
+        rows, reasons, _ = plain_verdict(*plain_halves(65.4))
+        self.assertEqual(reasons, [], "9% slower")
+        S, B = plain_halves(70.0)
+        rows, reasons, rows_list = plain_verdict(S, B)
+        self.assertIn("wall p50", reasons_of(reasons))
+        r = rows["wall p50"]
+        self.assertEqual(r.status, G.FAIL, r)
+        self.assertEqual(r.threshold, "<= B p50 60.0 s x 1.1")
+        self.assertIn("beyond chance over the 10% margin", r.note)
+        self.assertTrue(G.canary_line("unit-tests", None, reasons, [], [], rows_list).startswith("canary unit-tests: ROLL BACK (wall p50: 70.0 s vs <= B p50 60.0 s x 1.1"))
+
+    def test_a_median_over_the_margin_that_chance_makes_is_noise_and_so_is_one_of_too_few_runs(self):
+        noisy = fleet([55, 58, 67, 80, 95], [2.0] * 5)  # p50 67 over 1.1 x 60 = 66, from five runs spread 55 to 95
+        _, B = plain_halves(60.0)
+        r = plain_verdict(noisy, B)[0]["wall p50"]
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("not beyond chance", r.note)
+        few = fleet([90.0] * 4, [2.0] * 4)  # 1.5x, from four runs
+        r = plain_verdict(few, B)[0]["wall p50"]
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("under 5 each", r.note)
+
+    def test_queue_wait_p50_takes_the_same_margin(self):
+        S, B = plain_halves(60.0, s_queue=3.2, b_queue=3.0)
+        rows, reasons, _ = plain_verdict(S, B)
+        self.assertEqual(reasons, [], "6.7% longer queue wait: inside the margin")
+        self.assertNotEqual(rows["queue wait p50"].status, G.FAIL)
+        S, B = plain_halves(60.0, s_queue=4.0, b_queue=3.0)
+        rows, reasons, _ = plain_verdict(S, B)
+        self.assertEqual(rows["queue wait p50"].status, G.FAIL, rows["queue wait p50"])
+        self.assertIn("queue wait p50", reasons_of(reasons))
+        self.assertEqual(rows["queue wait p50"].threshold, "<= B p50 3.0 s x 1.1")
+
+    def test_a_plain_key_over_its_ceiling_still_rolls_back_on_wall_p90_alone(self):
+        S, B = plain_halves(61.0)
+        rows, reasons, _ = plain_verdict(S, B, ceiling=60.5)
+        self.assertEqual(reasons_of(reasons), ["wall p90"], "the p50 is inside the margin; the ceiling is megpt's own limit and stays strict")
+        self.assertIn("ceiling 60.5", rows["wall p90"].threshold)
+
+    def test_a_unit_tests_shaped_key_is_judged_plain_by_the_margin_and_a_split_one_by_its_own_rows(self):
+        # unit-tests' legs are named `unit-tests (<shard>, <runner label>, <cpus>)` (the runner is a matrix value): ten 8cpu shards a run, 20 runs a half
+        for factor, rolls in ((61 / 60, False), (70 / 60, True)):
+            S, B = e2e_halves(20, s_queue=1.0, s_wall_factor=factor, wall=60.0, cpus=8)
+            rows = G.evaluate_job(S, B, 165.0, [0.5] * 10)  # canary.sh passes --baseline-until for the plain entry `unit-tests`
+            self.assertEqual("wall p50" in reasons_of(G.canary_verdict(rows, {})), rolls, (factor, rows_by_name(rows)["wall p50"]))
+            self.assertTrue(G.canary_line("unit-tests", None, G.canary_verdict(rows, {}), [], [], rows).startswith("canary unit-tests: " + ("ROLL BACK" if rolls else "KEEP")))
+        S, B = e2e_halves(20, s_queue=1.0, s_wall_factor=61 / 60, wall=60.0, cpus=8)
+        rows = G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True)  # and `unit-tests@50`: --split 50, the split's rows, no pooled p50
+        self.assertNotIn("wall p50", [r.name for r in rows])
+        self.assertEqual(G.canary_verdict(rows, {}), [])
+        self.assertTrue(G.canary_line("unit-tests", 50, [], [], [], rows).startswith("canary unit-tests@50: KEEP"))
+
+
 class NonSplitIsByteIdentical(unittest.TestCase):
     """Rows, verdicts and the printed table of a job that is not split, over a fixed set of windows, hashed on 3730a3c: the split's new row and its report-only queue rows
-    touch nothing else."""
+    touch nothing else. The pin moved on the plain p50 rows' margin (PlainKeyMargin): only those two rows' thresholds and statuses differ, no verdict here changed."""
 
     def test_the_rows_the_verdicts_and_the_printed_table_are_what_they_were(self):
         import hashlib
@@ -5167,7 +5245,7 @@ class NonSplitIsByteIdentical(unittest.TestCase):
                 with contextlib.redirect_stdout(buf):
                     G.print_rows("t", rows, "v")
                 blob += buf.getvalue()
-        self.assertEqual((hashlib.sha256(blob.encode()).hexdigest(), len(blob)), ("e236873851683368a5baa7822fe9d80b33cca8580ed2a66f63b4f627f5687553", 20486))
+        self.assertEqual((hashlib.sha256(blob.encode()).hexdigest(), len(blob)), ("02542f46b97b61f40b35d90e94c5a58deabe1a3e19e7ea8932694a2d0fdab989", 19582))  # moved once, when the p50 rows took the 10% margin: the verdicts of these windows are as they were, the two p50 rows read `x 1.1` and the NOISE of a p50 inside its margin is a PASS
 
     def test_a_job_that_is_not_split_has_no_new_row_and_its_queue_rows_carry_no_report_only_note(self):
         S, B = e2e_halves(20, s_queue=14.0, s_wall_factor=0.9)

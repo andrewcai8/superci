@@ -80,9 +80,9 @@ lower bound only under-reports, so a row that fails on them fails on the real ti
 | Row | Passes when |
 | --- | --- |
 | n | at least 5 superci runs (runs, not shards) |
-| wall p50 | superci p50 of started to completed, over successful runs, timed-out ones at the ceiling and cancelled ones at the time they ran, at or below Blacksmith's |
+| wall p50 | superci p50 of started to completed, over successful runs, timed-out ones at the ceiling and cancelled ones at the time they ran, at or below Blacksmith's p50 x 1.1 (`E2E_MARGIN`): a slowdown under 10% is no rollback, and a median over it is a FAIL only when a run-permutation test of the runs' medians says it is beyond chance at 1% (`margin_p`; NOISE under 5 runs a half) |
 | wall p90 | at or below the smaller of Blacksmith's p90 x 1.1 and the job's ceiling in `scripts/verify/ci-limits.tsv` on origin/main |
-| queue wait p50, p90 | created to started (created to completed for a job cancelled in the queue): p50 at or below Blacksmith's, p90 at or below Blacksmith's plus 3 s |
+| queue wait p50, p90 | created to started (created to completed for a job cancelled in the queue): p50 at or below Blacksmith's p50 x 1.1, judged as wall p50 is, p90 at or below Blacksmith's plus 3 s |
 | failures | failed **runs**, not legs (a run fails when one of its non-cancelled counted legs does, so one broken PR failing 15 legs is one run), at most the smallest k with P(X > k) <= 1% (`FALSE_ROLLBACK_RATE`) for X ~ Binomial(superci runs, Blacksmith's per-run failure rate), summed exactly and never below 1 (a clean baseline does not make one red run evidence; see [the bound](#the-failures-row-counts-runs-against-a-binomial-bound)); a failure the same commit also has on Blacksmith (main runs there) is not counted. A superci failure never excuses another, main's included. For `unit-tests` and `integration`, a failure whose every failing test is red on Blacksmith's main too is excluded and listed ([below](#failing-tests-and-window-floors)) |
 | unexplained p50 | under 2 s per `timeline`'s derivation |
 
