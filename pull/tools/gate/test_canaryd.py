@@ -878,6 +878,65 @@ class SpendCap(Listener):
         self.assertEqual(unread.returncode, 1, "a dry run that cannot read the state says so in its exit code")
         self.assertNotIn("would roll back", unread.stdout)
 
+    def jobs_file(self, body, name="jobs.json"):
+        f = os.path.join(self.tmp, name)
+        self.write(f, body)
+        return f
+
+    def token_touched(self):
+        """A token command that leaves a mark and fails: the dry run that reads SUPERCI_JOBS through the App's token touches it."""
+        mark = os.path.join(self.tmp, "token-touched")
+        cmd = os.path.join(self.tmp, "token-touched.sh")
+        self.write(cmd, f"#!/bin/sh\ntouch {mark}\necho 'token refused' >&2\nexit 1\n", 0o755)
+        self.env["SUPERCI_APP_TOKEN_CMD"] = cmd
+        return mark
+
+    def assert_nothing_written(self):
+        self.assertFalse(os.path.exists(self.env["CANARY_STATE"]), "no state, no lock, no copy in S3")
+        self.assertEqual(self.writes(), [])
+        self.assertFalse(os.path.exists(self.env["AWSLOG"]), "no aws call: no S3 copy, no metric")
+        self.assertEqual(self.metrics(), [])
+        self.assertEqual(os.path.getsize(self.env["GHLOG"]), 0, "no gh call: no variable read or write")
+
+    def test_the_dry_mode_with_a_jobs_file_uses_it_in_place_of_the_variable(self):
+        mark = self.token_touched()  # SUPERCI_JOBS is unset and the token is refused: only the file can give the dry run its keys
+        capped = self.listener(capped=True, name="capped.json")
+        f = self.jobs_file('["mind-snapshot@50","test-go@50",7,"*","verify-tools"]')
+        p = self.canaryd("observe", "--dry-run", "--listener-state", capped, "--jobs-file", f)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for key, entry in (("mind-snapshot", "mind-snapshot@50"), ("test-go", "test-go@50"), ("verify-tools", "verify-tools")):
+            self.assertIn(f"would roll back {key} ({entry})", p.stdout)
+        self.assertEqual(p.stdout.count("would roll back"), 3, "the 7 and the * are dropped, as read_jobs drops them")
+        self.assertIn('one write, `variable delete SUPERCI_JOBS` (was ["mind-snapshot@50","test-go@50","verify-tools"])', p.stdout)
+        self.assertIn("nothing written", p.stdout)
+        self.assertFalse(os.path.exists(mark), "the App's token was never asked for")
+        self.assert_nothing_written()
+
+    def test_a_jobs_file_without_the_dry_mode_is_refused(self):
+        f = self.jobs_file('["test-go@50"]')
+        self.route(self.JOBS)
+        p = self.canaryd("observe", "--jobs-file", f)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("--jobs-file needs --dry-run", p.stderr)
+        self.assertFalse(os.path.exists(self.env["CANARY_STATE"]), "nothing ran")
+        self.assertEqual(self.writes(), [])
+        with open(self.env["JOBS"]) as fh:
+            self.assertEqual(fh.read(), self.JOBS)
+
+    def test_an_unreadable_or_malformed_jobs_file_exits_1_with_why_and_writes_nothing(self):
+        capped = self.listener(capped=True, name="capped.json")
+        for why, f in (("not JSON", self.jobs_file("test-go@50")), ("not an array", self.jobs_file('{"test-go": 50}')),
+                       ("missing", os.path.join(self.tmp, "missing.json"))):
+            p = self.canaryd("observe", "--dry-run", "--listener-state", capped, "--jobs-file", f)
+            self.assertEqual(p.returncode, 1, f"{why}: {p.stdout}{p.stderr}")
+            self.assertIn(f, p.stderr, why)
+            self.assertNotIn("would roll back", p.stdout, why)
+            self.assert_nothing_written()
+        p = self.canaryd("observe", "--dry-run", "--listener-state", capped, "--jobs-file", self.jobs_file('{"test-go": 50}'))
+        self.assertIn("is not a JSON array", p.stderr)
+        p = self.canaryd("observe", "--dry-run", "--listener-state", capped, "--jobs-file", self.jobs_file("test-go@50"))
+        self.assertIn("cannot read the jobs file", p.stderr)
+
 
 # ready.py as canaryd runs it: logs its argv, writes its --json with a cost line, prints a verdict and exits with READY_EXIT (0 READY, 1 NOT READY,
 # else a crash with no verdict).

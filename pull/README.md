@@ -1227,7 +1227,8 @@ them. Each `observe` run first reads the listener's own `localhost:8080/state` (
 set `stopped`, it sends every key `SUPERCI_JOBS` lists back to Blacksmith in that run (one `canary.sh unset`, one `CanaryRollback` a key), whatever
 each key's check schedule, without waiting for the `superci-pull-spend-capped` alarm, which stays as a second route. A `/state` it cannot read
 rolls nothing back and is kept as `cap_check.error` and counted in `CanaryCapStateUnreadable`. `canaryd.py observe --dry-run --listener-state FILE`
-prints the rollback it would make and writes nothing. A third timer runs `canaryd.py ready` an hour after the last one ended: `tools/gate/ready.py`, the readiness check of a re-route
+prints the rollback it would make and writes nothing. `--jobs-file FILE` (a JSON array of `SUPERCI_JOBS` entries, only with `--dry-run`) stands in for the
+read of the variable, so a dry run before any key is routed shows the rollback of a real key list with no App token; an unreadable or malformed file exits 1. A third timer runs `canaryd.py ready` an hour after the last one ended: `tools/gate/ready.py`, the readiness check of a re-route
 ([its gates](tools/gate/README.md#readiness-of-a-re-route-readypy)), over each key's window (its SINCE to when it left `SUPERCI_JOBS`, or to
 now), for `CANARY_READY_KEYS` in `superci-canary-ready.service` (empty: every key the state knows). Its verdict is the state's `ready`, a
 line of `status`, and `ReadyVerdict` (1 READY, 0 NOT READY), with ready.py's cost line (report-only) beside it. Before each run it proves the capped rollback without
