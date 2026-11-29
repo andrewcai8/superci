@@ -12,6 +12,14 @@ A workflow asks for a size by its label:
 runs-on: superci-4cpu
 ```
 
+## Tests
+
+Every PR that touches `pull/` runs `pull/test-all.sh` and pastes its summary (the suite lines, the commit and the last line, `test-all: PASS`) into
+the PR body. It runs every suite under `pull/` one at a time: each `*_test.sh`, each `test_*.py` and `*_test.py`, `go test` and `go vet` in each Go
+module, found in the tree, so a new suite needs no edit. Its aws and gh are refusing fakes (`testdata/no-real-cli`) unless a suite brings its own,
+and no credential reaches a suite: a test that reaches the real thing fails. Run only the deploy bash suites and you miss the Go suite, which
+execs the same scripts (#128 changed `alarms.sh`, went green on the bash suites and red on `go test`). `pull/test_all_test.sh` tests the script.
+
 ## How it works
 
 ```

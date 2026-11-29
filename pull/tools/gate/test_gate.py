@@ -34,6 +34,22 @@ def stub(name, body):
     return path
 
 
+# aws and gh are stubs ahead of any on the machine's PATH for the whole file, so no test reaches a real CLI and the keys behind it. aws answers the
+# superci account's identity check (timeline.require_ci_runners, which every T.aws call runs first) and, as an account that has none, the reads the
+# gate makes of CloudWatch and the claims bucket (no datapoints, no alarm, no claim); any other call fails. gh refuses all. Without them these ran
+# against whoever's keys the host held, or none, and every test that reached an AWS read failed there. A test that wants data has its own T.aws.
+stub("aws", """case "$*" in
+  *get-caller-identity*) echo 243891825325 ;;
+  *get-metric-statistics*) echo '{"Datapoints": []}' ;;
+  *describe-alarm-history*) echo '{"AlarmHistoryItems": []}' ;;
+  *describe-alarms*) echo '{"MetricAlarms": []}' ;;
+  *list-objects-v2*) echo null ;;
+  *) echo "stub aws: no network in tests" >&2; exit 1 ;;
+esac
+""")
+stub("gh", 'echo "stub gh: no network in tests" >&2\nexit 1\n')
+os.environ["PATH"] = _STUBS + os.pathsep + os.environ.get("PATH", "")
+
 APP_TOKEN = "ghs_apptoken_for_the_tests"
 TOKEN_OK = stub("token_ok", f"printf '{{\"token\":\"{APP_TOKEN}\",\"expires\":\"2999-01-01T00:00:00Z\"}}\\n200\\n'\n")
 # A listener that answers by scope (the stub finds it in SUPERCI_TOKEN_SCOPE): a token of its own for each, or, for a scope named in
@@ -2484,10 +2500,16 @@ class TheRerouteHelper(Sandbox):
         self.assertIn("personal-token exception SUPERCI_JOBS write", p.stderr)
 
     def test_the_helper_needs_neither_aws_nor_the_actions_token(self):
+        # No aws on this PATH, and the stub gh first: /usr/bin holds the real gh, which this test must never run (review of #133:
+        # a PATH of only system directories ran the real gh against the production repository, refused only by the fake token).
+        ghonly = os.path.join(self.tmp, "ghonly")
+        os.makedirs(ghonly)
+        os.symlink(os.path.join(self.bin, "gh"), os.path.join(ghonly, "gh"))
         asks = os.path.join(self.tmp, "asks")
-        p = self.run_helper("unset", SCOPE_ASKS=asks, PATH=self.bin.replace("bin", "nowhere") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+        p = self.run_helper("unset", SCOPE_ASKS=asks, PATH=ghonly + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
         with open(asks) as fh:
             self.assertEqual(set(fh.read().split()), {"variables"}, "only the variables token was asked for")
+        self.assertTrue(self.gh_calls(), "the helper's gh call reached the stub, not a real gh")
 
 
 class NoTokenInTheNewPaths(Sandbox):
