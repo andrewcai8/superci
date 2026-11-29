@@ -833,3 +833,178 @@ func TestMainSurvivesAClosedStderr(t *testing.T) {
 		t.Fatalf("the shim with a closed stderr ended with %v, want its own exit 1 and not SIGPIPE", err)
 	}
 }
+
+// A send that fails before the shim has handled a PAIRED the dispatcher already sent (its bytes wait in the read buffer)
+// leaves the chunk in hist, and handling the PAIRED then clears hist: the chunk was in neither the queue nor hist, and the
+// resume never carried it. The first connection's writer fails and closes it, and only then does its reader return PAIRED.
+func TestAPipeChunkWhoseSendFailedJustBeforePAIREDIsHandledIsSentOnTheNextConnection(t *testing.T) {
+	g := newRig(t, "", func(c *fconn) {})
+	g.s.pingEvery = time.Hour // a PING must not be the write that fails
+	failed := make(chan struct{})
+	var once sync.Once
+	reads := 0
+	first := newScriptedConn(nil, func([]byte) error {
+		once.Do(func() { close(failed) })
+		return errors.New("broken pipe")
+	})
+	first.read = func(p []byte) (int, error) {
+		if reads++; reads == 1 {
+			<-failed
+			<-first.closed
+			return copy(p, frameBytes(typePaired, paired("i-9", "tok"))), nil
+		}
+		return 0, io.EOF
+	}
+	var sent syncBuf
+	sentJob := make(chan struct{})
+	var onceJob sync.Once
+	second := newScriptedConn(func(p []byte) (int, error) {
+		<-sentJob
+		return copy(p, frameBytes(typeExit, exitFrame(0))), nil
+	}, func(p []byte) error {
+		if p[0] == typePipe {
+			sent.Write(p[5:])
+			onceJob.Do(func() { close(sentJob) })
+		}
+		return nil
+	})
+	dials := 0
+	g.s.dial = func(ctx context.Context, resume string) (net.Conn, *bufio.Reader, error) {
+		if dials++; dials == 1 {
+			return first, bufio.NewReader(first), nil
+		}
+		g.s.ob.mu.Lock()
+		held := string(bytes.Join(g.s.ob.chunks, nil))
+		g.s.ob.mu.Unlock()
+		if resume != "i-9.tok" || held != "job" {
+			t.Errorf("redialed with resume %q and %q held, want i-9.tok and the %q whose send failed", resume, held, "job")
+			return nil, nil, dispatcherRefused{http.StatusGone}
+		}
+		return second, bufio.NewReader(second), nil
+	}
+	g.pipe.WriteString("job")
+	if code := g.run(t); code != 0 {
+		t.Fatalf("exit %d, want the machine's 0", code)
+	}
+	if got := sent.String(); got != "job" {
+		t.Errorf("the resumed connection carried %q, want the %q whose send failed", got, "job")
+	}
+}
+
+// Across the PAIRED transition every pipe byte goes out once and in order: AAA is sent before PAIRED, BBB's send fails
+// as PAIRED is handled, and the resume carries BBB and not AAA again.
+func TestNoPipeChunkIsSentTwiceAcrossPAIRED(t *testing.T) {
+	g := newRig(t, "", func(c *fconn) {})
+	g.s.pingEvery = time.Hour
+	var onWire, resumed syncBuf
+	sentA := make(chan struct{})
+	failed := make(chan struct{})
+	var onceA, onceF sync.Once
+	var failing atomic.Bool
+	reads := 0
+	first := newScriptedConn(nil, func(p []byte) error {
+		if failing.Load() {
+			onceF.Do(func() { close(failed) })
+			return errors.New("broken pipe")
+		}
+		onWire.Write(p[5:])
+		onceA.Do(func() { close(sentA) })
+		return nil
+	})
+	first.read = func(p []byte) (int, error) {
+		if reads++; reads == 1 {
+			<-failed
+			<-first.closed
+			return copy(p, frameBytes(typePaired, paired("i-9", "tok"))), nil
+		}
+		return 0, io.EOF
+	}
+	resentB := make(chan struct{})
+	var onceB sync.Once
+	second := newScriptedConn(func(p []byte) (int, error) {
+		<-resentB
+		return copy(p, frameBytes(typeExit, exitFrame(0))), nil
+	}, func(p []byte) error {
+		if p[0] == typePipe {
+			resumed.Write(p[5:])
+			onceB.Do(func() { close(resentB) })
+		}
+		return nil
+	})
+	dials := 0
+	g.s.dial = func(ctx context.Context, resume string) (net.Conn, *bufio.Reader, error) {
+		if dials++; dials == 1 {
+			return first, bufio.NewReader(first), nil
+		}
+		g.s.ob.mu.Lock()
+		held := string(bytes.Join(g.s.ob.chunks, nil))
+		g.s.ob.mu.Unlock()
+		if resume != "i-9.tok" || held != "BBB" {
+			t.Errorf("redialed with resume %q and %q held, want i-9.tok and only the %q whose send failed", resume, held, "BBB")
+			return nil, nil, dispatcherRefused{http.StatusGone}
+		}
+		return second, bufio.NewReader(second), nil
+	}
+	g.pipe.WriteString("AAA")
+	go func() {
+		<-sentA
+		failing.Store(true)
+		g.pipe.WriteString("BBB")
+	}()
+	if code := g.run(t); code != 0 {
+		t.Fatalf("exit %d, want the machine's 0", code)
+	}
+	if onWire.String() != "AAA" || resumed.String() != "BBB" {
+		t.Errorf("the first connection carried %q and the resume %q, want AAA then BBB", onWire.String(), resumed.String())
+	}
+}
+
+// The outbox holds a popped chunk in chunks or hist until a send puts it on the wire, whichever of requeue and release
+// comes first, so it is sent once and in order on the next connection.
+func TestARequeuedChunkSurvivesReleaseInEitherOrder(t *testing.T) {
+	for _, requeueFirst := range []bool{true, false} {
+		ob := newOutbox(1 << 20)
+		ob.chunks = [][]byte{[]byte("A"), []byte("B"), []byte("C")}
+		ob.bytes = 3
+		if _, ok := ob.pop(); !ok {
+			t.Fatal("no chunk")
+		}
+		b, _ := ob.pop() // B's send fails
+		if requeueFirst {
+			ob.requeue(b)
+			ob.release()
+		} else {
+			ob.release()
+			ob.requeue(b)
+		}
+		var got []byte
+		for {
+			c, ok := ob.pop()
+			if !ok {
+				break
+			}
+			got = append(got, c...)
+		}
+		if string(got) != "BC" {
+			t.Errorf("requeueFirst=%v: the next connection sends %q, want BC", requeueFirst, got)
+		}
+		if len(ob.hist) != 0 || ob.bytes != 0 {
+			t.Errorf("requeueFirst=%v: %d chunks in hist and %d bytes held after all were popped", requeueFirst, len(ob.hist), ob.bytes)
+		}
+	}
+	// Before any PAIRED the requeued chunk is replayed by rewind once and after what was sent before it.
+	ob := newOutbox(1 << 20)
+	ob.chunks = [][]byte{[]byte("A"), []byte("B"), []byte("C")}
+	ob.bytes = 3
+	ob.pop()
+	b, _ := ob.pop()
+	ob.requeue(b)
+	ob.rewind()
+	var got []byte
+	for c, ok := ob.pop(); ok; c, ok = ob.pop() {
+		got = append(got, c...)
+	}
+	if string(got) != "ABC" || ob.bytes != 3 {
+		t.Errorf("rewind after a requeue sends %q holding %d bytes, want ABC and 3", got, ob.bytes)
+	}
+}

@@ -336,16 +336,19 @@ func (o *outbox) pop() ([]byte, bool) {
 }
 
 // requeue puts back a chunk pop returned and a send did not put on the wire, ahead of the bytes read since, so the next
-// connection sends it. Before PAIRED the chunk is already in hist and rewind replays it; a release that came after the pop
-// dropped it from there, so it returns to chunks.
+// connection sends it. A chunk is always in chunks, in hist (popped before PAIRED) or in the writer's hands, and this is
+// where the writer hands it back, under the lock release takes: whichever of the two runs first, the other sees the chunk
+// in chunks, so a release can no longer drop the only copy. Before PAIRED the chunk leaves hist for chunks, where rewind
+// replays it once and in order; after, it only returns to chunks.
 func (o *outbox) requeue(chunk []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !o.paired {
-		return
+	if n := len(o.hist); n > 0 && &o.hist[n-1][0] == &chunk[0] {
+		o.hist = o.hist[:n-1]
+	} else {
+		o.bytes += len(chunk)
 	}
 	o.chunks = append([][]byte{chunk}, o.chunks...)
-	o.bytes += len(chunk)
 }
 
 // rewind queues everything sent before PAIRED again, for a fresh connection.
