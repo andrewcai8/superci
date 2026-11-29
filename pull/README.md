@@ -27,7 +27,7 @@ superci-pull: one process on one c7g.large, an Auto Scaling group of one in us-e
               offers them (5 of 6: use1-az3 offers none) at weight 2 and of us-east-2 (3 of 3) at weight 1; a
               region's spot shortfall goes to the other, then on-demand, at most 10% of the last half hour's
               launches. A size with `on_demand` (superci-4cpu and superci-8cpu since Nov 28) asks each of its types on demand in
-              its order, us-east-1 before us-east-2, whatever that share, and spot only for what on demand could not start:
+              its order, us-east-1 before us-east-2 (or, with `on_demand_weights`, split by the region weights), whatever that share, and spot only for what on demand could not start:
               in F2 (Nov 27, unit-tests' volume) AWS took back 27 of 28 us-east-1 m8azn.xlarge spot machines in 18 minutes
               and 31 jobs with them, and the 146 on demand lost none. A size's `on_demand_first` leading types go first, spot then
               on demand outside that 10%, before any slower type: m8azn spot is thin (10 of 11 m8azn-only asks
@@ -1011,8 +1011,8 @@ journalctl -u superci-pull-health -n 20         # what it saw: failing for N s, 
 below; it checks the file with the new binary on the listener before it uploads it). Every field it names replaces the built-in one (`config.json`), and a `pools` or `sizes` entry replaces that
 size's whole entry (name every field of it). A field the listener does not know, or an hourly array of other than 24
 values, is refused. The instance fetches the file every minute and installs it only if it is valid (`sync.sh`); the
-listener applies pools, caps, the registration budget and machine limits within 30 s; sizes, splits, types, disks,
-regions, the deployment and its repositories apply at the next start (`sudo systemctl restart superci-pull`).
+listener applies pools, caps, the registration budget, machine limits, the regions' weights and `on_demand_weights` within 30 s; sizes, splits, types, disks,
+the set of regions, the deployment and its repositories apply at the next start (`sudo systemctl restart superci-pull`).
 
 ```json
 {"daily_usd": 500,
@@ -1022,6 +1022,27 @@ regions, the deployment and its repositories apply at the next start (`sudo syst
 
 A pin until the file next changes: `curl -s -X POST 'localhost:8080/override?set=superci-4cpu&pool=20&max=300'`
 (`pool=-1` drops the pin).
+
+**Move launches between regions.** `regions` is each region's weight (built-in `{"us-east-1": 2, "us-east-2": 1}`). It splits
+spot launches and the hibernated pool's refills. On-demand launches (superci-4cpu and superci-8cpu) ignore it by default and
+ask us-east-1 first, taking us-east-2 only for what us-east-1 could not start. `"on_demand_weights": true` in the override
+makes them follow it too: each launch is split by the weights, a region that comes up short (no capacity, a quota, a refused
+image) is made up for by the other in the same launch, and a stream of small launches follows the ratio (the rounding
+each launch leaves is carried to the next, per set, so launches of 1 do not all go to the last region). A weight of 0 is
+allowed while another region has a weight above 0: that region is kept (its machines are listed and ended) and is asked
+only for the other's shortfall. So all launches to us-east-2 with us-east-1 as the fallback:
+
+```json
+{"on_demand_weights": true, "regions": {"us-east-1": 0}}
+```
+
+The override's `regions` entry names only the regions it changes (a weight it leaves out keeps the built-in one), so this is
+us-east-1 0 and us-east-2 1. The weights and the switch apply within 30 s of the file changing, with no restart. Weights
+reach only launches made after them: sleepers already in the hibernated pool stay where they are until they age out
+(`max_age_hours`), and a sleeper resumes in its own zone. 7:3 to us-east-2 is `{"us-east-1": 3, "us-east-2": 7}`. With the
+switch off, a weight of 0 leaves on-demand launches asking us-east-1 first. Watch the `fleet` log lines (`region=`, `step=...on-demand`,
+`...on-demand-for-<region>` for a shortfall made up in the other region) and `us-east-2`'s on-demand vCPU quota (4,000: the Nov 28
+peak was 3,832 combined).
 
 **Roll back a config.** Release an older commit of main (Roll back, below); the instance installs it within a minute.
 

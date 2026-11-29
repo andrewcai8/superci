@@ -26,17 +26,25 @@ var builtinConfig []byte
 // Config is everything an operator may change. The built-in file holds the defaults; the override file, when it
 // exists, is decoded over them, so it names only what it changes (a "pools" or "sizes" entry replaces that size's
 // whole entry). A field the listener does not know is an error, as is an hourly array of other than 24 values. The
-// listener rereads the override file when it changes: pools, caps and limits apply at once; sizes, splits, types,
-// disks, regions, the deployment and its repositories apply at the next start.
+// listener rereads the override file when it changes: pools, caps and limits, the regions' weights and on_demand_weights
+// apply at once; sizes, splits, types, disks, the set of regions, the deployment and its repositories apply at the next start.
 type Config struct {
-	Account      string         `json:"account"`
-	Org          string         `json:"org"`
-	Installation int64          `json:"installation"`
-	AppParam     string         `json:"app_param"`
-	Deployment   string         `json:"deployment"`   // tags its machines and names its runner group: a listener acts only on its own
-	Repositories []string       `json:"repositories"` // the repositories its runner group serves, and whose lost jobs it re-runs
-	Scope        string         `json:"scope"`        // where identities register: "org" (the default) or "repository" (the first of Repositories)
-	Regions      map[string]int `json:"regions"`
+	Account      string   `json:"account"`
+	Org          string   `json:"org"`
+	Installation int64    `json:"installation"`
+	AppParam     string   `json:"app_param"`
+	Deployment   string   `json:"deployment"`   // tags its machines and names its runner group: a listener acts only on its own
+	Repositories []string `json:"repositories"` // the repositories its runner group serves, and whose lost jobs it re-runs
+	Scope        string   `json:"scope"`        // where identities register: "org" (the default) or "repository" (the first of Repositories)
+	// Regions is each region's weight: spot launches and the hibernated pool's refills split across the regions by it, and
+	// with OnDemandWeights so do on-demand launches. A weight of 0 keeps the region (its machines are listed and ended) and
+	// asks it only for another region's shortfall; at least one region needs a weight above 0.
+	Regions map[string]int `json:"regions"`
+	// OnDemandWeights makes on-demand launches (every size that asks on demand) split across the regions by their weights, as
+	// spot does, each region's part and the others' make-up for its shortfall. Off, the default, they ask the regions in
+	// order (us-east-1 first) and the weights do not reach them. One switch, not one for each size: the weights are one map,
+	// and a size's entry in the override replaces its built-in one whole.
+	OnDemandWeights bool `json:"on_demand_weights"`
 	// Image is the machine image each region boots, by AMI id: a copy in our own account of the RunsOn build deploy/parity.sh
 	// passed (see "Moving the image pin" in the README). findImage uses exactly it, with no fallback, and only the built-in
 	// config.json holds it: a release's binary carries it, so the override cannot move it.
@@ -274,10 +282,15 @@ func (c Config) validate() error {
 	if len(c.Sizes) == 0 || len(c.Regions) == 0 {
 		return errors.New("config: no sizes or no regions")
 	}
+	weighted := false
 	for r, w := range c.Regions {
-		if w <= 0 {
-			return fmt.Errorf("config: region %s needs a weight above 0", r)
+		if w < 0 {
+			return fmt.Errorf("config: region %s needs a weight of 0 or more", r)
 		}
+		weighted = weighted || w > 0
+	}
+	if !weighted {
+		return errors.New("config: at least one region needs a weight above 0")
 	}
 	for r := range c.Regions {
 		if id := c.Image[r]; !strings.HasPrefix(id, "ami-") || strings.ContainsAny(id, " \t\n") {

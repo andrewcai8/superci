@@ -52,6 +52,9 @@ type Fleet struct {
 	regions    []*Region
 	deployment string
 	powerWait  time.Duration // the first wait after a throttled start or hibernation (powerCall); 0 is 250 ms
+	// mu guards what the config reload changes while launches read it: the regions' Weight, odWeights, and each set's carry.
+	mu        sync.Mutex
+	odWeights bool // on_demand_weights: on-demand asks split across the regions by weight (SetFleet.onDemand)
 }
 
 const (
@@ -165,6 +168,7 @@ type SetFleet struct {
 	spec    SetSpec
 	tags    []ec2types.Tag
 	regions map[string]*setRegion
+	carry   map[string]int // by region: what the on-demand split owes it (splitCarry); guarded by fleet.mu
 }
 
 type setRegion struct {
@@ -469,8 +473,14 @@ func (sf *SetFleet) spot(ctx context.Context, round, step string, n int, types [
 	if n <= 0 {
 		return nil
 	}
+	return sf.across(ctx, round, step, sf.fleet.split(n), ec2types.DefaultTargetCapacityTypeSpot, "spot", types)
+}
+
+// across asks each region for its part of the machines (want, by region) of types, all regions at once, then the other
+// regions for a region's shortfall: a region that is short, has no pool of the types, or was refused its image is made up
+// for by the others. kind is the capacity type asked and label its step's name ("spot", "on-demand").
+func (sf *SetFleet) across(ctx context.Context, round, step string, want map[string]int, kind ec2types.DefaultTargetCapacityType, label string, types []string) []*Machine {
 	var got []*Machine
-	want := sf.fleet.split(n)
 	short := map[string]int{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -478,7 +488,7 @@ func (sf *SetFleet) spot(ctx context.Context, round, step string, n int, types [
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			m := sf.ask(ctx, r, want[r.Name], ec2types.DefaultTargetCapacityTypeSpot, round, step+"spot", types)
+			m := sf.ask(ctx, r, want[r.Name], kind, round, step+label, types)
 			mu.Lock()
 			got = append(got, m...)
 			short[r.Name] = want[r.Name] - len(m)
@@ -489,7 +499,7 @@ func (sf *SetFleet) spot(ctx context.Context, round, step string, n int, types [
 	for _, r := range sf.fleet.regions {
 		for _, other := range sf.fleet.regions {
 			if other != r && short[r.Name] > 0 {
-				m := sf.ask(ctx, other, short[r.Name], ec2types.DefaultTargetCapacityTypeSpot, round, step+"spot-for-"+r.Name, types)
+				m := sf.ask(ctx, other, short[r.Name], kind, round, step+label+"-for-"+r.Name, types)
 				got = append(got, m...)
 				short[r.Name] -= len(m)
 			}
@@ -498,8 +508,17 @@ func (sf *SetFleet) spot(ctx context.Context, round, step string, n int, types [
 	return got
 }
 
-// onDemand asks the regions in turn for n on-demand machines of types, at most room of them.
+// onDemand asks for n on-demand machines of types, at most room of them. By default it asks the regions in turn, each for
+// all that is left, so the first region takes every launch it can. With on_demand_weights it splits across the regions by
+// their weights as spot does (across), each region's part and the others' make-up for its shortfall.
 func (sf *SetFleet) onDemand(ctx context.Context, round, step string, n, room int, types []string) []*Machine {
+	if sf.fleet.onDemandWeighted() {
+		n = min(n, room)
+		if n <= 0 {
+			return nil
+		}
+		return sf.across(ctx, round, step, sf.splitCarry(n), ec2types.DefaultTargetCapacityTypeOnDemand, "on-demand", types)
+	}
 	var got []*Machine
 	for _, r := range sf.fleet.regions {
 		if n <= 0 || room <= 0 {
@@ -513,23 +532,89 @@ func (sf *SetFleet) onDemand(ctx context.Context, round, step string, n, room in
 	return got
 }
 
-// split divides n across regions by weight.
+// split divides n across regions by weight: each region n*weight/total, the last region that has a weight the remainder. A
+// region of weight 0 takes none: it is asked only for another's shortfall. The floors send a launch of 1 to the last region
+// whatever the weights; splitCarry is for streams of small launches.
 func (f *Fleet) split(n int) map[string]int {
-	total := 0
-	for _, r := range f.regions {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total, last := 0, 0
+	for i, r := range f.regions {
 		total += r.Weight
+		if r.Weight > 0 {
+			last = i
+		}
 	}
 	out := map[string]int{}
 	left := n
 	for i, r := range f.regions {
 		k := n * r.Weight / total
-		if i == len(f.regions)-1 {
+		if i == last {
 			k = left
 		}
 		out[r.Name] = k
 		left -= k
 	}
 	return out
+}
+
+// splitCarry divides n across regions by the same weights as split, but carries what the rounding leaves from one launch
+// to the next, per set: each region's weight times n is added to what it is owed, and each machine goes to the region owed
+// the most (ties to the earlier region; a region of weight 0 takes none), which then owes a whole share less. A stream of
+// launches of 1, 2 or 3 machines then follows the weights as closely as a single big launch, which split's floors would
+// not: they give a launch of 1 to the last region always. Every call is deterministic given the calls before it.
+func (sf *SetFleet) splitCarry(n int) map[string]int {
+	f := sf.fleet
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if sf.carry == nil {
+		sf.carry = map[string]int{}
+	}
+	total := 0
+	for _, r := range f.regions {
+		total += r.Weight
+		sf.carry[r.Name] += n * r.Weight
+	}
+	out := map[string]int{}
+	for range n {
+		var best *Region
+		for _, r := range f.regions {
+			if r.Weight > 0 && (best == nil || sf.carry[r.Name] > sf.carry[best.Name]) {
+				best = r
+			}
+		}
+		if best == nil { // every weight is 0, which the config refuses: ask the first region, as without weights
+			best = f.regions[0]
+		}
+		out[best.Name]++
+		sf.carry[best.Name] -= total
+	}
+	return out
+}
+
+// SetWeights changes the regions' weights at run time (a config reload): the launches after it split by them. A region
+// the map does not name keeps its weight, and a name that is no region of the fleet is ignored (a new region needs a restart).
+func (f *Fleet) SetWeights(weights map[string]int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.regions {
+		if w, ok := weights[r.Name]; ok {
+			r.Weight = w
+		}
+	}
+}
+
+// SetOnDemandWeights turns on_demand_weights on or off at run time: on, on-demand asks split across the regions by weight.
+func (f *Fleet) SetOnDemandWeights(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.odWeights = on
+}
+
+func (f *Fleet) onDemandWeighted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.odWeights
 }
 
 // ask makes the CreateFleet calls for n machines in one region, at most chunk each, all at once. Each call carries a
