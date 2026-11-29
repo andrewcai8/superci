@@ -23,6 +23,10 @@
 #   pull/deploy/parity.sh <commit>          prints where each part came from, the image it boots, the probe's
 #                                           differences and a last line "parity: PASS ..." or "parity: FAIL ..."
 #   pull/deploy/parity.sh --pins            prints each region's pin (region, AMI id), read from this checkout's config.json
+#   PARITY_DOCKER_REQUIRED=1 pull/deploy/parity.sh <commit>
+#                                           a failed docker check fails the check as any other difference does; without it
+#                                           the docker checks are printed and summarised as `docker parity: PASS|FAIL (...)`
+#                                           and the check passes (the summary goes to $PARITY_RESULT too, when it is set)
 #   PARITY_SKIP=<reason> pull/deploy/parity.sh <commit>
 #                                           an emergency release without the check: boots nothing, prints the reason
 #                                           and exits 0; release.sh records it in the release's bin/RELEASE.json
@@ -218,8 +222,21 @@ case $rc in
   124 | 137) echo "parity: FAIL: the machine phase did not finish in $BOUND s (at: $(cat "$tmp/step" 2> /dev/null || echo start))"; exit 1 ;;
   *) echo "parity: FAIL: the machine phase failed (exit $rc, at: $(cat "$tmp/step" 2> /dev/null || echo start))"; exit 1 ;;
 esac
-if python3 -I "$here/parity/compare.py" "$MANIFEST" "$tmp/probe.txt"; then
+# Docker is off the critical path: its checks are run, printed and summarised (`docker parity: PASS` or `docker parity: FAIL
+# (<checks>)`), and fail the release only under PARITY_DOCKER_REQUIRED=1, set once jobs that use docker route to superci. Every
+# other difference is fatal. The summary is also written to $PARITY_RESULT (release.sh puts it in RELEASE.json as "docker_parity").
+dockerarg=()
+[ "${PARITY_DOCKER_REQUIRED:-}" != 1 ] || dockerarg=(--docker-required)
+rc=0
+python3 -I "$here/parity/compare.py" ${dockerarg[@]+"${dockerarg[@]}"} "$MANIFEST" "$tmp/probe.txt" > "$tmp/compare.txt" || rc=$?
+cat "$tmp/compare.txt"
+dockerline=$(sed -n 's/^docker parity: //p' "$tmp/compare.txt" | head -1)
+if [ -n "${PARITY_RESULT:-}" ]; then echo "${dockerline:-none}" > "$PARITY_RESULT"; fi
+if [ $rc = 0 ]; then
   echo "parity: PASS: a job on $AMI (build $BUILD) under $REV's boot.sh has Blacksmith's job environment"
+  case $dockerline in
+    FAIL*) echo "parity: docker parity: $dockerline: reported, not refused (docker gates only the jobs that use it; PARITY_DOCKER_REQUIRED=1 refuses the release)" ;;
+  esac
 else
   echo "parity: FAIL: a job on $AMI (build $BUILD) under $REV's boot.sh differs from Blacksmith's job environment, as listed above"
   exit 1

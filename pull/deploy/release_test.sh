@@ -108,6 +108,35 @@ sed 's/^ulimit -n .*/ulimit -n 1024/' "$here/testdata/parity-probe.txt" > "$T/pr
 refuses "release.sh refuses a release whose jobs may open fewer files" "ulimit -n: 1024, Blacksmith's job has 65536" "$D/release.sh" "$R" "$here/testdata/ssh"
 sed 's/^gid .*/gid 0 root/' "$here/testdata/parity-probe.txt" > "$T/probe.txt"
 refuses "release.sh refuses a release whose jobs run in another group" "gid: 0 root, Blacksmith's job has 1001 runner" "$D/release.sh" "$R" "$here/testdata/ssh"
+# Docker as megpt's jobs use it: the probe's docker lines (parity/probe.sh; deploy/parity_probe_test.sh holds the probe itself against a
+# fake docker). Docker is off the critical path: under PARITY_DOCKER_REQUIRED=1 each failing check refuses the release with its name;
+# by default the release goes ahead and records it (the "docker FAIL is reported and the release goes ahead" case below). The probe
+# that answers as the fixture passes (above).
+dockerfail() { sed "s|^docker $1 .*|docker $1 FAIL $2|" "$here/testdata/parity-probe.txt" > "$T/probe.txt"; }
+dockerfail info "failed to connect to the docker API at unix:///var/run/docker.sock"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose jobs have no docker server" "docker info: FAILED: failed to connect to the docker API" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail no-sudo "runner cannot use the docker socket and only sudo can"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose jobs need sudo for docker" "docker no-sudo: FAILED: runner cannot use the docker socket and only sudo can" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail buildx "docker: 'buildx' is not a docker command"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose jobs have no buildx" "docker buildx: FAILED: docker: 'buildx' is not a docker command" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail build "ERROR: failed to solve"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose jobs cannot build an image" "docker build: FAILED: ERROR: failed to solve" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail pull "toomanyrequests: You have reached your pull rate limit"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose jobs cannot pull an image" "docker pull: FAILED: toomanyrequests" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail service-healthy "not healthy within 45 s: starting"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose service container never becomes healthy" "docker service-healthy: FAILED: not healthy within 45 s: starting" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail service-network "redis-cli -h redis ping from a second container: no answer"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose service container is not reachable from a second container" "docker service-network: FAILED: redis-cli -h redis ping from a second container" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail service-published "PING to the published port 32768: no answer"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose service container's published port does not answer" "docker service-published: FAILED: PING to the published port" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+dockerfail cleanup "left behind: container superci-parity-1-redis"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a release whose docker checks leave a container behind" "docker cleanup: FAILED: left behind" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
+# Every other difference stays fatal, with docker failing too and by default: docker's failure does not excuse it.
+dockerfail pull "toomanyrequests: You have reached your pull rate limit"; sed -i 's/^umask .*/umask 0077/' "$T/probe.txt"
+refuses "release.sh still refuses a release whose jobs run under umask 077, though docker's failure is only reported" "umask: 0077, Blacksmith's job has 0022" "$D/release.sh" "$R" "$here/testdata/ssh"
+refuses "and prints docker's summary beside it" "docker parity: FAIL (pull)" "$D/release.sh" "$R" "$here/testdata/ssh"
+grep -v '^docker ' "$here/testdata/parity-probe.txt" > "$T/probe.txt"
+refuses "with PARITY_DOCKER_REQUIRED=1 release.sh refuses a probe that ran no docker check" "docker info: the probe printed no such check" env PARITY_DOCKER_REQUIRED=1 "$D/release.sh" "$R" "$here/testdata/ssh"
 [ ! -e "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json" ]; check $? "and uploaded nothing"
 cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
 # Each region's copy is tagged with the RunsOn build it was made from: copies of two builds would give jobs two images.
@@ -483,9 +512,23 @@ out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/r3" "$h
   [ "$(grep -n 'deleted  us-east-1' <<< "$out" | head -1 | cut -d: -f1)" -lt "$(grep -n 'ok    launch templates' <<< "$out" | head -1 | cut -d: -f1)" ] && grep -qF "release verified: listener" <<< "$out"
 check $? "release.sh deletes the retired template after the restart and before verify, in both regions, and verify-release.sh passes"; [ $rc = 0 ] || echo "$out" | tail -12 | sed 's/^/      /'
 rm -rf "$T/r3"; W clean
+# Docker off the critical path: a docker FAIL is printed and recorded and the release goes ahead (release.sh, no PARITY_DOCKER_REQUIRED).
+rm -rf "$T/r4"; cp -r "$R" "$T/r4"; rm -f "$T/r4/listener/bin/RELEASE.json"; : > "$FAKE_AWS/calls.log"
+dockerfail info "failed to connect to the docker API"
+sed "s|^docker pull .*|docker pull FAIL toomanyrequests: You have reached your pull rate limit|" "$T/probe.txt" > "$T/probe2.txt"; mv "$T/probe2.txt" "$T/probe.txt"
+out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/r4" "$here/testdata/ssh" 2>&1); rc=$?
+RJ=$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json
+rj() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$RJ" "$1"; }
+[ $rc = 0 ] && grep -qE "^docker parity: FAIL \(.*info.*pull.*\)" <<< "$out" && grep -qF "docker info: FAILED: failed to connect to the docker API" <<< "$out" && grep -qF "parity: PASS: a job on" <<< "$out" &&
+  grep -qF "reported, not refused" <<< "$out" && grep -qE "^release: docker parity: FAIL \(.*info.*pull.*\)" <<< "$out" && grep -qF "release verified: listener" <<< "$out"
+check $? "release.sh reports a docker FAIL with its summary and goes ahead, to the end of the release"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
+[ "$(rj parity)" = passed ] && rj docker_parity | grep -qE '^FAIL \(.*info.*pull.*\)$'; check $? "and its RELEASE.json records parity passed and docker_parity FAIL with the checks"
+rm -rf "$T/r4"; cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
 ok "release.sh releases the listener" env SSH="$here/testdata/ssh" "$D/release.sh" "$R" "$here/testdata/ssh"
 [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = passed ]
 check $? "and its RELEASE.json records that the parity check passed"
+[ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["docker_parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = PASS ]
+check $? "and that docker parity passed (docker_parity PASS)"
 cmp -s "$R/listener/bin/superci-pull" "$FAKE_HOST/usr/local/bin/superci-pull"; check $? "the listener runs the released binary"
 # The canary: installed from the bucket by the release, its timers started and one observation run, and verify-release.sh checks it.
 CH=$FAKE_HOST/opt/superci-canary
@@ -661,7 +704,8 @@ sed 's/^umask .*/umask 0077/' "$here/testdata/parity-probe.txt" > "$T/probe.txt"
 rm -f "$T/oldrel/listener/bin/RELEASE.json"
 out=$(PARITY_SKIP="incident 12: roll back now" SSH="$here/testdata/ssh" "$D/release.sh" "$T/oldrel" "$here/testdata/ssh" 2>&1); rc=$?
 [ $rc = 0 ] && grep -qF "parity: SKIPPED for $OLD by PARITY_SKIP: incident 12: roll back now" <<< "$out" && ! grep -q run-instances "$FAKE_AWS/calls.log" &&
-  [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = "skipped: incident 12: roll back now" ]
+  [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = "skipped: incident 12: roll back now" ] &&
+    [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["docker_parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = "skipped: incident 12: roll back now" ]
 check $? "release.sh with PARITY_SKIP releases without the check, prints the reason and records it in RELEASE.json"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 # A commit from before the pin has none: its pin is not checked, and its dispatch templates need only an image that is available.
 out=$(TC --commit "$OLD" 2>&1); rc=$?

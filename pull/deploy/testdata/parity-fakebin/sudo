@@ -1,0 +1,4 @@
+#!/bin/bash
+# sudo as a runner has it: `sudo -n docker ...` reaches the fake docker as root, anything else (`sudo -n -l`) has no rules.
+[ "$1" = -n ] && [ "$2" = docker ] && [ -z "${FAKE_NO_SUDO:-}" ] && { shift 2; FAKE_DOCKER_SUDO=1 exec "$(dirname "$0")/docker" "$@"; }
+exit 1

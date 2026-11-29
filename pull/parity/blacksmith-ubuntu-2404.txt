@@ -53,6 +53,33 @@ tool zstd 1.5
 tool sudo 1.9
 tool go 1.24
 
+# Docker as megpt's jobs use it, held as a function: probe.sh runs each of these as the runner user with no sudo and no
+# --privileged, and prints `docker <check> ok` for each that works. They are what megpt's jobs need (seven `services: redis`
+# jobs, the `container:` job, `docker run` scripts, buildx builds), not lines taken from a Blacksmith job.
+#   info               the server answers
+#   no-sudo            it answers to the runner user alone (the docker group), who is not root
+#   buildx             `docker buildx version`
+#   build              `docker buildx build` of a two-line Dockerfile, no push
+#   pull               `docker pull redis:7`
+#   network            `docker network create`
+#   service-healthy    `docker run -d --network <it> --health-cmd 'redis-cli ping'` becomes healthy within 45 s
+#   service-network    `redis-cli -h redis ping` answers from a second container on that network
+#   service-published  a PING from the host to the service's published port answers
+#   cleanup            the containers, the network and the image the checks made are gone, and nothing of theirs runs
+# Not held yet: the values the probe records as `dockerinfo` (version, storage-driver, cgroup-driver, cgroup-version, buildx),
+# which are to be compared with a Blacksmith job's once a megpt smoke workflow has printed them there (`tool docker 28` holds the
+# version's major now): storage-driver, cgroup-driver and cgroup-version.
+docker info ok
+docker no-sudo ok
+docker buildx ok
+docker build ok
+docker pull ok
+docker network ok
+docker service-healthy ok
+docker service-network ok
+docker service-published ok
+docker cleanup ok
+
 allow tool go Blacksmith's default Go is 1.24 (GOROOT_1_24_X64 to 1_26), superci's image's is 1.27: megpt's Go job (test-go) sets its own with actions/setup-go
 allow cmd *-16 Blacksmith's image carries LLVM and Clang 16 and 17 beside the default; superci's image has the default only, and no megpt job calls a versioned one
 allow cmd *-17 as *-16
