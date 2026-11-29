@@ -586,6 +586,13 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   the pool, or a machine CreateFleet places there, ends the cooling at once. The sleeper's age still bounds it. Counted as
   `ResumeICE`, not as a fallback. `Draw` takes the size's first type's sleepers before its others. With autoscale, where a
   resume is drawn only for a waiting job, that job is still waiting after the ICE, so it stays owed and launches cold.
+- **Drawable.** `asleep` (and `HibernatedMachines`) is every machine a listing shows stopped. `/state`'s `drawable` and
+  `drawable_types` (each of the size's types, at 0 too), and `DrawableMachines` by `Set` and by `Set` and `Type`, are the
+  ones `Draw` would take now, by its own rule: less those past their age that wait for the ending cap and those of a
+  cooling pool, whatever the draw switch, and none while the set is past the hard stop or not yet listed in every
+  region (`Draw` takes none then). A reserve's readiness for a wave is read from these. The refill counts every
+  machine asleep as held: a cooling pool's sleeper is sound, and a replacement could not be asleep before the pool warms
+  (its launch and EC2's first-launch wait), so surplus would end the replacement once the pool warmed.
 - **Draw switch.** `POST /override?set=<set>&draw=off` (on the admin port, logged as `pool` and `max` are) stops a set's
   resumes: every deficit is then a cold launch, which may take any zone and type, while the pool sleeps on (its age and
   release still end machines) and its refill goes on. `draw=on` resumes again. It is the burst revert's switch: it keeps
