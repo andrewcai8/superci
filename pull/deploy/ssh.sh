@@ -6,8 +6,10 @@
 #   pull/deploy/ssh.sh [command]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
 . "$here/ic-lib.sh"
 A="aws --profile ci-runners --region us-east-1"
+require_ci_runners
 read -r ID ZONE IP < <($A ec2 describe-instances --filters Name=tag:Name,Values=superci-pull-listener Name=instance-state-name,Values=running \
   --query 'Reservations[0].Instances[0].[InstanceId,Placement.AvailabilityZone,PublicIpAddress]' --output text)
 tmp=$(mktemp -d)

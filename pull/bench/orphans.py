@@ -10,7 +10,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "timeline"))
+import timeline as T  # noqa: E402
+
+T.require_ci_runners(["aws", "--profile", "ci-runners"])
 
 now = datetime.now(timezone.utc)
 machines = {}

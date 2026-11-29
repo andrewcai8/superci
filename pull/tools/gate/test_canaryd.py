@@ -94,6 +94,7 @@ class Listener(unittest.TestCase):
         for f in ("canary.sh", "canaryd.py"):
             shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(self.root, "timeline", "apptoken.py"))
+        shutil.copy(os.path.join(HERE, "..", "timeline", "timeline.py"), os.path.join(self.root, "timeline", "timeline.py"))
         self.gate(KEEP)
         t = self.tmp
         self.env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "SUPERCI_PERSONAL_TOKEN", "EVERY")}

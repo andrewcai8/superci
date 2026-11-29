@@ -42,9 +42,10 @@
 #   pull/deploy/image.sh          prints the build id, each region's image and the "image" map to put in config.json
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/account-lib.sh"
 A="aws --profile ci-runners"
 R=us-east-1
-OUR=243891825325
+OUR=$CI_RUNNERS_ACCOUNT
 CONFIG=$here/config.json
 SETUP=$here/deploy/image-setup.sh
 ACTIONS=$here/deploy/image-actions.sh
@@ -81,7 +82,7 @@ REGIONS=$(python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(open(s
 [[ " $REGIONS " == *" $R "* ]] || refuse "config.json serves no region $R"
 PIN=$(pin_of $R)
 [[ $PIN =~ ^ami-[0-9a-f]{8}([0-9a-f]{9})?$ ]] || refuse "config.json pins '${PIN:-nothing}' for $R, not an AMI id: the build starts from the pin (a placeholder ami-REPLACE-<region> ships nowhere); pin the current copy first (README, \"Moving the image pin\")"
-[ "$($A sts get-caller-identity --query Account --output text)" = $OUR ] || refuse "not ci-runners"
+require_ci_runners
 row=$($A ec2 describe-images --region $R --image-ids "$PIN" \
   --query "Images[0].[OwnerId,State,ImageId,Tags[?Key=='superci-pull-image']|[0].Value,BlockDeviceMappings[?DeviceName=='/dev/sda1']|[0].Ebs.VolumeSize]" --output text 2> /dev/null < /dev/null) || row=None
 read -r owner state id PIN_BUILD ROOT_GB <<< "$row"

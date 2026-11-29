@@ -923,7 +923,7 @@ ok "up on a group left at 0" env FAKE=$DW "$ID" up us-east-1a
 # ---- changed user data is a new template version; an unchanged one is not ----
 VW=$T/fake-version; world "$VW"; share "$VW" us-east-1a superci-id-4cpu-0002
 ok "up" env FAKE=$VW "$ID" up us-east-1a
-D2=$T/deploy2; mkdir -p "$D2"; cp "$here"/identity.sh "$here"/identity-host.sh "$here"/release-lib.sh "$here"/ic-lib.sh "$here"/ssh.sh "$here"/identity-*.json "$D2/"
+D2=$T/deploy2; mkdir -p "$D2"; cp "$here"/identity.sh "$here"/identity-host.sh "$here"/account-lib.sh "$here"/release-lib.sh "$here"/ic-lib.sh "$here"/ssh.sh "$here"/identity-*.json "$D2/"
 printf '# a change of the host script, and so of the user data\n' >> "$D2/identity-host.sh"
 wlog "$VW"
 ok "up with changed user data" env FAKE=$VW timeout 120 "$D2/identity.sh" up us-east-1a

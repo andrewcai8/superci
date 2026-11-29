@@ -5,10 +5,11 @@
 #
 #   pull/deploy/test.sh
 set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/account-lib.sh"
 A="aws --profile ci-runners"
 R=us-east-1
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
-here=$(cd "$(dirname "$0")/.." && pwd)
+require_ci_runners
 . "$here/deploy/ic-lib.sh"
 GO=$(cat "$here/go.mod" "$here/cache/go.mod" | sed -n 's/^go //p' | sort -V | tail -1)
 AMI=$($A ssm get-parameter --region $R --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text)

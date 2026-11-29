@@ -21,9 +21,11 @@
 #                                    ISSUER=default removes it. The refusal in `journalctl -u pullcache` names the issuer to use.
 set -euo pipefail
 
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../../deploy/account-lib.sh"
 A="aws --profile ci-runners"
-ACCOUNT=243891825325
-[ "$($A sts get-caller-identity --query Account --output text)" = $ACCOUNT ] || { echo "refusing: not the ci-runners account" >&2; exit 1; }
+require_ci_runners
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 REGIONS="us-east-1 us-east-2"
 TAGS="Key=purpose,Value=superci-pull-cache"
 MACHINE=superci-pull-cache-machine
@@ -33,7 +35,6 @@ JANITOR=superci-pull-cache-janitor
 MIRROR=superci-pull-cache-mirror
 CAP_GB=${CAP_GB:-1000}
 MAX_IDLE=${MAX_IDLE:-720h}
-here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../../deploy/release-lib.sh"
 bucket() { echo "superci-pull-cache-$ACCOUNT-$1"; }
 arn() { echo "arn:aws:iam::$ACCOUNT:role/$1"; }

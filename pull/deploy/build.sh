@@ -17,11 +17,12 @@
 #   pull/deploy/build.sh <new release directory> [commit]
 set -euo pipefail
 OUT=${1:?release directory}
+here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/account-lib.sh"
 A="aws --profile ci-runners"
 R=us-east-1
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
+require_ci_runners
 [ ! -e "$OUT" ] || { echo "refusing: $OUT exists" >&2; exit 1; }
-here=$(cd "$(dirname "$0")/.." && pwd)
 . "$here/deploy/ic-lib.sh"
 REV=$(git -C "$here" rev-parse --verify "${2:-HEAD}^{commit}")
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

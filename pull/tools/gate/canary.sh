@@ -246,7 +246,8 @@ done
 every=${EVERY:-900}
 log=${LOG:-.}
 [ "$every" -ge 600 ] || { echo "refusing: EVERY under 600 s spends the shared GitHub read budget" >&2; exit 2; }
-[ "$(aws --profile ci-runners sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 2; }
+# The one account check is timeline.py's (the shell scripts' is deploy/account-lib.sh): this script ships to the listener beside timeline.py, not beside deploy/.
+python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import timeline; timeline.require_ci_runners(["aws", "--profile", "ci-runners"])' "$here/../timeline" || exit 2
 if [ "$personal_ok" = 1 ]; then echo "spending the shared personal GitHub token's budget (SUPERCI_PERSONAL_TOKEN=1), not the App's" >&2
 else refresh_token || { cat "$apperr" >&2; echo "refusing: no GitHub App token. The canary reads GitHub on the superci App's budget, not the shared personal token; fix the listener's /github/token or set SUPERCI_PERSONAL_TOKEN=1 to spend the personal budget knowingly." >&2; exit 2; }; fi
 # A watch that cannot read SUPERCI_JOBS cannot roll a job back (an old listener answers the read token for scope=variables, and every

@@ -6,11 +6,13 @@
 #
 #   pull/deploy/down.sh [ssh command for the listener, pull/deploy/ssh.sh by default]
 set -uo pipefail
-SSH=${1:-$(cd "$(dirname "$0")" && pwd)/ssh.sh}
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
+SSH=${1:-$here/ssh.sh}
 A="aws --profile ci-runners"
 NAME=superci-pull
-ACCOUNT=$($A sts get-caller-identity --query Account --output text)
-[ "$ACCOUNT" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
+require_ci_runners
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 
 $SSH 'sudo systemctl disable --now superci-pull superci-pull-health.timer; sudo /usr/local/bin/superci-pull -delete-scale-sets'
 $A autoscaling delete-auto-scaling-group --region us-east-1 --auto-scaling-group-name $NAME-listener --force-delete && echo "deleted group $NAME-listener"

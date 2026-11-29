@@ -15,13 +15,14 @@
 set -euo pipefail
 DIR=${1:?release directory built by build.sh}
 SSH=${2:?ssh command for the listener, e.g. pull/deploy/ssh.sh}
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
 A="aws --profile ci-runners"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
+require_ci_runners
 # TEMPLATES_SKIP set to nothing is a mistake, not a reason: refused before anything runs.
 if [ -n "${TEMPLATES_SKIP+set}" ] && [ -z "${TEMPLATES_SKIP//[[:space:]]/}" ]; then
   echo "refusing: TEMPLATES_SKIP needs a reason (TEMPLATES_SKIP=<reason>), or unset it to run the launch template check" >&2; exit 1
 fi
-here=$(cd "$(dirname "$0")" && pwd)
 . "$here/release-lib.sh"
 B=s3://$LISTENER_BUCKET
 T=$DIR/listener

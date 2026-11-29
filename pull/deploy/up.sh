@@ -12,18 +12,19 @@
 set -euo pipefail
 
 ADMIN_CIDR=${1:?admin CIDR for SSH, e.g. 203.0.113.7/32}
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
 A="aws --profile ci-runners"
+require_ci_runners
 PRIMARY=us-east-1
 REGIONS="us-east-1 us-east-2"
 NAME=superci-pull
 TAGS="Key=purpose,Value=superci-pull"
 SOURCE_APP=/superci/82flwf4vz2os/GITHUB_APP
 APP_PARAM=/superci-pull/github-app
-ACCOUNT=$($A sts get-caller-identity --query Account --output text)
-[ "$ACCOUNT" = 243891825325 ] || { echo "refusing: account $ACCOUNT is not ci-runners" >&2; exit 1; }
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 BUCKET=$NAME-$ACCOUNT
 
-here=$(cd "$(dirname "$0")" && pwd)
 . "$here/release-lib.sh"
 
 if ! $A iam get-role --role-name $NAME >/dev/null 2>&1; then

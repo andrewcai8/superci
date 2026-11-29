@@ -137,7 +137,7 @@ out=$(bash "$CI" --also MetricsRead 2>&1); rc=$?
 check $? "a real run whose policy passes (--also) but whose template refuses writes nothing, the policy neither"
 
 world; echo 111111111111 > "$FAKE_AWS/account"
-refuses "it refuses credentials of another account" "account 111111111111, not ci-runners" bash "$CI" --dry-run
+refuses "it refuses credentials of another account" "account 111111111111 is not ci-runners" bash "$CI" --dry-run
 [ "$(grep -vc 'sts get-caller-identity' "$FAKE_AWS/calls.log")" = 0 ]; check $? "and calls nothing else"
 
 world

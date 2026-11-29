@@ -682,6 +682,9 @@ def run(a):
     if a.cmd == "since":
         return since(a.key, a.when)
     if a.s3:
+        # An operator's host may export keys of another account; on the listener only the tick's own role is ever used, and its probe checks that.
+        import timeline  # noqa: E402 (apptoken's directory, on the path above)
+        timeline.require_ci_runners(["aws", "--profile", PROFILE])
         url = STATE_S3 or "s3://superci-pull-243891825325/canary-state/state.json"
         q = aws("s3", "cp", "--only-show-errors", url, "-")
         if q.returncode:
