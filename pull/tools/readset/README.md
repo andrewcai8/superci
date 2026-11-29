@@ -30,6 +30,13 @@ host. Terminate every instance at the end.
    on RunsOn 20261117081256, which RunsOn has since deleted; leg 3 and the fourth test-go run were recorded on 20261120075252,
    the build the listener now boots, and `build` and `check` ran against its snapshot. A file the newer image changed (libpq, Chrome) is in the list
    only where a machine of the newer image read it.
+   superci-2cpu's list (Nov 29) was recorded another way, since no 2 vCPU job runs on superci and a lab runner needs a GitHub write: the
+   commands of its jobs, run by hand on one fresh m8a.large of the pinned image (40 GB root, boot.sh's reads skipped), each as the runner
+   user in the job's working directory: the git seed's restore and checkout, every `bun install` of ci-cache-warm's bun legs and of
+   aura-code, lint-test-backend's unit plan and reach selection, the eval catalog's selection, main-doctor's unit tests, t3-environment-ci's
+   pnpm install and readiness tests, secret-scan's self-test, android's gate tests, and ci-cache-warm's apt and playwright installs. The
+   runner did not run, so its own files (`/home/runner/bin`, its externals and scripts: 98 paths) are taken from superci-4cpu's list,
+   which real jobs recorded on the same build. `build` kept 2,197 of 464,107 resident paths and `check` found 0 that are not image files.
 4. Make a volume from the image's root snapshot (`create-volume --snapshot-id` takes the image's public snapshot; the EBS direct APIs refuse it). Attach
    it to a lab machine and mount it read-only (`-o ro,noload`).
 5. `readset.py build --image MNT readsets/<label>.list` on the resident files, then `readset.py check` on the result.

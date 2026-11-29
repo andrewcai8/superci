@@ -801,6 +801,8 @@ of that time unpacking main's caches, so the job's setup takes them with a renam
   (60 GB, 1,000 MiB/s) the list took 1.0 to 1.5 s and the machine was warm 1.7 to 2.8 s after hydration began, against 30 s and
   54 s for the pre-read (n=3 each, Nov 28, with the 3,309-path list the previous image gave). test-go's first cgo compile took 10 to 11 ms with the list, 198 to 201 ms after the
   pre-read and 201 to 255 ms with the unit-tests list alone.
+  superci-2cpu's list is 2,197 paths (2,074 of them in superci-4cpu's too): megpt-mono's 2 vCPU job commands run by hand on one fresh
+  m8a.large of the pinned image (no runner: the runner's own 98 files are superci-4cpu's recording of them), Nov 29.
   [tools/readset](tools/readset/README.md) records a list and proves that it holds only the image's files.
 - **Pin.** A job that pushes memory out (megpt-mono's `model-surface.guard.test.ts` grows to 6.5 GB on a 16 GB machine)
   takes the hydrated checkout out of the page cache: its files were written once at boot and not read since, so they go
