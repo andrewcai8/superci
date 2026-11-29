@@ -65,17 +65,17 @@ func TestAnOnDemandSizeTakesSpotWhenOnDemandIsOutEverywhere(t *testing.T) {
 // listener and the two identity hosts.
 const onDemandQuotaVCPU = 10000 + 4000
 
-var vcpus = map[string]int{"m8azn.xlarge": 4, "m8a.xlarge": 4, "r8a.xlarge": 4, "m8azn.3xlarge": 12, "m8a.2xlarge": 8}
+var vcpus = map[string]int{"m8a.large": 2, "r8a.large": 2, "m8azn.xlarge": 4, "m8a.xlarge": 4, "r8a.xlarge": 4, "m8azn.3xlarge": 12, "m8a.2xlarge": 8}
 
 func TestTheOnDemandSizesFitTheAccountsOnDemandQuota(t *testing.T) {
 	c := shippedConfig(t)
 	first, share := 0, 0.0
-	for label, s := range c.Sizes {
+	for _, s := range c.Sizes {
 		biggest := s.CPU
 		for _, typ := range s.Types {
 			biggest = max(biggest, vcpus[typ])
 		}
-		if label == "superci-4cpu" || label == "superci-8cpu" {
+		if s.OnDemand {
 			first += s.Max * biggest
 		} else {
 			share += c.OnDemand * float64(s.Max*biggest)

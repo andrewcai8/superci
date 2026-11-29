@@ -32,12 +32,14 @@ func TestTheBuiltInConfigHasEverySize(t *testing.T) {
 
 // unit-tests' heaviest leg peaks at 11.3 GB on Blacksmith's 16 GB 4 vCPU runner, and the kernel ended it at 6.2 GB on a
 // c8a.xlarge (8 GB) in 5 of 5 runs: a 4 or 8 vCPU machine has 4 GiB a vCPU (m) or more (r), as Blacksmith's do.
-func TestTheFourAndEightCPUSizesHaveBlacksmithsMemory(t *testing.T) {
+// A 2 vCPU machine too (Blacksmith's has 8 GiB): t3-environment-ci's pnpm install ran 42.4 and 41.2 s on a c8a.large (4 GiB)
+// against 21.3 and 23.2 s on an m8a.large, the same CPU, its writes held to the smaller page cache (Nov 29 lab).
+func TestTheTwoFourAndEightCPUSizesHaveBlacksmithsMemory(t *testing.T) {
 	c, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, label := range []string{"superci-4cpu", "superci-8cpu"} {
+	for _, label := range []string{"superci-2cpu", "superci-4cpu", "superci-8cpu"} {
 		for _, ty := range c.Sizes[label].Types {
 			if ty[0] != 'm' && ty[0] != 'r' {
 				t.Errorf("%s lists %s, which has less than 4 GiB a vCPU", label, ty)

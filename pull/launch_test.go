@@ -259,9 +259,9 @@ func TestTheShareBoundedAskLeavesOutTheTypesAlreadyAskedOnDemand(t *testing.T) {
 }
 
 func TestASizeWithoutOnDemandFirstKeepsOnDemandUnderItsShare(t *testing.T) {
-	none := map[string]int{"c8a.large/on-demand": 100}
-	got := shapes(launchSet(t, "superci-2cpu", none, maps(none)).Launch(context.Background(), "r1", 6, 1))
-	if want := map[string]int{"c8a.large/on-demand": 1}; !sameShapes(got, want) {
+	none := map[string]int{"c8a.4xlarge/on-demand": 100}
+	got := shapes(launchSet(t, "superci-16cpu", none, maps(none)).Launch(context.Background(), "r1", 6, 1))
+	if want := map[string]int{"c8a.4xlarge/on-demand": 1}; !sameShapes(got, want) {
 		t.Fatalf("got %v, want %v: on_demand_share bounds a size that asks no type on demand first", got, want)
 	}
 }
