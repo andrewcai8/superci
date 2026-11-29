@@ -196,6 +196,7 @@ func run(ctx context.Context, f flags) error {
 	if err != nil {
 		return err
 	}
+	fleet.SetOnDemandWeights(cfg.OnDemandWeights)
 	listenAt := fmt.Sprintf("https://%s%s", f.publicIP, f.listen)
 	now := time.Now()
 	l := &Listener{path: f.configPath, cfg: cfg, modified: modTime(f.configPath), pins: map[string]int{}, profiles: map[string]Profile{}, group: group, fleet: fleet,
@@ -1284,8 +1285,8 @@ func modTime(path string) time.Time {
 }
 
 // watchConfig rereads the override file when it changes, and applies what can change at run time: pools, caps, the
-// registration budget, the on-demand share, job and machine lifetimes, and each set's most machines. A change clears
-// the operator's pins.
+// registration budget, the on-demand share, job and machine lifetimes, each set's most machines, the regions' weights and
+// whether on-demand launches follow them (on_demand_weights). A change clears the operator's pins.
 func (l *Listener) watchConfig() {
 	mod := modTime(l.path)
 	l.mu.Lock()
@@ -1304,6 +1305,10 @@ func (l *Listener) watchConfig() {
 	l.mu.Unlock()
 	l.budget.SetConfig(cfg.Registration)
 	l.spend.SetCaps(cfg.DailyUSD, cfg.MonthlyUSD)
+	if l.fleet != nil {
+		l.fleet.SetWeights(cfg.Regions)
+		l.fleet.SetOnDemandWeights(cfg.OnDemandWeights)
+	}
 	maxes := map[string]int{}
 	for _, spec := range cfg.Sets() {
 		maxes[spec.Name] = spec.Max
