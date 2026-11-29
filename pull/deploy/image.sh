@@ -21,7 +21,7 @@
 #        - one with HibernationOptions.Configured, which is hibernated and resumed, and must come back with the boot id it
 #          had and the memory it held (EC2 refuses the hibernate for a minute or two after a launch: retried);
 #        - one launched as the fleet's are (no hibernation, the set's disk) that has no swap, no swap file, no resume= line,
-#          no failed unit, the disk use of the pin's machine, exactly hibinit-agent more among its enabled units (which uses
+#          no failed unit, the disk use of the pin's machine, no enabled unit more than the pin's but hibinit-agent (which uses
 #          at most IMAGE_AGENT_MAX_MS of CPU, default 500, and is not on the boot's critical chain), and a boot no slower
 #          than the pin's machine's own by IMAGE_BOOT_TOL_MS (default 1500). Both are measured on a second boot, after one
 #          read of the volume's image blocks: a snapshot's first boots read cold from EBS's backing store and take about 2.5 s
@@ -302,7 +302,7 @@ echo "builder_user=$(getent passwd image | wc -l)"
 echo "builder_sudoers=$([ -e /etc/sudoers.d/90-image ] && echo 1 || echo 0)"
 echo "builder_key=$(grep -rlF "$(cut -d" " -f2 /run/superci-image-bkey)" /etc /root /home /var/lib/cloud 2> /dev/null | wc -l)"
 echo "action_env=$(sudo -u runner -H env < /dev/null | sed -n "s/^ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=//p")"
-echo "action_list=$(sha256sum < /usr/local/share/superci/action-archives.list 2> /dev/null | cut -d" " -f1)"
+echo "action_list=$([ -f /usr/local/share/superci/action-archives.list ] && sha256sum < /usr/local/share/superci/action-archives.list | cut -d" " -f1)"
 missing=0 bad=0 bytes=0
 while IFS=@ read -r nm sha; do
   case "$nm" in "" | "#"*) continue ;; esac
@@ -357,7 +357,9 @@ verify() {
   [ "$(kv "$pb" action_list)" = "$ALIST_SHA" ] || bad "the action archive list in the image (sha256 '$(kv "$pb" action_list)') is not the list given ($ALIST_SHA)"
   say "action archives: $(alines | wc -l) listed, $baked bytes baked beyond the pin's, the runner's cache directory $(kv "$pb" action_env)"
   local added
-  added=$(LC_ALL=C comm -13 <(tr ',' '\n' <<< "$(kv "$pc" enabled)" | LC_ALL=C sort) <(tr ',' '\n' <<< "$(kv "$pb" enabled)" | LC_ALL=C sort) | grep . | tr '\n' ' ')
+  # No unit added is a pass (a pin that is already our hibernation copy enables hibinit-agent itself): sed, not grep, drops the blank
+  # line, since grep's exit 1 on no match would end the script under pipefail.
+  added=$(LC_ALL=C comm -13 <(tr ',' '\n' <<< "$(kv "$pc" enabled)" | LC_ALL=C sort) <(tr ',' '\n' <<< "$(kv "$pb" enabled)" | LC_ALL=C sort) | sed '/^$/d' | tr '\n' ' ')
   case "$added" in "" | "hibinit-agent.service ") ;; *) bad "the normal machine enables '${added}' beyond the pin's, not just hibinit-agent.service" ;; esac
   [ "$(LC_ALL=C comm -23 <(tr ',' '\n' <<< "$(kv "$pc" enabled)" | LC_ALL=C sort) <(tr ',' '\n' <<< "$(kv "$pb" enabled)" | LC_ALL=C sort) | grep -c .)" = 0 ] || bad "the normal machine lacks a unit the pin's has enabled"
   local slower=$(( $(kv "$pb" boot_ms) - $(kv "$pc" boot_ms) ))

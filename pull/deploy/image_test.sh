@@ -157,6 +157,23 @@ world; fault hib-refuse; run
 [ $RC != 0 ] && [ "$(called 'ec2 create-image')" = 1 ]; check $? "(a refused hibernate leaves a candidate)"
 rm "$FAKE_AWS/hib-refuse"; : > "$CALLS"; run
 [ $RC = 0 ] && [ "$(called 'ec2 create-image')" = 0 ] && [ "$(called 'ec2 run-instances')" = 3 ] && grep -qF "of this build exists: proving it again, building nothing" <<< "$OUT"; check $? "the next run proves that candidate again without a builder, and tags it"
+# A pin that is already a hibernation-capable copy enables hibinit-agent itself, so the normal machine adds no unit to the pin's:
+# the proof passes and tags the candidate (the empty difference of the two machines' units is not a failure).
+world; fault pin-has-agent; run
+[ $RC = 0 ] && grep -qF "image: normal boot: 4500 ms against the pin's" <<< "$OUT" && grep -qF "image: proved " <<< "$OUT"; check $? "a pin that already enables hibinit-agent: the normal machine adds no unit and the proof passes"
+CAND=$(state 'print(next(k for k,v in s["images"]["us-east-1"].items() if "from" in v))')
+[ "$(state 'print(sorted(s["images"]["us-east-1"]["'$CAND'"]["tags"].items()))')" = "[('purpose', 'superci-pull'), ('superci-pull-image', '$BUILD')]" ] && [ "$(called 'ec2 copy-image')" = 1 ]; check $? "and the candidate is tagged as the pin's copies are and copied"
+# The same pin, a candidate left by a run that failed its proof (here, a refused hibernate): the next run proves it again and tags it.
+world; fault pin-has-agent; fault hib-refuse; run
+[ $RC != 0 ] && [ "$(called 'ec2 create-image')" = 1 ] && grep -qF "stays untagged for the pin" <<< "$OUT"; check $? "(a failed proof on that pin leaves a candidate)"
+rm "$FAKE_AWS/hib-refuse"; : > "$CALLS"; run
+CAND=$(state 'print(next(k for k,v in s["images"]["us-east-1"].items() if "from" in v))')
+[ $RC = 0 ] && [ "$(called 'ec2 create-image')" = 0 ] && grep -qF "of this build exists: proving it again, building nothing" <<< "$OUT" && [ "$(state 'print(s["images"]["us-east-1"]["'$CAND'"]["tags"].get("superci-pull-image"))')" = "$BUILD" ]; check $? "the next run proves that candidate again on that pin and tags it, building nothing"
+# The probe's action_list line on a machine that has no list (the pin's) prints an empty value and nothing to stderr (a redirection error
+# is not covered by a `2> /dev/null` on the command: the test is a `[ -f ]`).
+LINE=$(grep -F 'echo "action_list=' "$D" | sed "s|/usr/local/share/superci/action-archives.list|$T/probe-list-file|g")
+printf 'x\n' > "$T/probe-list-file"; have=$(bash -c "$LINE" 2>&1); rm -f "$T/probe-list-file"; none=$(bash -c "$LINE" 2>&1)
+[ "$have" = "action_list=$(printf 'x\n' | sha256sum | cut -d' ' -f1)" ] && [ "$none" = "action_list=" ]; check $? "the probe says action_list= and nothing else on a machine without the list, and the list's sha on one with it"
 
 # --- fail closed: a proof that fails leaves nothing tagged as the pin, copied or deregistered, and no machine running
 failing() { # name, fault file, what the run says, and "build" when it fails before there is a candidate

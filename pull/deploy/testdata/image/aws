@@ -3,7 +3,7 @@
 $FAKE_AWS/calls.log. `aws __seed__ <build> <east-1 pin> <east-2 pin>` makes the world: the pin's two copies of <build>, ours and
 available. Faults are files in $FAKE_AWS: hib-notready (N: the first N hibernating stops are refused as not ready), hib-refuse
 (always refused), stop-not-hibernate (a hibernate that stops with another reason), stuck-stopping, resume-reboots,
-memory-lost, normal-swap, normal-slow, run-fails."""
+memory-lost, normal-swap, normal-slow, run-fails. (testdata/image/ssh has more: pin-has-agent makes the pin's own machine enable hibinit-agent.)"""
 import json, os, re, sys
 
 root = os.environ["FAKE_AWS"]
