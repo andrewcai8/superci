@@ -1018,6 +1018,15 @@ curl -s localhost:8080/healthz                  # what the health timer checks (
 journalctl -u superci-pull-health -n 20         # what it saw: failing for N s, restarting, asking to be replaced
 ```
 
+**Run against ci-runners only.** An operator's shell may export keys of another account, and exported keys beat `AWS_PROFILE`, so
+setting the profile proves nothing. Every script that calls AWS from a workstation checks the account first, through one function:
+`require_ci_runners` in `deploy/account-lib.sh` (shell) or `require_ci_runners` in `tools/timeline/timeline.py` (Python). Each runs
+`aws sts get-caller-identity`, and when the answer is not `243891825325` prints the account it got (never a key) and exits non-zero
+before any other AWS call. A lab or one-off script does the same: `. pull/deploy/account-lib.sh; A="aws --profile ci-runners";
+require_ci_runners` as its first lines (a script, not an interactive shell: it exits), or `timeline.require_ci_runners(["aws",
+"--profile", "ci-runners"])` for Python. `deploy/account_guard_test.py` lists every script that calls AWS and fails one that does
+not call it first; a script that runs on a machine under its instance role is on its exempt list, with the reason.
+
 **Change pool sizes, caps or limits.** Change the override file, `deploy/override.json`, on main, and release (Release,
 below; it checks the file with the new binary on the listener before it uploads it). Every field it names replaces the built-in one (`config.json`), and a `pools` or `sizes` entry replaces that
 size's whole entry (name every field of it). A field the listener does not know, or an hourly array of other than 24

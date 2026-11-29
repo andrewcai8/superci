@@ -28,9 +28,11 @@
 #                                           and exits 0; release.sh records it in the release's bin/RELEASE.json
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/account-lib.sh"
 A="aws --profile ci-runners"
+require_ci_runners
 R=us-east-1
-OUR=243891825325
+OUR=$CI_RUNNERS_ACCOUNT
 # The machine phase (boot to probe) is bounded as a whole, so no stalled wait or ssh holds a release.
 BOUND=900
 [ "${SUPERCI_TEST:-}" = 1 ] && BOUND=${PARITY_TIMEOUT:-$BOUND}
@@ -79,7 +81,6 @@ if [ -n "${PARITY_SKIP:-}" ]; then
   echo "parity: SKIPPED for $REV by PARITY_SKIP: $PARITY_SKIP (no machine booted, nothing compared)"
   exit 0
 fi
-[ "$($A sts get-caller-identity --query Account --output text)" = $OUR ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 ID= tpid=
 tmp=$(mktemp -d)
 cleanup() {

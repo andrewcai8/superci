@@ -47,7 +47,10 @@
 # script's memory: never in an argument, a file or the output. The lease behind it (listener /identities/token) bounds
 # the rate; the lease is settled with the number actually made.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
 A="aws --profile ci-runners --region us-east-1"
+require_ci_runners
 R=us-east-1
 DEPLOYMENT=${DEPLOYMENT:-superci-pull}
 NAME=superci-pull-identity
@@ -66,11 +69,9 @@ die() { echo "$*" >&2; exit 1; }
 cmd=${1:-}
 [ -n "$cmd" ] || die "usage: identity.sh up [--type T] [--replace] <az> | register <size> <n> [first] | relabel <size> <from> <to> | down <az> | status | labels"
 shift
-ACCOUNT=$($A sts get-caller-identity --query Account --output text)
-[ "$ACCOUNT" = 243891825325 ] || { echo "refusing: account $ACCOUNT is not ci-runners" >&2; exit 1; }
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 BUCKET=superci-pull-identities-$ACCOUNT
 
-here=$(cd "$(dirname "$0")" && pwd)
 . "$here/release-lib.sh"
 . "$here/ic-lib.sh"
 LOCK=${IDENTITY_LOCK:-${XDG_RUNTIME_DIR:-$HOME/.cache}/superci-identity.lock}

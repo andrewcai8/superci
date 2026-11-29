@@ -9,9 +9,10 @@
 #   pull/cache/deploy/release.sh <release directory>
 set -euo pipefail
 DIR=${1:?release directory built by pull/deploy/build.sh}
-A="aws --profile ci-runners"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../../deploy/account-lib.sh"
+A="aws --profile ci-runners"
+require_ci_runners
 . "$here/../../deploy/release-lib.sh"
 T=$DIR/cache
 "$here/../../deploy/manifest.sh" "$DIR" cache > "$DIR/cache.RELEASE.json"

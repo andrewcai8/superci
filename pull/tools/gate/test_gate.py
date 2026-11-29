@@ -1784,6 +1784,7 @@ class CanaryTree(Sandbox):
         os.makedirs(os.path.join(root, "timeline"), exist_ok=True)
         shutil.copy(os.path.join(HERE, "canary.sh"), os.path.join(root, "gate", "canary.sh"))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(root, "timeline", "apptoken.py"))
+        shutil.copy(os.path.join(HERE, "..", "timeline", "timeline.py"), os.path.join(root, "timeline", "timeline.py"))
         with open(os.path.join(root, "gate", "gate.py"), "w") as fh:
             fh.write(gate)
         return os.path.join(root, "gate", "canary.sh")
@@ -2603,6 +2604,7 @@ class RefusalMidRun(Sandbox):
         os.makedirs(os.path.join(root, "timeline"))
         shutil.copy(os.path.join(HERE, "canary.sh"), os.path.join(root, "gate", "canary.sh"))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(root, "timeline", "apptoken.py"))
+        shutil.copy(os.path.join(HERE, "..", "timeline", "timeline.py"), os.path.join(root, "timeline", "timeline.py"))
         with open(os.path.join(root, "gate", "gate.py"), "w") as fh:
             fh.write(gate_body)
         return os.path.join(root, "gate", "canary.sh")

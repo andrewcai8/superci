@@ -36,8 +36,8 @@ R=us-east-1
 ROLE=superci-pull
 LT_NAME=superci-pull-listener
 here=$(cd "$(dirname "$0")" && pwd)
-account=$($A sts get-caller-identity --query Account --output text)
-[ "$account" = 243891825325 ] || { echo "refusing: the exported credentials are account ${account:-none}, not ci-runners (243891825325)" >&2; exit 1; }
+. "$here/account-lib.sh"
+require_ci_runners
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 PY=$(cat << 'PY'

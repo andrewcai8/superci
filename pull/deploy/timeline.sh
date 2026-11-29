@@ -6,10 +6,11 @@
 #
 #   pull/deploy/timeline.sh
 set -euo pipefail
-A="aws --profile ci-runners"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-ACCOUNT=243891825325
+. "$here/account-lib.sh"
+A="aws --profile ci-runners"
+require_ci_runners
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 GROUP=/superci-pull/ec2-state
 for r in us-east-1 us-east-2; do
   if [ "$($A logs describe-log-groups --region $r --log-group-name-prefix $GROUP --query 'length(logGroups)' --output text)" = 0 ]; then

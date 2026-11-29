@@ -4,11 +4,13 @@
   python3 pull/tools/cost/cost.py [--days 8] [--end 2026-11-26] [--json]
 
 Reads only, with the ci-runners profile: it takes that profile's credentials itself, drops every other AWS variable of the
-environment (a host shell may hold production keys), and stops unless the caller is account 243891825325.
+environment (a host shell may hold production keys), and stops unless the caller is the ci-runners account (timeline.require_ci_runners).
 """
 import argparse, datetime as dt, json, os, subprocess, sys
 
-ACCOUNT = "243891825325"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "timeline"))
+import timeline as T  # noqa: E402
+
 REGION = "us-east-1"
 LOG_GROUP = "/superci-pull/listener"
 SIZES = (2, 4, 8, 16, 32)
@@ -110,6 +112,7 @@ def build_rows(days, ce, blacksmith, superci, since=None, price=BLACKSMITH_USD_P
 
 
 def aws_env(profile):
+    T.require_ci_runners(["aws", "--profile", profile])
     out = subprocess.run(["aws", "--profile", profile, "configure", "export-credentials", "--format", "process"],
                          capture_output=True, text=True)
     if out.returncode:
@@ -119,9 +122,6 @@ def aws_env(profile):
     env.update(AWS_ACCESS_KEY_ID=c["AccessKeyId"], AWS_SECRET_ACCESS_KEY=c["SecretAccessKey"], AWS_DEFAULT_REGION=REGION)
     if c.get("SessionToken"):
         env["AWS_SESSION_TOKEN"] = c["SessionToken"]
-    who = subprocess.run(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], env=env, capture_output=True, text=True)
-    if who.stdout.strip() != ACCOUNT:
-        sys.exit(f"refusing: the credentials are account {who.stdout.strip() or '?'}, not {ACCOUNT}")
     return env
 
 

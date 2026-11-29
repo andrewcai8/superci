@@ -7,11 +7,17 @@ machines EC2 lists for the sets (it lists ended ones for about an hour), and the
 Queue wait is a job's started_at minus its created_at, as GitHub reports them (whole seconds).
 """
 import json
+import os
 import statistics
 import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timedelta
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "timeline"))
+import timeline as T  # noqa: E402
+
+T.require_ci_runners(["aws", "--profile", "ci-runners"])  # first: a foreign account stops it before any work
 
 
 def sh(*args):

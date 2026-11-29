@@ -344,17 +344,28 @@ class GitHub:
         return self.api(f"actions/jobs/{job_id}/logs", raw=True)
 
 
-SUPERCI_ACCOUNT = "243891825325"
+SUPERCI_ACCOUNT = "243891825325"  # pull/config.json's "account", the one place Python names it; deploy/account-lib.sh holds the shell's (account_guard_test.sh checks both)
 _checked = set()
+
+
+def require_ci_runners(aws_cmd=("aws",), env=None):
+    """The one account check of every Python tool that calls AWS (and, through canary.sh, of the canary): exits, with a message that
+    holds no key, unless `aws sts get-caller-identity` answers the superci account. aws_cmd is the aws invocation the caller is about to
+    use (its argv, with the --profile), env its environment (cost.py's exported credentials). The shell's twin is deploy/account-lib.sh."""
+    try:
+        who = subprocess.run([*aws_cmd, "sts", "get-caller-identity", "--query", "Account", "--output", "text"], env=env, capture_output=True, text=True)
+        got = who.stdout.strip() if who.returncode == 0 else ""
+    except OSError:
+        got = ""
+    if got != SUPERCI_ACCOUNT:
+        raise SystemExit(f"refusing: account {got or 'none'} is not ci-runners ({SUPERCI_ACCOUNT})")
 
 
 def aws(profile, *args):
     """The AWS CLI under --profile, which wins over any AWS_ACCESS_KEY_ID in the environment; the first call of a profile
-    proves it is the superci account, and any other is refused."""
+    proves it is the superci account (require_ci_runners), and any other is refused."""
     if profile not in _checked:
-        who = subprocess.run(["aws", "--profile", profile, "sts", "get-caller-identity", "--query", "Account", "--output", "text"], capture_output=True, text=True)
-        if who.stdout.strip() != SUPERCI_ACCOUNT:
-            raise SystemExit(f"refusing: profile {profile} is account {who.stdout.strip() or who.stderr.strip()[:200]}, not {SUPERCI_ACCOUNT}")
+        require_ci_runners(["aws", "--profile", profile])
         _checked.add(profile)
     p = subprocess.run(["aws", "--profile", profile, *args], capture_output=True, text=True)
     if p.returncode:

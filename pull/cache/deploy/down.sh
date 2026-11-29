@@ -2,9 +2,11 @@
 # Removes the pull cache's endpoints, functions, schedules and roles in ci-runners. The buckets (and what they hold)
 # stay unless -buckets is given, which empties and deletes them.
 set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../../deploy/account-lib.sh"
 A="aws --profile ci-runners"
-ACCOUNT=243891825325
-[ "$($A sts get-caller-identity --query Account --output text)" = $ACCOUNT ] || { echo "refusing: not the ci-runners account" >&2; exit 1; }
+require_ci_runners
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 for r in us-east-1 us-east-2; do
   b=superci-pull-cache-$ACCOUNT-$r
   $A events remove-targets --region $r --rule superci-pull-cache-janitor --ids janitor >/dev/null 2>&1

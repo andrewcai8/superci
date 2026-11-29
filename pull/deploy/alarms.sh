@@ -8,9 +8,10 @@
 #
 #   pull/deploy/alarms.sh
 set -euo pipefail
-A="aws --profile ci-runners --region us-east-1"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
+A="aws --profile ci-runners --region us-east-1"
+require_ci_runners
 # The identity alarms read IdentitiesPolling, which only the identity hosts publish, and a host publishes it only once it runs the identity-host.sh that
 # does (identity.sh up, then hpush or status: see the README's rollout order). An alarm created before that reads no data for the metric and stays OK
 # (identity-none would never fire), so nothing is written unless CloudWatch lists a series of it for every AZ the alarms sum over. IDENTITY_AZS lists
@@ -162,7 +163,7 @@ for size in 2cpu 4cpu 8cpu 16cpu 32cpu; do starved "$size"; none "$size"; perset
 # The daily AWS budget stays, as the console's record of the day's spend, and notifies no one. An earlier run gave it notifications
 # at 80% and 100% that published to the alarms' topic: they are deleted here (one already gone answers NotFoundException, which
 # is what the rerun wants), before the topic below is.
-ACCOUNT=243891825325
+ACCOUNT=$CI_RUNNERS_ACCOUNT
 BUDGET=$(python3 -c 'import json,os; print(json.dumps({"BudgetName": "superci-pull-daily", "BudgetLimit": {"Amount": os.environ.get("DAILY_BUDGET_USD", "600"), "Unit": "USD"}, "TimeUnit": "DAILY", "BudgetType": "COST"}))')
 if $A budgets describe-budget --account-id $ACCOUNT --budget-name superci-pull-daily > /dev/null 2>&1; then
   $A budgets update-budget --account-id $ACCOUNT --new-budget "$BUDGET"

@@ -10,9 +10,10 @@
 #   pull/deploy/verify-release.sh [listener|cache|all]      SSH=<command> reaches the listener (pull/deploy/ssh.sh by default)
 set -uo pipefail
 PART=${1:-all}
-A="aws --profile ci-runners"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
+A="aws --profile ci-runners"
+require_ci_runners
 . "$here/release-lib.sh"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 bad=0

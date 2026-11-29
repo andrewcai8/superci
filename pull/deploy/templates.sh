@@ -67,10 +67,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-A="aws --profile ci-runners"
-OUR=243891825325
-[ "$($A sts get-caller-identity --query Account --output text)" = $OUR ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/account-lib.sh"
+A="aws --profile ci-runners"
+require_ci_runners
+OUR=$CI_RUNNERS_ACCOUNT
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp "$here/config.json" "$tmp/config.json"
 cp "$here/deploy/override.json" "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"

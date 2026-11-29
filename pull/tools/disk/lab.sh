@@ -5,9 +5,10 @@
 #
 #   pull/tools/disk/lab.sh [TYPE [ROOT_GB]] [-- MBPS:IOPS ...]      default: m8azn.xlarge 60 -- 250:3000 500:3000 750:3000 1000:4000 1000:16000
 set -uo pipefail
-A="aws --profile ci-runners --region us-east-1"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../../deploy/account-lib.sh"
+A="aws --profile ci-runners --region us-east-1"
+require_ci_runners
 TYPE=m8azn.xlarge GB=60
 [ $# -gt 0 ] && [ "$1" != -- ] && { TYPE=$1; shift; }
 [ $# -gt 0 ] && [ "$1" != -- ] && { GB=$1; shift; }

@@ -13,11 +13,12 @@
 #   pull/deploy/dev.sh ssh NAME [command]                 a shell on it (a key made for the call: EC2 Instance Connect)
 #   pull/deploy/dev.sh down NAME                           deletes its scale sets and terminates it
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/account-lib.sh"
 A="aws --profile ci-runners --region us-east-1"
-[ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
+require_ci_runners
 cmd=${1:?up|ssh|down}
 NAME=${2:?name}
-here=$(cd "$(dirname "$0")" && pwd)
 . "$here/ic-lib.sh"
 
 instance() { $A ec2 describe-instances --filters Name=tag:Name,Values=superci-pull-dev-$NAME Name=instance-state-name,Values=pending,running \
