@@ -631,13 +631,14 @@ func (st *DispatchSet) reclaim(id, why string) bool {
 
 // loseReclaimed ends a handed job whose machine AWS is taking back: no byte of it goes to the machine after this, its
 // shim gets exit code 1, and the job is reported for its re-run with the reclaim as proof. A job whose exit code came
-// keeps it.
+// keeps it. A job not yet live is lost by its hand-off once it goes live: ending its shim's wire before then would
+// strand the exit code held for the shim.
 func (st *DispatchSet) loseReclaimed(s *session) {
 	s.detach()
 	s.mu.Lock()
-	exited := s.exited
+	exited, live := s.exited, s.live
 	s.mu.Unlock()
-	if exited || !st.finish(s, machineLost) {
+	if exited || !live || !st.finish(s, machineLost) {
 		return
 	}
 	if j, ok := jobRef(s.head, s.agent, s.machine); ok {
