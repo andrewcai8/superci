@@ -3,7 +3,7 @@
 # (manifest.sh, which refuses a commit not on andrewcai8/superci main and any file that is not the commit's), boots the
 # commit's machine and refuses unless its job environment is Blacksmith's (parity.sh; PARITY_SKIP=<reason> skips it and
 # RELEASE.json records why), checks the launch templates (templates.sh; TEMPLATES_SKIP=<reason> skips it and RELEASE.json
-# records why), checks the override config with the new binary on the listener, uploads the tree to the
+# records why), checks the override config with the new binary on the listener, warns when the image's action archive list lacks a pin megpt-mono's workflows use (actions-drift.sh), uploads the tree to the
 # release bucket from the directory (RELEASE.json last), installs the binary on the listener only if its sha256 is the
 # manifest's, restarts it, retires the launch templates the release leaves behind (templates.sh retire: the hibernated pool's template of a type
 # that left its size; TEMPLATES_SKIP skips it), and ends with verify-release.sh listener, failing if that fails. The instance fetches the
@@ -52,6 +52,9 @@ if [ -n "${PARITY_SKIP:-}" ]; then
 else
   parity=passed
 fi
+# The machine image's action archive list against the pins megpt-mono's workflows hold now: a warning, never a refusal (a pin the
+# image lacks is downloaded as before, and a release must not wait on an image build); image.sh is where a drift fails.
+"$here/actions-drift.sh" || true
 python3 -I -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["parity"]=sys.argv[2]; r["templates"]=sys.argv[3]; open(p,"w").write(json.dumps(r, separators=(",", ":")) + "\n")' "$DIR/listener.RELEASE.json" "$parity" "$templates"
 mv "$DIR/listener.RELEASE.json" "$T/bin/RELEASE.json"
 want=$(release_json_sha "$T/bin/RELEASE.json" bin/superci-pull)
