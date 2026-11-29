@@ -52,6 +52,14 @@ const (
 	// parkRetry after the first and twice as long each time after, up to a minute.
 	hibReady  = 6 * time.Minute
 	parkRetry = 15 * time.Second
+	// hibSoon is how long after its launch a machine is first asked to hibernate: EC2 refuses every machine younger than
+	// its first-launch window, which the Nov 28 replay fits at 90 s (superci-4cpu) and 98 s (superci-8cpu) (replaycal,
+	// inferred; the lab's pilots were refused at 1m41s). A refill asks /work about 45 s after its launch, so asking it then
+	// only earns a refusal. Past hibSoon a machine EC2 still refuses is split out of its batch (hibernate).
+	hibSoon = 90 * time.Second
+	// parkSplits is the most calls a batch's not-ready split makes in one park after its first: enough to halve a batch of
+	// powerBatch down to one machine on both sides when EC2's message names none.
+	parkSplits = 12
 	// The hibernation breaker (BackDeficit): hibProbe hibernations failed with none done inside hibWindow stop the pool's
 	// launches for hibWindow, and until a machine of the pool has gone to sleep it keeps at most hibProbe alive. A
 	// refusal for every machine (the listener's role denied StopInstances, a type that cannot hibernate) then costs about
@@ -414,8 +422,8 @@ func (f *Fleet) powerCall(ctx context.Context, region string, ids []string, call
 		err := try(batch)
 		switch {
 		case err == nil:
-		// A not-ready refusal is EC2's word on the batch's age, not one machine's fault: no call per machine (Parked asks
-		// the whole batch again later).
+		// A not-ready refusal is EC2's word on a machine's age, not a fault of the call: no call per machine (hibernate
+		// splits the batch by EC2's message and the machines' ages).
 		case len(batch) > 1 && ctx.Err() == nil && !notReady(err) && !noAnswer(err):
 			sem := make(chan struct{}, powerParallel)
 			var wg sync.WaitGroup
@@ -587,7 +595,8 @@ func (st *DispatchSet) parked(m *dmachine) bool {
 	return m.phase == mHibernating || m.phase == mHibernated
 }
 
-// TakeParks hands over the machines to hibernate now: those not waiting out a not-ready refusal (Parked).
+// TakeParks hands over the machines to hibernate now: those past their first-launch window (hibSoon) and not waiting out
+// a not-ready refusal (Parked). A young one is never asked with the ready ones, so it cannot get their call refused.
 func (st *DispatchSet) TakeParks(now time.Time) []*Machine {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -596,7 +605,7 @@ func (st *DispatchSet) TakeParks(now time.Time) []*Machine {
 	for _, m := range st.toPark {
 		switch {
 		case m.phase != mHibernating:
-		case now.Before(m.parkAfter):
+		case now.Before(m.parkAfter), now.Sub(m.Launched) < hibSoon:
 			later = append(later, m)
 		default:
 			out = append(out, m.Machine)
@@ -622,6 +631,91 @@ func notReady(err error) bool {
 	return errCode(err) == "UnsupportedOperation" && strings.Contains(err.Error(), "not ready to hibernate")
 }
 
+// notReadyByAge is a machine's part of a not-ready refusal that named another machine launched no later: EC2's window
+// runs from the launch, so it is not ready either. It names no machine, so Parked waits it out and never ends it for it.
+type notReadyByAge struct{ err error }
+
+func (e notReadyByAge) Error() string {
+	return "not ready to hibernate yet: launched no earlier than a machine EC2 named not ready"
+}
+
+func (e notReadyByAge) Unwrap() error { return e.err }
+
+// hibernate hibernates ms, machines of one region, oldest first and at most powerBatch a call (Fleet.Hibernate). EC2
+// refuses a whole StopInstances while any machine in it is not ready to hibernate, naming one (Nov 28 23:13Z: us-east-1's
+// 17 to 67 refills were refused whole for 2 minutes, so none slept until the youngest was ready). So a batch it refuses
+// so is split, and its ready part asked again at once:
+//   - a message naming machines of the batch: those, and every machine launched no earlier than the oldest of them, are
+//     not ready; the older ones are asked again;
+//   - one naming none: the batch is halved, older half first, and each half asked again.
+//
+// Each batch splits at most parkSplits times a park; a part not asked by then keeps the refusal it was split from (Parked
+// asks it again). It returns the machines EC2 refused, with why.
+func hibernate(ctx context.Context, f *Fleet, region string, ms []*Machine) map[string]error {
+	type part struct {
+		ms  []*Machine
+		err error // the refusal this part was split from
+	}
+	ms = slices.Clone(ms)
+	slices.SortStableFunc(ms, func(a, b *Machine) int { return a.Launched.Compare(b.Launched) })
+	refused := map[string]error{}
+	for i := 0; i < len(ms); i += powerBatch {
+		parts := []part{{ms: ms[i:min(len(ms), i+powerBatch)]}}
+		for calls := 0; len(parts) > 0; calls++ {
+			p := parts[0]
+			parts = parts[1:]
+			if calls > parkSplits {
+				for _, m := range p.ms {
+					refused[m.ID] = p.err
+				}
+				continue
+			}
+			ids := make([]string, len(p.ms))
+			for j, m := range p.ms {
+				ids[j] = m.ID
+			}
+			got := f.Hibernate(ctx, region, ids)
+			err := got[ids[0]]
+			if len(got) < len(ids) || !notReady(err) || slices.ContainsFunc(ids, func(id string) bool { return got[id].Error() != err.Error() }) {
+				for id, e := range got { // taken, or refused machine by machine (powerCall)
+					refused[id] = e
+				}
+				continue
+			}
+			var named []*Machine
+			for _, m := range p.ms {
+				if slices.Contains(notReadyNames(got[m.ID]), m.ID) {
+					named = append(named, m)
+				}
+			}
+			switch {
+			case len(named) > 0:
+				cut := named[0].Launched // p.ms is oldest first
+				var older []*Machine
+				for _, m := range p.ms {
+					switch {
+					case m.Launched.Before(cut):
+						older = append(older, m)
+					case slices.Contains(named, m):
+						refused[m.ID] = got[m.ID]
+					default:
+						refused[m.ID] = notReadyByAge{err}
+					}
+				}
+				if len(older) > 0 {
+					parts = append(parts, part{older, err})
+				}
+			case len(p.ms) > 1:
+				h := len(p.ms) / 2
+				parts = append(parts, part{p.ms[:h], err}, part{p.ms[h:], err})
+			default:
+				refused[ids[0]] = err
+			}
+		}
+	}
+	return refused
+}
+
 // Parked takes in EC2's answers to the hibernations asked at now. A machine EC2 took is timed from now (parkLate). One
 // refused as not ready yet is asked again later until hibReady after its launch; any other refusal, or that one past
 // hibReady, ends it.
@@ -640,7 +734,8 @@ func (st *DispatchSet) Parked(now time.Time, asked []*Machine, refused map[strin
 			m.parkedAt = now
 			st.counts.Parked++
 		case noAnswer(err), notReady(err) && len(named) > 0 && !slices.Contains(named, a.ID):
-			// EC2 did not answer for it, or refused its batch for another machine: it is asked again at the next park.
+			// EC2 did not answer for it, or refused its batch for another machine and the split ran out of calls before
+			// asking it again (hibernate): it is asked again at the next park.
 			m.parkAfter = time.Time{}
 			st.toPark = append(st.toPark, m)
 		case notReady(err) && (len(named) == 0 || now.Sub(m.Launched) < hibReady):
@@ -887,21 +982,22 @@ func (st *DispatchSet) resumeAll(ctx context.Context, f *Fleet, ms []*Machine) {
 	wg.Wait()
 }
 
-// parkAll hibernates the machines that came to /work for the pool.
+// parkAll hibernates the machines that came to /work for the pool and are due (TakeParks).
 func (st *DispatchSet) parkAll(ctx context.Context, f *Fleet, now time.Time) {
 	ms := st.TakeParks(now)
-	by := map[string][]string{}
+	by := map[string][]*Machine{}
 	for _, m := range ms {
-		by[m.Region] = append(by[m.Region], m.ID)
+		by[m.Region] = append(by[m.Region], m)
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	refused := map[string]error{}
-	for region, ids := range by {
-		for id, err := range f.Hibernate(ctx, region, ids) {
+	for region, rms := range by {
+		got := hibernate(ctx, f, region, rms)
+		for id, err := range got {
 			refused[id] = err
 		}
-		slog.Info("hibernate", "set", st.spec.Name, "region", region, "asked", len(ids), "refused", len(refused))
+		slog.Info("hibernate", "set", st.spec.Name, "region", region, "asked", len(rms), "refused", len(got))
 	}
 	st.Parked(now, ms, refused)
 }
