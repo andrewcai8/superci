@@ -53,3 +53,22 @@ func TestEachReadSetIsSortedAbsoluteImagePathsAndNamesASize(t *testing.T) {
 		}
 	}
 }
+
+// A dispatch size's machines wait warm only with a read set: without one a machine pre-reads the whole root (172 s at the
+// median in production, Nov 27) and a job that lands first reads the image cold. Every dispatch size of the routed config
+// (deploy/override.routed.json, the config routing runs) has its list.
+func TestEveryRoutedDispatchSizeHasAReadSet(t *testing.T) {
+	c, err := LoadConfig(filepath.Join("deploy", "override.routed.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, s := range c.Sizes {
+		if !s.Dispatch {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("readsets", label+".list"))
+		if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+			t.Errorf("%s dispatches in deploy/override.routed.json and has no read set in readsets/%s.list (tools/readset records one)", label, label)
+		}
+	}
+}
