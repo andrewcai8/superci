@@ -1326,6 +1326,28 @@ refuse a package and four unit tests fail on every superci shard that held them)
 release: the listener boots the pin and nothing else. (It used to boot the pinned RunsOn build, or once RunsOn had
 deleted it the oldest newer one, so a listener restart could move every machine to a build no parity check had booted.)
 To re-take the manifest, run the probe as a step of a job on each Blacksmith label and keep the lines it holds.
+The probe also runs docker as megpt's jobs do (`services: redis`, `container:`, `docker run` scripts, buildx builds), as the
+runner user in the `docker` group with no sudo and no `--privileged`, and the manifest holds each check as a function:
+`docker info` answers (`info`), it answers to the runner alone (`no-sudo`), `docker buildx version` (`buildx`), a
+`docker buildx build` of a two-line Dockerfile with no push (`build`), a `docker pull redis:7-alpine` (`pull`), a
+`docker network create` (`network`), a `redis:7-alpine` started on that network as megpt's `services: redis` jobs start it, with
+`--health-cmd 'redis-cli ping'` and port 6379 published on every address (`-p 6379:6379`; a port something else holds is its own
+check, `port`), that becomes healthy within 45 s (`service-healthy`), a `redis-cli -h redis ping` from a second container on the
+network (`service-network`) and a PING from the host to `localhost:6379` (`service-published`), and the containers, the network and
+the image gone afterwards with nothing of theirs running (`cleanup`). Each prints a `docker <check> ok` or `docker <check> FAIL
+<why>` line, and a check that is not ok, or not printed, is reported as `docker <check>: FAILED: <why>`. Docker stays off the critical
+path: it gates only the jobs that use it, never a release. By default `parity.sh` prints those lines and one summary, `docker parity: PASS` or
+`docker parity: FAIL (<checks>)`, and the release goes ahead; `release.sh` prints the summary again and records it as `"docker_parity"` in
+`bin/RELEASE.json` (`"skipped: <reason>"` under `PARITY_SKIP`), where routing tooling reads it. With `PARITY_DOCKER_REQUIRED=1` (set it once
+jobs that use docker route to superci) a docker FAIL refuses the release as any other difference does. Every other parity check is fatal
+either way. The checks are held to a
+240 s budget as a whole (a step, the health wait included, is cut at what is left of it) and the cleanup after them to its own 45 s,
+so a docker that stops answering ends the section in under 300 s; it takes about 10 to 20 s when docker works (the
+pull and the first health check are most of it). It pulls from Docker Hub, so a rate limit fails it at `pull`. A cleanup
+whose listings fail or are cut is a failed `cleanup`, not an empty one. The probe also prints
+`dockerinfo` lines (version, storage-driver, cgroup-driver, cgroup-version, buildx, seconds): evidence, not yet held; the manifest
+says which to compare with a Blacksmith job's once a smoke workflow has printed them there. `deploy/parity_probe_test.sh` runs the
+probe against a fake docker for each way a check fails.
 The commit's `boot.sh`, `hydrate-stop.sh`, image, regions and machine type are checked with this checkout's probe,
 `compare.py` and manifest (and its `agent.py` when the commit's has no `--probe`), so a rollback to a commit from before
 the check is checked too. A rollback to a commit from before the pin (no `image` in its `config.json`) boots what that

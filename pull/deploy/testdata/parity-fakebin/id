@@ -1,0 +1,4 @@
+#!/bin/bash
+# id, but as root when FAKE_ROOT is set (the probe's own user check).
+[ -n "${FAKE_ROOT:-}" ] && [ "$1" = -u ] && { echo 0; exit 0; }
+exec /usr/bin/id "$@"

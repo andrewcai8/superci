@@ -1,5 +1,5 @@
 # A superci-4cpu job's probe (pull/parity/probe.sh through agent.py's job path) on build 20261120075252, Nov 28 2026,
-# its package and variable lines left out: release_test.sh's parity check reads it as the machine's answer.
+# its package and variable lines left out, and its docker lines a fixture (the values are the test's own): release_test.sh's parity check reads it as the machine's answer.
 umask 0022
 user runner
 uid 1001
@@ -2586,3 +2586,20 @@ tool tar 1.35 /usr/bin/tar
 tool zstd 1.5.7 /usr/local/bin/zstd
 tool redis-server - -
 tool sudo 1.9.15 /usr/bin/sudo
+docker info ok 28.0.4
+dockerinfo version 28.0.4
+dockerinfo storage-driver overlayfs
+dockerinfo cgroup-driver systemd
+dockerinfo cgroup-version 2
+docker no-sudo ok
+docker buildx ok
+dockerinfo buildx 0.20.1
+docker build ok 3s
+docker pull ok redis:7-alpine 4s
+docker network ok
+docker port ok 6379
+docker service-healthy ok 3s
+docker service-network ok
+docker service-published ok localhost:6379
+docker cleanup ok
+dockerinfo seconds 14
