@@ -1126,6 +1126,10 @@ before any other AWS call. A lab or one-off script does the same: `. pull/deploy
 require_ci_runners` as its first lines (a script, not an interactive shell: it exits), or `timeline.require_ci_runners(["aws",
 "--profile", "ci-runners"])` for Python. `deploy/account_guard_test.py` lists every script that calls AWS and fails one that does
 not call it first; a script that runs on a machine under its instance role is on its exempt list, with the reason.
+The check proves only the words a script will use, and the host's keys are the source of the `ci-runners` profile, so an entry point also
+may not run a bare `aws`, an SDK, or a child that could read credentials (`go`, `crane`, `python3`, a repo script) with `AWS_*` in its
+environment: such a child runs under `without_aws_env` (`deploy/account-lib.sh`; `timeline.without_aws_env()` for Python), and the same test
+(`Structure`) fails an entry point that does not.
 
 **Change pool sizes, caps or limits.** Change the override file, `deploy/override.json`, on main, and release (Release,
 below; it checks the file with the new binary on the listener before it uploads it). Every field it names replaces the built-in one (`config.json`), and a `pools` or `sizes` entry replaces that

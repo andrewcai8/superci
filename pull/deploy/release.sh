@@ -32,20 +32,20 @@ $A s3api get-bucket-policy --bucket superci-pull-claims-243891825325 --query Pol
 # Canary statements would run a canary that never checks. canary-iam.sh puts them (and up.sh, which puts the whole of listener-policy.json).
 role=$(mktemp); trap 'rm -f "$role"' EXIT
 $A iam get-role-policy --role-name superci-pull --policy-name superci-pull --query PolicyDocument --output json > "$role" || { echo "refusing: the listener's role policy could not be read" >&2; exit 1; }
-python3 -I -c '
+without_aws_env python3 -I -c '
 import json, sys
 want = {s["Sid"]: s for s in json.load(open(sys.argv[1]))["Statement"] if s["Sid"].startswith("Canary")}
 have = {s.get("Sid"): s for s in json.load(open(sys.argv[2])).get("Statement", [])}
 bad = sorted(sid for sid, s in want.items() if have.get(sid) != s)
 sys.exit("refusing: the listener role lacks or differs in " + ", ".join(bad) + " (listener-policy.json); run pull/deploy/canary-iam.sh --dry-run, then canary-iam.sh" if bad else 0)
 ' "$here/listener-policy.json" "$role"
-"$here/manifest.sh" "$DIR" listener > "$DIR/listener.RELEASE.json"
+without_aws_env "$here/manifest.sh" "$DIR" listener > "$DIR/listener.RELEASE.json"
 # The listener carries boot.sh and agent.py and picks the image at its start: a release whose machines would give a job
 # another environment than Blacksmith's stops here, before anything is uploaded (parity.sh). PARITY_SKIP=<reason>
 # releases without the check, for an emergency rollback; the reason goes into the release's bin/RELEASE.json as its
 # "parity", which is "passed" otherwise. Docker is off the critical path (parity.sh): a failed docker check is printed and recorded as
 # the release's "docker_parity" ("PASS", "FAIL (<checks>)" or "skipped: <reason>") and refuses nothing, unless PARITY_DOCKER_REQUIRED=1.
-commit=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$DIR/REVISION")
+commit=$(without_aws_env python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$DIR/REVISION")
 dockerres=$(mktemp); trap 'rm -f "$role" "$dockerres"' EXIT
 PARITY_RESULT=$dockerres "$here/parity.sh" "$commit" || { echo "refusing: the job environment differs from Blacksmith's (pull/deploy/parity.sh)" >&2; exit 1; }
 # A machine that is lost must be replaceable: the commit's own pin is an image that exists, is ours and is available, and
@@ -71,8 +71,8 @@ else
 fi
 # The machine image's action archive list against the pins megpt-mono's workflows hold now: a warning, never a refusal (a pin the
 # image lacks is downloaded as before, and a release must not wait on an image build); image.sh is where a drift fails.
-"$here/actions-drift.sh" || true
-python3 -I -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["parity"]=sys.argv[2]; r["templates"]=sys.argv[3]; r["docker_parity"]=sys.argv[4]; open(p,"w").write(json.dumps(r, separators=(",", ":")) + "\n")' "$DIR/listener.RELEASE.json" "$parity" "$templates" "$dockerparity"
+without_aws_env "$here/actions-drift.sh" || true
+without_aws_env python3 -I -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["parity"]=sys.argv[2]; r["templates"]=sys.argv[3]; r["docker_parity"]=sys.argv[4]; open(p,"w").write(json.dumps(r, separators=(",", ":")) + "\n")' "$DIR/listener.RELEASE.json" "$parity" "$templates" "$dockerparity"
 mv "$DIR/listener.RELEASE.json" "$T/bin/RELEASE.json"
 want=$(release_json_sha "$T/bin/RELEASE.json" bin/superci-pull)
 $SSH "cat > /tmp/superci-pull.check && chmod 755 /tmp/superci-pull.check" < "$T/bin/superci-pull"

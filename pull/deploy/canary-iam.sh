@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-A=aws
+A="aws --profile ci-runners"
 R=us-east-1
 ROLE=superci-pull
 LT_NAME=superci-pull-listener
@@ -168,7 +168,7 @@ def same(before, after, b64):
 {"policy": policy, "userdata": userdata, "same": same}[sys.argv[1]](*sys.argv[2:])
 PY
 )
-py() { python3 -I -c "$PY" "$@"; }
+py() { without_aws_env python3 -I -c "$PY" "$@"; }
 
 echo "policy: role $ROLE, policy $ROLE, live against $here/listener-policy.json"
 $A iam get-role-policy --role-name $ROLE --policy-name $ROLE --query PolicyDocument --output json > "$tmp/live-policy.json"
@@ -180,7 +180,7 @@ echo "launch template: $LT_NAME, its default version's user data against $here/l
 lt=$($A ec2 describe-launch-templates --region $R --launch-template-names $LT_NAME --query 'LaunchTemplates[0].LaunchTemplateId' --output text)
 [ -n "$lt" ] && [ "$lt" != None ] || { echo "refusing: no launch template $LT_NAME" >&2; exit 1; }
 $A ec2 describe-launch-template-versions --region $R --launch-template-id "$lt" --versions '$Default' --output json > "$tmp/default.json"
-src=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["LaunchTemplateVersions"][0]["VersionNumber"])' "$tmp/default.json")
+src=$(without_aws_env python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["LaunchTemplateVersions"][0]["VersionNumber"])' "$tmp/default.json")
 rc=0; py userdata "$tmp/default.json" "$here/listener-boot.sh" "$tmp/userdata.b64" || rc=$?
 case $rc in 0) put_template=1 ;; 4) put_template=0 ;; *) put_template=0; refused=1 ;; esac
 

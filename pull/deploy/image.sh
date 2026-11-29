@@ -76,11 +76,11 @@ bad_line=$(alines | grep -vE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$' | 
 [ -z "$bad_line" ] || refuse "$ALIST holds '$bad_line', not owner/repo@<40 hex sha>"
 ALIST_SHA=$(sha256sum < "$ALIST" | cut -d' ' -f1)
 pin_of() {
-  python3 -I -c 'import json,sys
+  without_aws_env python3 -I -c 'import json,sys
 c = json.load(open(sys.argv[1]))
 print((c.get("image") or {}).get(sys.argv[2], ""))' "$CONFIG" "$1"
 }
-REGIONS=$(python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(open(sys.argv[1]))["regions"])))' "$CONFIG")
+REGIONS=$(without_aws_env python3 -I -c 'import json,sys; print(" ".join(sorted(json.load(open(sys.argv[1]))["regions"])))' "$CONFIG")
 [[ " $REGIONS " == *" $R "* ]] || refuse "config.json serves no region $R"
 PIN=$(pin_of $R)
 [[ $PIN =~ ^ami-[0-9a-f]{8}([0-9a-f]{9})?$ ]] || refuse "config.json pins '${PIN:-nothing}' for $R, not an AMI id: the build starts from the pin (a placeholder ami-REPLACE-<region> ships nowhere); pin the current copy first (README, \"Moving the image pin\")"
@@ -248,12 +248,12 @@ build_candidate() {
 # the same line for the smallest by RAM when that is another type.
 size() {
   local types
-  types=$(python3 -I -c 'import json,sys
+  types=$(without_aws_env python3 -I -c 'import json,sys
 c = json.load(open(sys.argv[1]))
 print(" ".join(sorted({t for s in sys.argv[2:] for t in c["sizes"][s]["types"]})))' "$CONFIG" $SETS) || fail "config.json has no size among: $SETS"
   # shellcheck disable=SC2086
   $A ec2 describe-instance-types --region $R --instance-types $types --output json < /dev/null > "$tmp/types.json" || fail "describe-instance-types failed"
-  python3 -I - "$CONFIG" "$tmp/types.json" $SETS << 'PY'
+  without_aws_env python3 -I - "$CONFIG" "$tmp/types.json" $SETS << 'PY'
 import json, math, sys
 c = json.load(open(sys.argv[1]))
 info = {t["InstanceType"]: t for t in json.load(open(sys.argv[2]))["InstanceTypes"]}
@@ -427,7 +427,7 @@ if [ -z "${FINAL[$R]}" ]; then
   if [ -n "$CAND" ]; then say "candidate $CAND of this build exists: proving it again, building nothing"
   else
     # A build with a list that lacks a pin megpt-mono uses keeps that pin's miss for the image's whole life: refused before a builder is launched.
-    ACTIONS_DRIFT=fail "$here/deploy/actions-drift.sh" "$ALIST" || refuse "megpt-mono's workflows pin actions the list $ALIST lacks, or megpt-mono could not be read (actions-drift.sh above; ACTIONS_DRIFT_SKIP=<reason> builds anyway)"
+    ACTIONS_DRIFT=fail without_aws_env "$here/deploy/actions-drift.sh" "$ALIST" || refuse "megpt-mono's workflows pin actions the list $ALIST lacks, or megpt-mono could not be read (actions-drift.sh above; ACTIONS_DRIFT_SKIP=<reason> builds anyway)"
     build_candidate
   fi
   UNPROVEN=$CAND
@@ -450,4 +450,4 @@ for r in $REGIONS; do
   say "$r $new: copied from ${FINAL[$R]}, tagged superci-pull-image=$BUILD and purpose=superci-pull"
 done
 say "pin these in config.json (the release moves the pin; the old copies stay, a rollback to a commit that pins them needs them):"
-python3 -I -c 'import json,sys; print("  \"image\": " + json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2])), indent=2).replace("\n", "\n  "))' $(for r in $REGIONS; do echo "$r ${FINAL[$r]}"; done)
+without_aws_env python3 -I -c 'import json,sys; print("  \"image\": " + json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2])), indent=2).replace("\n", "\n  "))' $(for r in $REGIONS; do echo "$r ${FINAL[$r]}"; done)

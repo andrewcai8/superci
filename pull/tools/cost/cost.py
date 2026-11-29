@@ -118,7 +118,7 @@ def aws_env(profile):
     if out.returncode:
         sys.exit(f"aws {profile} credentials: {out.stderr.strip()[:200]}")
     c = json.loads(out.stdout)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+    env = T.without_aws_env()
     env.update(AWS_ACCESS_KEY_ID=c["AccessKeyId"], AWS_SECRET_ACCESS_KEY=c["SecretAccessKey"], AWS_DEFAULT_REGION=REGION)
     if c.get("SessionToken"):
         env["AWS_SESSION_TOKEN"] = c["SessionToken"]

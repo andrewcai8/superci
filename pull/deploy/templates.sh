@@ -80,8 +80,8 @@ MODE=pin
 WHY=
 [ -n "$REV" ] || WHY="no --commit: retire deletes only by the released commit's own config.json and override.json, never this checkout's"
 if [ -n "$REV" ]; then
-  if git -C "$here/.." show "$REV:pull/config.json" > "$tmp/rev-config.json" 2> /dev/null && python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp/rev-config.json" 2> /dev/null; then
-    if python3 -I -c 'import json,sys; sys.exit(0 if "image" in json.load(open(sys.argv[1])) else 1)' "$tmp/rev-config.json"; then
+  if git -C "$here/.." show "$REV:pull/config.json" > "$tmp/rev-config.json" 2> /dev/null && without_aws_env python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp/rev-config.json" 2> /dev/null; then
+    if without_aws_env python3 -I -c 'import json,sys; sys.exit(0 if "image" in json.load(open(sys.argv[1])) else 1)' "$tmp/rev-config.json"; then
       cp "$tmp/rev-config.json" "$tmp/config.json"
       # The override the commit's listener runs over it (a commit with none has none).
       git -C "$here/.." show "$REV:pull/deploy/override.json" > "$tmp/override.json" 2> /dev/null || echo '{}' > "$tmp/override.json"

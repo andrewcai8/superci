@@ -26,7 +26,7 @@ for r in us-east-1 us-east-2; do
     $A s3api delete-bucket-policy --bucket $b
     $A s3 rm --region $r "s3://$b" --recursive >/dev/null
     $A s3api list-object-versions --bucket $b --query '[Versions,DeleteMarkers][][].{Key:Key,VersionId:VersionId}' --output json |
-      python3 -c 'import json,sys
+      without_aws_env python3 -c 'import json,sys
 for o in json.load(sys.stdin) or []: print(o["Key"], o["VersionId"])' | while read -r k v; do $A s3api delete-object --bucket $b --key "$k" --version-id "$v" >/dev/null; done
     $A s3api delete-bucket --region $r --bucket $b && echo "$r: deleted bucket $b"
   fi
