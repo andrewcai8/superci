@@ -9,7 +9,7 @@ On the listener two timers run this instead (deploy/superci-canary*.timer, insta
                            made it (`canary.sh set`, GitHub's page, a script). A key that leaves is marked unlisted. First of all, each run
                            reads the listener's /state (CANARY_LISTENER_STATE, http://localhost:8080/state): with spend.capped, or any dispatch
                            set stopped, EVERY listed key goes back to Blacksmith in that run, whatever its check's schedule (below).
-                           `observe --dry-run [--listener-state FILE|URL]` prints that rollback and writes nothing.
+                           `observe --dry-run [--listener-state FILE|URL] [--jobs-file FILE]` prints that rollback and writes nothing.
   canaryd.py tick          a minute after the last tick ended: runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is due,
                            one key at a time, and keeps what canary.sh's RESULT line says. A key is due at once when it has had no tick
                            (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep).
@@ -297,10 +297,25 @@ def read_jobs():
             return None, None
         raise RuntimeError(apptoken._clean(p.stderr.strip()[:300]))
     got = json.loads(p.stdout)
-    value = json.loads(got["value"])
+    return listed_entries(json.loads(got["value"]), "SUPERCI_JOBS", got["value"]), got.get("updated_at") or iso(now())
+
+
+def listed_entries(value, what, raw):
+    """The entries of a parsed SUPERCI_JOBS value: a non-array is an error, non-strings and "*" are dropped."""
     if not isinstance(value, list):
-        raise RuntimeError(f"SUPERCI_JOBS is not a JSON array: {got['value'][:100]}")
-    return [e for e in value if isinstance(e, str) and e != "*"], got.get("updated_at") or iso(now())
+        raise RuntimeError(f"{what} is not a JSON array: {raw[:100]}")
+    return [e for e in value if isinstance(e, str) and e != "*"]
+
+
+def read_jobs_file(path):
+    """The entries `observe --dry-run --jobs-file` stands in for SUPERCI_JOBS, parsed as read_jobs parses the variable; RuntimeError with why when unreadable."""
+    try:
+        with open(path) as fh:
+            raw = fh.read()
+        value = json.loads(raw)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read the jobs file {path}: {e}") from None
+    return listed_entries(value, f"the jobs file {path}", raw)
 
 
 def cancel_promotion(state, key, why):
@@ -464,10 +479,11 @@ def unset_all():
     return p.returncode, apptoken._clean(lines[-1][:250] if lines else "")
 
 
-def capped_rollback(source=None, dry_run=False):
+def capped_rollback(source=None, dry_run=False, jobs=None):
     """The first thing each observe run does. Reads the listener's /state; when spend.capped, or any dispatch set is stopped, removes every key
     SUPERCI_JOBS lists with one write, whatever each key's check schedule. An unreadable /state rolls nothing back (a listener that restarts must
-    not empty SUPERCI_JOBS): it is kept as cap_check.error and counted. dry_run reads and prints and writes nothing; its exit code is returned."""
+    not empty SUPERCI_JOBS): it is kept as cap_check.error and counted. dry_run reads and prints and writes nothing; its exit code is returned.
+    A dry run's `jobs` (the entries of --jobs-file) stand in for the read of SUPERCI_JOBS."""
     source = source or os.environ.get("CANARY_LISTENER_STATE") or LISTENER_STATE
     if not dry_run and not settle_capped():
         return None
@@ -487,7 +503,7 @@ def capped_rollback(source=None, dry_run=False):
             print(f"DRY RUN: {source}: not capped (spend.capped false, no dispatch set stopped): nothing would be rolled back")
         return 0 if dry_run else None
     try:
-        entries, updated_at = read_jobs()
+        entries, updated_at = (jobs, None) if jobs is not None else read_jobs()
     except RuntimeError as e:
         print(f"{'DRY RUN: ' if dry_run else ''}the spend cap holds ({why}) but SUPERCI_JOBS is unread, so no rollback: {e}", file=sys.stderr)
         return 1 if dry_run else None
@@ -524,8 +540,15 @@ def capped_rollback(source=None, dry_run=False):
     return None
 
 
-def observe(dry_run=False, listener=None):
-    rc = capped_rollback(listener, dry_run)
+def observe(dry_run=False, listener=None, jobs_file=None):
+    jobs = None
+    if jobs_file is not None:
+        try:
+            jobs = read_jobs_file(jobs_file)
+        except RuntimeError as e:
+            print(f"DRY RUN: {e}", file=sys.stderr)
+            return 1
+    rc = capped_rollback(listener, dry_run, jobs)
     if dry_run:
         return rc
     try:
@@ -1152,6 +1175,7 @@ def main(argv=None):
     o = sub.add_parser("observe")
     o.add_argument("--dry-run", action="store_true", help="read the listener's /state and SUPERCI_JOBS, print the rollback it would make, write nothing")
     o.add_argument("--listener-state", metavar="URL|FILE", help=f"the /state to read (default CANARY_LISTENER_STATE, else {LISTENER_STATE}); a file is a saved copy")
+    o.add_argument("--jobs-file", metavar="FILE", help="with --dry-run: a JSON array of SUPERCI_JOBS entries to use in place of reading the variable")
     sub.add_parser("tick")
     sub.add_parser("health")
     sub.add_parser("probe")
@@ -1164,6 +1188,8 @@ def main(argv=None):
     st.add_argument("--json", action="store_true")
     st.add_argument("--s3", action="store_true", help=f"read the copy in S3 ({STATE_S3 or 'CANARY_STATE_S3'}) with aws --profile {PROFILE}")
     a = p.parse_args(argv)
+    if a.cmd == "observe" and a.jobs_file is not None and not a.dry_run:
+        o.error("--jobs-file needs --dry-run: a real rollback reads the live SUPERCI_JOBS")
     try:
         return run(a)
     except Unready as e:
@@ -1173,7 +1199,7 @@ def main(argv=None):
 
 def run(a):
     if a.cmd == "observe":
-        return observe(a.dry_run, a.listener_state)
+        return observe(a.dry_run, a.listener_state, a.jobs_file)
     if a.cmd == "tick":
         return tick()
     if a.cmd == "health":
