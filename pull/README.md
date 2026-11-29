@@ -635,6 +635,15 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
 - **Off.** Every listing asks for stopped machines too. When a set keeps no pool (`hibernated` 0, or past the hard stop),
   each stopped pool machine is ended on that tick ("its set keeps no hibernated pool"). A stopped machine without the
   `superci-pull-hib` tag is left alone and named in the log.
+- **Routed and unrouted** (`deploy/override.routed.json`). The reserve is sized for the jobs superci takes. While no megpt-mono job
+  routes to superci (`SUPERCI_JOBS` unset) `deploy/override.json` ships `hibernated` 0 for both sizes: the 420 sleepers of the routed
+  sizing (300 superci-4cpu, 120 superci-8cpu) cost about 27 USD an hour in volumes for no job, and the first release at 0 ends them
+  all (`backSurplus` ends every sleeper when the target is 0). `deploy/override.routed.json` holds the routed config whole, and the
+  sizing and spread tests (`shipped_reserve_test.go`, `shipped_spread_test.go`) read it, so the reserve's size stays pinned while it
+  is off. `shipped_routing_test.go` holds the two files to differing only in a size's `hibernated`, `hibernated_types` and
+  `hibernated_mbps`, and the shipped reserve to none or the routed one exactly. **Restore it in the release before the re-route**:
+  copy those keys of each size from `deploy/override.routed.json` into `deploy/override.json`, release, and wait for the pool to
+  fill (the machines take about 3 to 7 minutes each to boot and sleep) before `SUPERCI_JOBS` is set.
 - **Age asleep** (`hibage.go`). A machine asleep for too long, or on an old release, or of a type its set no longer launches (a
   config release that drops a type: its pool has no template to compare), is ended ("it slept past its maximum
   age", or "it slept on image ...") and the pool refills it. Its age is its root volume's attach time (DescribeInstances'

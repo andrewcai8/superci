@@ -19,6 +19,9 @@ refuses() { local name=$1 want=$2; shift 2; out=$("$@" 2>&1); local rc=$?
 
 # A main of andrewcai8/superci holding this tree, reached through a local remote.
 W=$T/work; mkdir -p "$W"; cp -r "$here/.." "$W/pull"
+# This test main ships the routed override (deploy/override.routed.json): the checked-in deploy/override.json keeps no hibernated
+# reserve while nothing routes to superci, and this suite's hibernated-pool legs need one to check.
+cp "$W/pull/deploy/override.routed.json" "$W/pull/deploy/override.json"
 # config.json pins our copies of the machine image by AMI id: this main pins two test copies, one per region, in place
 # of the checked-in ones.
 P1=ami-0aaaa1111bbbb2222 P2=ami-0cccc3333dddd4444
@@ -240,7 +243,7 @@ ovcommit() { # a python statement over o, the override's JSON: commits the overr
   git -C "$W" -c user.name=t -c user.email=t@t commit -q -am "override: $1"; git -C "$W" rev-parse HEAD; git -C "$W" reset -q --hard "$C"
 }
 [ "$(python3 -I -c 'import json,sys; o=json.load(open(sys.argv[1]))["sizes"]; print(o["superci-4cpu"]["hibernated"] > 0, o["superci-8cpu"]["hibernated"] > 0)' "$HOV")" = "True True" ]
-check $? "(the checked-in override keeps a hibernated pool for superci-4cpu and superci-8cpu)"
+check $? "(the test main's override, the routed one, keeps a hibernated pool for superci-4cpu and superci-8cpu)"
 W clean; W 'hibs()'
 ok "templates.sh passes the hibernated pool's templates of a size with hibernated above 0, every type of it, in both regions" TC
 out=$(TC 2>&1)

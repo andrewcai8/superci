@@ -719,10 +719,13 @@ func TestSleepersOfATypeTheSetNoLongerLaunchesAreStaleAndDrainThroughTheCap(t *t
 // The reserve the trial's release finds: #105's spread had put superci-8cpu's pool on m8azn.3xlarge and m8a.2xlarge, and the release
 // leaves m8a.2xlarge alone. The m8azn.3xlarge sleepers are of a type the set no longer launches and drain as stale; the m8a.2xlarge
 // sleepers are of a type it still launches, on its template version and image, and are current: never ended for the release, and
-// drawn before the old ones. The set is the shipped one (deploy/override.json), so a later change to its types changes this test.
+// drawn before the old ones. The set is the routed one (deploy/override.routed.json, the shipped one's but for the reserve), so a later change to its types changes this test.
 func TestTheTrialsReleaseDrainsTheOldTypeAndKeepsTheCurrentTypesSleepers(t *testing.T) {
 	now := ageT0.Add(30 * time.Hour)
-	shipped := shippedConfig(t)
+	shipped, err := LoadConfig("deploy/override.routed.json") // the routed config: the shipped one keeps no reserve while nothing routes to superci
+	if err != nil {
+		t.Fatal(err)
+	}
 	spec := shipped.Sets()[slices.IndexFunc(shipped.Sets(), func(s SetSpec) bool { return s.Name == "superci-8cpu" })]
 	if !slices.Equal(spec.Types, []string{"m8a.2xlarge"}) || len(spec.HibernatedTypes) != 0 {
 		t.Fatalf("the shipped superci-8cpu types %v hibernated_types %v, want m8a.2xlarge alone and no hibernated_types", spec.Types, spec.HibernatedTypes)
