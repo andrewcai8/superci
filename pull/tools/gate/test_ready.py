@@ -534,10 +534,10 @@ class Main(unittest.TestCase):
 
 
 def keymap_file(d, keys):
-    """A keys.json of {key: workflow}: each key's job and leg name are the key."""
+    """A keys.json of {key: workflow}: each key's job and leg name are the key. A value that is a dict is the key's target as it is (keymap.py's `legs` among them)."""
     f = os.path.join(d, "keys.json")
     with open(f, "w") as fh:
-        json.dump({"megpt": "test", "keys": {k: {"workflow": wf, "job": k, "name": k, "sizes": [4]} for k, wf in keys.items()}}, fh)
+        json.dump({"megpt": "test", "keys": {k: wf if isinstance(wf, dict) else {"workflow": wf, "job": k, "name": k, "sizes": [4]} for k, wf in keys.items()}}, fh)
     return f
 
 
@@ -579,6 +579,22 @@ class RunKey(unittest.TestCase):
         self.assertEqual(tail(seen[2])[-2:], ["--split", "50"])
         self.assertIn("--share-tick", seen[2])
         self.assertEqual((plain.error, at50.error), ("", ""))
+
+    def test_a_key_whose_legs_are_in_several_workflows_names_each_to_the_gate(self):
+        seen = []
+        saved = G.main
+        G.main = lambda argv: (seen.append(argv), 1)[1]
+        target = {"workflow": "w0.yml", "job": "gate", "name": "gate", "sizes": [4], "bare": "gate", "legs": [{"workflow": "w0.yml", "name": "gate"},
+                                                                                         {"workflow": "w1.yml", "name": "caller / gate"}, {"workflow": "w1.yml", "name": "other / gate"}]}
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                a = R.build_parser().parse_args(["--keys", "x", "--cache", d, "--keymap", keymap_file(d, {"multi": target})])
+                R.run_key("multi@50", (NOW - 3600, NOW - 60), a, d)
+        finally:
+            G.main = saved
+        got = seen[0][seen[0].index("job"):] if seen else []
+        self.assertEqual(got[:9], ["job", "gate", "--workflow", "w0.yml", "--job-name", "gate", "--also-leg", "w1.yml=caller / gate", "--also-leg"], got)
+        self.assertEqual(got[9:12], ["w1.yml=other / gate", "--bare-name", "gate"], got)
 
     def test_a_key_keymap_does_not_resolve_reads_nothing_and_says_why(self):
         saved = G.main
@@ -696,7 +712,7 @@ class ReadCost(unittest.TestCase):
     def args(self, d, keys, t0, extra=()):
         limits = os.path.join(d, "limits.tsv")
         with open(limits, "w") as fh:
-            fh.writelines(f"{wf}\t{k}\t600\tx\n" for k, wf in keys.items())
+            fh.writelines(f"{wf['workflow'] if isinstance(wf, dict) else wf}\t{k}\t600\tx\n" for k, wf in keys.items())
         argv = ["--keys", ",".join(f"{k}@50" for k in keys), "--cache", d, "--limits", limits, "--since", T.iso(t0 - 3 * 3600), "--sizes", "4cpu",
                 "--stall-state", os.path.join(d, "stall"), "--out", d, *extra]
         a = R.build_parser().parse_args(argv)
@@ -731,6 +747,23 @@ class ReadCost(unittest.TestCase):
             self.assertEqual(R.read_plan(a, entries, windows, client, t0), [("wf0.yml", finished, finished, finished), ("wf1.yml", finished, finished, finished)])
             self.judged(d, keys, t0)
             self.assertEqual(R.read_plan(a, entries, windows, client, t0), [("wf0.yml", finished, 0, 0), ("wf1.yml", finished, 0, 0)], "the cache holds every run read")
+
+    def test_a_key_whose_legs_are_in_two_workflows_is_judged_on_both_and_each_is_listed_once(self):
+        t0 = time.time()
+        keys, runs, jobs = self.world(2, 1, t0)  # wf0.yml's runs hold jobs named k0-0, wf1.yml's k1-0
+        target = {"workflow": "wf0.yml", "job": "gate", "name": "k0-0", "sizes": [4], "legs": [{"workflow": "wf0.yml", "name": "k0-0"}, {"workflow": "wf1.yml", "name": "k1-0"}]}
+        finished = self.RUNS - self.IN_FLIGHT
+        with self.faked(runs, jobs) as calls, tempfile.TemporaryDirectory() as d:
+            a, _ = self.args(d, {"multi": target}, t0)
+            entries = ["multi@50"]
+            windows = {"multi@50": (t0 - 3 * 3600, None)}
+            plan = R.read_plan(a, entries, windows, T.GitHub(SR.REPO, T.Cache(d)), t0)
+            _, key_runs, _ = self.judged(d, {"multi": target}, t0)
+        self.assertEqual(plan, [("wf0.yml", finished, finished, finished), ("wf1.yml", finished, finished, finished)], "both workflows' runs are read for the key")
+        (run,) = key_runs
+        self.assertEqual(run.error, "")
+        self.assertEqual({o.name for o in run.S + run.B}, {"k0-0", "k1-0"}, "legs of both workflows are judged")
+        self.assertEqual(sorted({c.split("/workflows/")[1].split("/")[0] for c in calls if "/workflows/" in c}), ["wf0.yml", "wf1.yml"], "the runs of each workflow listed")
 
     def test_a_run_that_would_cross_the_floor_refuses_before_reading_any_jobs(self):
         t0 = time.time()

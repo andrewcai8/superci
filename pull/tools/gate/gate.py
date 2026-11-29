@@ -1573,10 +1573,11 @@ def timeline_job(j):
 MATCH_S = 120.0  # a record's finish and GitHub's completed_at of the same job are seconds apart; another attempt's are not
 
 
-def rest_job_of(e, jobs):
+def rest_job_of(e, jobs, rename=None):
     """The REST job a dispatched record is, among the jobs of its run (every attempt): the one of its name that its identity
     ran and that completed nearest its finish, within MATCH_S. None when no job fits, or when a record with no finish fits two."""
-    mine = [g for g in jobs if g.get("name") == (e.get("name") or "") and g.get("created_at") and (not e.get("runner") or g.get("runner_name") == e["runner"])]
+    named = (lambda g: rename(g.get("run_id") or e.get("run"), g.get("name") or "")) if rename else (lambda g: g.get("name"))  # a key's legs by the names its shards know
+    mine = [g for g in jobs if named(g) == (e.get("name") or "") and g.get("created_at") and (not e.get("runner") or g.get("runner_name") == e["runner"])]
     done = T.ts(e.get("finish_time"))
     if done is None:
         return mine[0] if len(mine) == 1 else None
@@ -1584,7 +1585,7 @@ def rest_job_of(e, jobs):
     return min(near, key=lambda g: abs(T.ts(g["completed_at"]) - done)) if near else None
 
 
-def with_github_created(gh, recs, group=T.SUPERCI_RUNNER_GROUP):
+def with_github_created(gh, recs, group=T.SUPERCI_RUNNER_GROUP, rename=None):
     """(jobs, dispatched, unmatched): synth_job of each record, a dispatched record's created_at being GitHub's own.
 
     A dispatched job waits for a free identity at GitHub, before its identity's shim brings it to the dispatcher, and the
@@ -1595,7 +1596,7 @@ def with_github_created(gh, recs, group=T.SUPERCI_RUNNER_GROUP):
     row fails on them."""
     runs = sorted({e["run"] for e in recs if e.get("dispatch") and e.get("run")})
     listed = jobs_of(gh, [{"id": r} for r in runs], attempts="all") if runs else {}
-    found = lambda e: rest_job_of(e, listed.get(e.get("run"), []))
+    found = lambda e: rest_job_of(e, listed.get(e.get("run"), []), rename)
     # A cached listing can be older than the job: read while its run was in flight, or before a rerun's attempt began. A record it
     # does not match has its run listed again, once and uncached, which also replaces the entry.
     stale = sorted({e["run"] for e in recs if e.get("dispatch") and e.get("run") and found(e) is None})
@@ -1838,8 +1839,83 @@ def job_matcher(pattern):
     return lambda name: rx.fullmatch(name) is not None
 
 
+def key_legs(a):
+    """[(workflow, leg name pattern)] of the key's job: --workflow and --job-name (default: the job), then each --also-leg `WORKFLOW=PATTERN`. A job whose
+    legs are in several workflows' runs (a reusable workflow with several callers, or that also runs on its own: keymap.py's `legs`) is judged over
+    all of them, each workflow's legs by its own pattern (`<caller job> / <job>` in a caller's run, the bare name in its own)."""
+    legs = [(a.workflow, a.job_name or a.job)]
+    for item in a.also_leg or []:
+        wf, sep, pattern = item.partition("=")
+        if not (wf and sep and pattern):
+            raise SystemExit(f"refusing: --also-leg {item!r} is not WORKFLOW=PATTERN")
+        legs.append((wf, pattern))
+    return legs
+
+
+def leg_namer(legs, bare):
+    """leg_of(workflow, name, record=False) -> (the leg's name as the key's shards know it, why not): the legs of a job in several workflows' runs, REST's and the
+    listener's records'. A REST name is `<caller job's name> / <its name>` inside a caller's run and the bare name in the workflow's own run; a record
+    names the job as its message did, bare or prefixed (the record's workflow is the called file, so only the run it belongs to says the caller). The
+    shard name is the leg's pattern's own prefix, so a leg of either fleet pairs with its other half in its caller's runs: the caller job's own name when
+    it has no expression in it (REST's name exactly), else with the `*` as the pattern has it (`page * / select 1`: the record cannot tell which page).
+    why is "ambiguous" for a bare name in a workflow with several caller jobs of the key, which the name does not tell apart, else "no". Only a record's name
+    (record=True) may be bare in a caller's run: REST's never is. `bare` is the job's name in its own workflow (a pattern); with one leg the name is returned as it is."""
+    pats = collections.defaultdict(list)
+    for wf, p in legs:
+        pats[wf].append(p)
+
+    def prefix_of(p):
+        return p[:-len(bare) - 3] if bare and p != bare and p.endswith(" / " + bare) else None
+
+    def leg_of(workflow, name, record=False):
+        ps = pats.get(workflow, [])
+        for p in ps:
+            if job_matcher(p)(name):
+                pre = prefix_of(p)
+                if pre is None or "*" not in pre:
+                    return name, None
+                m = re.fullmatch("".join(".*?" if part == "*" else re.escape(part) for part in re.split(r"(\*)", pre)) + r" / (.*)", name, re.S)
+                return (pre + " / " + m.group(1) if m else name), None
+        if record and len(legs) > 1 and bare and job_matcher(bare)(name):
+            callers = [p for p in ps if prefix_of(p) is not None]
+            if len(callers) == 1:
+                return prefix_of(callers[0]) + " / " + name, None
+            if len(callers) > 1:
+                return None, "ambiguous"
+        return None, "no"
+    return leg_of
+
+
+def record_legs_of(recs, legs, bare, run_workflow, leg_of, left_out):
+    """The listener's records that are legs of a key whose job is in several workflows' runs, each renamed to its leg's name (leg_namer). A record's workflow is the
+    called file, or for a dispatched job the caller's, so the workflow of the run it belongs to (run_workflow, from the runs listed) says the caller. A record named
+    like a leg whose run is not in the listing is left out and counted (left_out["unlisted"]), as one whose caller job its bare name does not tell
+    (left_out["ambiguous"]): none is guessed."""
+    could = [job_matcher(p) for _, p in legs] + ([job_matcher(bare)] if bare else [])
+    out = []
+    for e in recs:
+        name = e.get("name") or ""
+        if not any(m(name) for m in could):
+            continue
+        workflow = run_workflow.get(e.get("run"))
+        if workflow is None:
+            left_out["unlisted"] += 1
+            continue
+        leg, why = leg_of(workflow, name, True)
+        if leg is None:
+            if why == "ambiguous":
+                left_out[why] += 1
+            continue
+        out.append(e if leg == name else dict(e, name=leg))
+    return out
+
+
 class BudgetFloor(SystemExit):
     """The App's core read budget is down to the floor this command keeps: no more GitHub reads. Exit 2, a refusal (no check), never a verdict."""
+
+
+class Refused(BudgetFloor):
+    """A check the gate will not make, with why: exit 2, no check and no verdict."""
 
 
 class ReadBudget:
@@ -2130,7 +2206,20 @@ def cmd_job(a):
     gh = T.GitHub(a.repo, T.Cache(a.cache))
     if a.min_remaining:
         gh.guard = ReadBudget(a.min_remaining)
-    want = job_matcher(a.job_name or a.job)
+    legs = key_legs(a)
+    workflows = list(dict.fromkeys(wf for wf, _ in legs))
+    matchers = {wf: [job_matcher(p) for w, p in legs if w == wf] for wf in workflows}
+    several = len(legs) > 1
+    if several and split is None:
+        # Pooled, the walls of the callers' legs move with each window's mix of callers: a key whose legs are in several workflows is judged as a split, whose
+        # shards pair a leg with its other half in the same caller's runs, and not otherwise.
+        raise Refused(f"refusing: {a.job}'s legs are in the runs of {len(workflows)} workflows ({', '.join(workflows)}) and a whole job's walls would be pooled across "
+                      "callers whose mix differs from one window to the next: it is judged only as a split (--split), so no check is made")
+    leg_of = leg_namer(legs, a.bare_name)
+
+    def want(workflow, name):
+        """Whether a job named `name` in a run of `workflow` is a leg of the key's job."""
+        return leg_of(workflow, name)[0] is not None
     since = T.ts(a.since) if a.since else now - 86400
     b_hi = T.ts(a.baseline_until) if a.baseline_until else now
     b_lo = b_hi - 3600 * a.baseline_hours
@@ -2140,19 +2229,26 @@ def cmd_job(a):
         b_lo, b_hi = since, now
     since, b_lo, floor_lines = clamp_window(a.job, since, b_lo, b_hi, split=split is not None)
     limits = parse_limits(open(a.limits).read() if a.limits else shared_text(a.cache, "ci-limits.tsv", 3600, lambda: gh_raw(LIMITS_PATH)) if a.share_tick else gh_raw(LIMITS_PATH))
-    ceiling = limits.get((a.workflow, a.job))
+    ceiling = next((limits[(wf, a.job)] for wf in workflows if (wf, a.job) in limits), None)
     events = resolve_source(a, since, now) == "events"
     # With the listener's job records the superci window needs no GitHub call: only Blacksmith's side is listed and read.
     lo = b_lo if events else min(since, b_lo)
     if a.share_tick:
         # The recent window from the tick's shared index; a plain key's baseline, a window that has ended, from its own listing, which runs_of caches for good.
-        listed = listed_runs(gh, a.cache, a.workflow, since, now, a.share_tick)
-        if lo < since:
-            recent = {r["id"] for r in listed}
-            listed = sorted([r for r in runs_of(gh, a.workflow, lo, min(b_hi, since)) if r["id"] not in recent] + listed, key=lambda r: r["created_at"])
-        listed = [r for r in listed if r.get("status") == "completed"]  # a run in flight is judged once it ends, so its jobs are read once, when they no longer change
+        listed, every = [], {}
+        for wf in workflows:  # one listing of each workflow, shared by every key of the tick, whatever number of workflows a key's legs are in
+            part = listed_runs(gh, a.cache, wf, since, now, a.share_tick)
+            if lo < since:
+                recent = {r["id"] for r in part}
+                part = [r for r in runs_of(gh, wf, lo, min(b_hi, since)) if r["id"] not in recent] + part
+            every.update({r["id"]: wf for r in part})
+            listed += [dict(r, workflow=wf) for r in part if r.get("status") == "completed"]  # a run in flight is judged once it ends, so its jobs are read once, when they no longer change
+        listed.sort(key=lambda r: r["created_at"])
     else:
-        listed = runs_of(gh, a.workflow, lo, now)
+        listed = sorted((dict(r, workflow=wf) for wf in workflows for r in runs_of(gh, wf, lo, now)), key=lambda r: r["created_at"])
+        every = {}
+    run_workflow = {r["id"]: r["workflow"] for r in listed}
+    every.update(run_workflow)  # a record's run, in flight or not: the workflow whose run it is
     done_ids = {r["id"] for r in listed}
     # The branch only picks which runs are read whole, to bound GitHub calls; which jobs are superci's is decided by the job's own fleet and group below.
     if split is not None:
@@ -2165,17 +2261,25 @@ def cmd_job(a):
         b_runs = (stable_sample if a.share_tick else sample)(b_runs, a.max_runs or (EVENTS_BASELINE_RUNS if events else 300))
     runs = s_runs + b_runs
     by_run = {r["id"]: r for r in runs}
-    jobs = [(j, by_run[rid]) for rid, js in jobs_of(gh, runs, attempts="all").items() for j in js if want(j["name"])]
+    jobs = []
+    for rid, js in jobs_of(gh, runs, attempts="all").items():
+        for j in js:
+            leg, _ = leg_of(run_workflow[rid], j["name"])
+            if leg is not None:
+                jobs.append((j if leg == j["name"] else dict(j, name=leg), by_run[rid]))
+    rename = (lambda rid, name: leg_of(every.get(rid), name)[0] or name) if several else None
+    left_out = collections.Counter()
     dispatched, unmatched = 0, []
     listed_legs, record_legs = [j for j, r in jobs], []  # a split places each run by every leg of it: GitHub's, superci's included, and the records'
     if events:
         jobs = [(j, r) for j, r in jobs if not is_superci(j, a.superci_group)]  # a sampled baseline run can hold superci jobs too: they come from the records alone
-        recs = [e for e in job_records(a.profile, since, now + 600) if record_workflow(e) == a.workflow and fnmatch.fnmatch(record_branch(e), a.branch_glob)
-                and want(e.get("name") or "") and since <= (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) <= now
+        recs = [e for e in job_records(a.profile, since, now + 600) if fnmatch.fnmatch(record_branch(e), a.branch_glob)
+                and since <= (T.ts(e.get("queue_time") or e.get("finish_time")) or 0) <= now
                 and (not a.share_tick or not e.get("dispatch") or e.get("run") in done_ids)]
+        recs = record_legs_of(recs, legs, a.bare_name, every, leg_of, left_out) if several else [e for e in recs if record_workflow(e) in matchers and want(record_workflow(e), e.get("name") or "")]
         if split is not None:
             recs = [e for e in recs if e.get("run") in window_ids]  # a record of a run the window does not hold is not in its halves
-        records, dispatched, unmatched = with_github_created(gh, recs, a.superci_group)
+        records, dispatched, unmatched = with_github_created(gh, recs, a.superci_group, rename)
         record_legs = records
         jobs += [(j, {"head_branch": j["head_branch"], "head_sha": ""}) for j in records]
     jobs_all = [j for j, r in jobs]
@@ -2195,8 +2299,9 @@ def cmd_job(a):
         wall_from = "the listener's job.record wall_ms"
         if not events:
             try:
-                window_recs = [e for e in job_records(a.profile, since, now + 600) if record_workflow(e) == a.workflow and fnmatch.fnmatch(record_branch(e), a.branch_glob)
-                               and want(e.get("name") or "") and e.get("run") in window_ids]
+                window_recs = [e for e in job_records(a.profile, since, now + 600) if fnmatch.fnmatch(record_branch(e), a.branch_glob) and e.get("run") in window_ids]
+                window_recs = record_legs_of(window_recs, legs, a.bare_name, every, leg_of, left_out) if several else [
+                    e for e in window_recs if record_workflow(e) in matchers and want(record_workflow(e), e.get("name") or "")]
             except Exception as e:  # a read of the records that fails leaves GitHub's wall, said aloud: the check still runs
                 window_recs, wall_from = [], f"GitHub's started to completed (the listener's records were not read: {type(e).__name__}), which includes a dispatched job's wait for a machine"
             else:
@@ -2229,7 +2334,7 @@ def cmd_job(a):
         ev = T.gather(a.profile, finished, before=3 * 3600, legacy=a.legacy)
         unexplained = [t.unexplained for t in (T.build(j, ev) for j in finished) if t.wall is not None]
     read_from = f"jobs read from {len(runs)} runs of the split window" if split is not None else f"jobs read from {len(s_runs)} superci-window and {len(b_runs)} baseline runs"
-    print(f"gate job {a.job}  workflow {a.workflow}  ({len(listed)} runs listed, {read_from}, {gh.calls} GitHub calls)")
+    print(f"gate job {a.job}  workflow {', '.join(workflows)}  ({len(listed)} runs listed, {read_from}, {gh.calls} GitHub calls)")
     if split is not None:
         print(f"  split @{split}: one window of runs, each in the half of the fleet its legs ran on, a run on both set aside; no earlier baseline (--baseline-hours is unused)")
         print(f"  split @{split}: wall is compared per shard (a leg's name without its fleet label), superci's from {wall_from}")
@@ -2237,7 +2342,7 @@ def cmd_job(a):
     reads = (f"GitHub read for every run of the window, to place its legs" if split is not None else "no GitHub call") if not dispatched else f"GitHub read for the created_at of {dispatched} dispatched jobs"
     print(f"  superci: " + (f"{len(S_jobs)} jobs from the listener's job records ({reads}), on branches {a.branch_glob}" if events
                             else f"runner group {a.superci_group}, runs read whole from branches {a.branch_glob}") + f", created {T.iso(since)} to {T.iso(now)}")
-    print(f"  blacksmith: " + ("the same window, " if split is not None else "") + f"created {T.iso(b_lo)} to {T.iso(b_hi)}; ceiling " + (f"{ceiling:g} s ({LIMITS_PATH})" if ceiling is not None else f"none (no {a.workflow} / {a.job} row)"))
+    print(f"  blacksmith: " + ("the same window, " if split is not None else "") + f"created {T.iso(b_lo)} to {T.iso(b_hi)}; ceiling " + (f"{ceiling:g} s ({LIMITS_PATH})" if ceiling is not None else f"none (no {' or '.join(workflows)} / {a.job} row)"))
     for line in floor_lines:
         print(f"  {line}")
     if tests is None:
@@ -2245,6 +2350,9 @@ def cmd_job(a):
     else:
         print(f"  failing tests: {source.what}, {tests.logs} log read{'' if tests.logs == 1 else 's'} from GitHub this check (the rest cached); a superci failure counts when a failing test is in no failed "
               f"Blacksmith main job of {'the window' + chr(39) + 's Blacksmith half' if split is not None else 'the baseline window'} ({tests.main_runs} main run{'' if tests.main_runs == 1 else 's'} ended red, {tests.main_failed} failed job{'' if tests.main_failed == 1 else 's'} read, {len(tests.red)} test{'' if len(tests.red) == 1 else 's'} red there)")
+    if several and events:
+        print(f"  job records of a key in {len(workflows)} workflows: the caller of each is its run's workflow (not the record's workflow_ref); left out: "
+              f"{left_out['unlisted']} named like a leg whose run the listing lacks, {left_out['ambiguous']} whose caller job (several in one workflow) their bare name does not tell")
     print(f"  rerun attempts: {sum(1 for j in S_jobs + B_jobs if (j.get('run_attempt') or 1) > 1)} counted for failures and wall time, not for queue wait (a rerun keeps its first attempt's created_at, so its queue wait is not real)")
     cancelled = cancelled_by_fleet(S_jobs + B_jobs if split is not None else
                                    [j for j in jobs_all if (fleet_or_label(j) == "superci" and since <= T.ts(j["created_at"]) <= now) or (fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi)])
@@ -2271,7 +2379,8 @@ def cmd_job(a):
     paging = sorted(n for n, st in alarms.items() if st == "ALARM" and n not in rollback_alarms(alarms, sets))
     print(f"\njudged on: {judged_on(alarms, sets)}")
     broken = [f"{r.name}: {r.value}" + (f" (run {', '.join(map(str, sorted(faults)[:5]))})" if r.name == ROUTING_ROW else "") for r in rows if r.name in SPLIT_ROWS and r.status == FAIL] if split is not None else []
-    print(canary_line(a.job, split, reasons, paging, broken, rows))
+    line = canary_line(a.job, split, reasons, paging, broken, [r for r in rows if not (several and r.name == RAMP_ROW)])
+    print(line + ("   [ramp: no, a key judged over several workflows is judged only as a split]" if several else ""))
     return ROLLBACK if reasons else KEEP
 
 
@@ -2378,6 +2487,10 @@ def build_parser():
     j.add_argument("job")
     j.add_argument("--workflow", default="lint-test-backend.yml")
     j.add_argument("--job-name", help="the GitHub name of the job's legs, `*` matching anything (keymap.py's `name`; default: JOB)")
+    j.add_argument("--bare-name", help="with --also-leg: the job's name in its own workflow (a pattern, keymap.py's `bare`): a listener record of a job in a reusable workflow "
+                   "may carry it without the caller job's prefix, which the run it belongs to gives")
+    j.add_argument("--also-leg", action="append", metavar="WORKFLOW=PATTERN", help="more legs of the job, in the runs of another workflow (keymap.py's `legs`: a reusable workflow's callers "
+                   "and its own runs): their runs are listed too, and a job there named PATTERN is a leg; repeatable")
     j.add_argument("--share-tick", type=float, default=0, help="the start (epoch) of the canary tick this check is one of: the workflow's runs come from one listing a tick (listed_runs), "
                    "a run is judged once it has ended, and ci-limits.tsv is read once an hour, so the tick's checks share their reads through --cache")
     j.add_argument("--min-remaining", type=int, default=0, help="make no GitHub read once fewer core reads than this remain (ReadBudget); exit 2")

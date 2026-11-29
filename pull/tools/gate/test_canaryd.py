@@ -1173,17 +1173,34 @@ class OwnWorkflow(Listener):
         self.assertIn(f"--share-tick {int(D.epoch(tick))}", ac, "the checks of one tick share their GitHub reads")
 
     def test_a_key_the_map_does_not_resolve_is_not_judged_and_says_why(self):
-        self.route('["acid-ci@50","no-such-job@50"]')
+        self.route('["aurarn-patch-preview/result@50","no-such-job@50"]')
         self.canaryd("observe")
         self.canaryd("tick")
         self.assertEqual(self.gate_calls(), [], "neither key is checked against a workflow that is not its own")
         k = self.state()["keys"]
-        self.assertEqual((k["acid-ci"]["last"]["outcome"], k["acid-ci"]["nocheck"]), ("nocheck", 1))
-        self.assertIn("acid-ci.yml runs on its own (pull_request) and when 1 jobs call it", k["acid-ci"]["last"]["text"])
+        self.assertEqual((k["aurarn-patch-preview/result"]["last"]["outcome"], k["aurarn-patch-preview/result"]["nocheck"]), ("nocheck", 1))
+        self.assertIn("aurarn-patch-preview.yml:result is named by an expression alone", k["aurarn-patch-preview/result"]["last"]["text"])
         self.assertIn("no-such-job is not in keys.json", k["no-such-job"]["last"]["text"])
-        self.assertEqual({d["Dimensions"][0]["Value"]: d["Value"] for d in self.metrics("CanaryNoCheckTicks")}, {"acid-ci": 1, "no-such-job": 1},
+        self.assertEqual({d["Dimensions"][0]["Value"]: d["Value"] for d in self.metrics("CanaryNoCheckTicks")}, {"aurarn-patch-preview/result": 1, "no-such-job": 1},
                          "a key never judged pages as any key with no check does")
         self.assertNotIn("promote", self.state(), "and nothing promotes it")
+
+    def test_a_key_whose_legs_are_in_several_workflows_is_judged_over_all_of_them(self):
+        legs = [{"workflow": "own.yml", "name": "gate"}, {"workflow": "a.yml", "name": "x / gate"}, {"workflow": "b.yml", "name": "y (all) / gate"}]
+        self.write(os.path.join(self.root, "gate", "keys.json"), json.dumps({"megpt": "abc", "keys": {"two-callers": {
+            "workflow": "own.yml", "job": "gate", "name": "gate", "sizes": [4], "legs": legs, "bare": "gate", "via": "lib.yml, on its own (workflow_dispatch) and called by a.yml:x, b.yml:y"}}}))
+        self.route('["two-callers@50"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), ARGS)
+        self.canaryd("tick")
+        (call,) = self.calls()
+        self.assertIn("job gate --workflow own.yml --job-name gate", call)
+        self.assertIn("--also-leg a.yml=x / gate", call, call)
+        self.assertIn("--also-leg b.yml=y (all) / gate", call, call)
+        self.assertEqual(call.count("--also-leg"), 2, call)
+        self.assertIn("--bare-name gate", call, "the job's name in its own workflow, which a record of it in a caller's run carries")
+        said = self.canaryd("status").stdout
+        self.assertIn("judged as job gate over 3 workflows", said)
 
     def test_the_checks_of_a_tick_go_workflow_by_workflow(self):
         self.route('["unit-tests@50","aura-code-ci/gates@50","mind-snapshot@50","docker@50"]')
@@ -1407,6 +1424,40 @@ class KeyMap(unittest.TestCase):
         self.assertEqual((keys["pages"]["name"], keys["pages"]["sizes"]), ("page *", [8]))
         self.assertEqual((keys["compile"]["workflow"], keys["compile"]["name"]), ("ci.yml", "build / compile"), "a reusable workflow's job runs in its caller's runs")
         self.assertIn("named by an expression alone", keys["echo"]["unresolved"])
+
+    MANY = {
+        "ci.yml": "on:\n  pull_request:\njobs:\n  call:\n    name: build\n    uses: ./.github/workflows/lib.yml\n  paged:\n    name: page ${{ matrix.page }}\n    uses: ./.github/workflows/queue.yml\n",
+        "nightly.yml": "on:\n  schedule:\njobs:\n  call:\n    uses: ./.github/workflows/lib.yml\n  again:\n    name: Again\n    uses: ./.github/workflows/queue.yml\n",
+        "other.yml": "on:\n  push:\njobs:\n  nested:\n    uses: ./.github/workflows/mid.yml\n  also:\n    uses: ./.github/workflows/mid.yml\n",
+        "lib.yml": "on:\n  workflow_call:\n  workflow_dispatch:\njobs:\n  compile:\n    name: compile ${{ matrix.n }}\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"compile\"')) && 'superci-4cpu' || 'b' }}\n",
+        "queue.yml": "on:\n  workflow_call:\njobs:\n  queue:\n    name: Queue\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"queue\"')) && 'superci-2cpu' || 'b' }}\n",
+        "mid.yml": "on:\n  workflow_call:\njobs:\n  inner:\n    uses: ./.github/workflows/leaf.yml\n",
+        "leaf.yml": "on:\n  workflow_call:\njobs:\n  leaf:\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"leaf\"')) && 'superci-2cpu' || 'b' }}\n",
+    }
+
+    def build(self, workflows):
+        with tempfile.TemporaryDirectory() as d:
+            for f, text in workflows.items():
+                with open(os.path.join(d, f), "w") as fh:
+                    fh.write(text)
+            p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "keymap.py"), "build", d, "--sha", "abc"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["keys"]
+
+    def test_a_reusable_workflow_with_several_callers_or_runs_of_its_own_resolves_to_every_workflow_its_legs_are_in(self):
+        keys = self.build(self.MANY)
+        compile_ = keys["compile"]
+        self.assertEqual(compile_.get("legs"), [{"workflow": "lib.yml", "name": "compile *"}, {"workflow": "ci.yml", "name": "build / compile *"},
+                                                {"workflow": "nightly.yml", "name": "call / compile *"}],
+                         "its own runs (it has workflow_dispatch) by its bare name, each caller's by `<caller job name> / <its name>`")
+        self.assertEqual((compile_["workflow"], compile_["name"], compile_["job"], compile_["sizes"]), ("lib.yml", "compile *", "compile", [4]), "the first of its legs, as the one-workflow shape reads it")
+        self.assertEqual(compile_.get("bare"), "compile *")
+        self.assertEqual(keys["queue"].get("legs"), [{"workflow": "ci.yml", "name": "page * / Queue"}, {"workflow": "nightly.yml", "name": "Again / Queue"}],
+                         "a reusable workflow only its callers run, with several of them, is judged over each caller's runs")
+
+    def test_a_key_in_a_run_nested_two_deep_stays_unresolved_and_says_why(self):
+        keys = self.build(self.MANY)
+        self.assertIn("nested two deep", keys["leaf"].get("unresolved", ""))
 
 
 if __name__ == "__main__":

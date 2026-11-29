@@ -8,9 +8,12 @@ GitHub name is the job's: its `name:` (an expression in it matches anything, so 
 with GitHub's ` (<matrix values>)` after either when the name names no matrix value.
 
 A job of a reusable workflow (one GitHub starts only through `workflow_call`) runs inside its caller's run, named
-`<caller's name> / <its name>`, so its key resolves to the one workflow that calls it. A key no switched `runs-on:` names, one in two
-workflows, or one whose reusable workflow has no caller or several (its legs would be in more than one workflow's runs) is
-unresolved, with why: the canary does not judge or promote it and says so.
+`<caller's name> / <its name>`, so its key resolves to the workflow that calls it. A reusable workflow with several callers, or one that
+also has triggers of its own, has its legs in several workflows' runs: its key resolves to all of them, a `legs` list of
+{workflow, name}: `<caller job's name> / <its name>` in each caller's run (a workflow with two caller jobs has two), the bare name in the
+workflow's own run; `bare` is that bare name, which a listener record of the job may carry in a caller's run. The target's `workflow` and `name` are the first of them. A key no switched `runs-on:` names, one in two workflows, or
+one whose callers are themselves reusable (their runs hold no legs) is unresolved, with why: the canary does not judge or promote it
+and says so.
 
   keymap.py build <megpt-mono>/.github/workflows --sha <commit> > pull/tools/gate/keys.json   # after megpt-mono adds or renames a switched job
   keymap.py show KEY                                                                         # what the canary reads for KEY
@@ -135,17 +138,24 @@ def build(workflows):
             out[key] = {"unresolved": f"{f}:{jid}'s name `{name}` also matches job {other}: its legs cannot be told apart"}
             continue
         entry = {"workflow": f, "job": jid, "name": name, "sizes": j["sizes"]}
-        if triggers and triggers <= {"workflow_call"}:
-            calls = callers.get(f, [])
-            if len(calls) != 1:
-                out[key] = {"unresolved": f"{f} runs only when another workflow calls it, and " + ("none does" if not calls else
-                            f"{len(calls)} jobs do ({', '.join(sorted(c + ':' + cj for c, cj, _ in calls))}): its legs are in more than one workflow's runs")}
+        calls = sorted(callers.get(f, []))
+        own = triggers - {"workflow_call"}
+        if "workflow_call" in triggers and calls:
+            nested = sorted({cf for cf, _, _ in calls if parsed[cf][0] and parsed[cf][0] <= {"workflow_call"}})
+            if nested:  # a caller that only another workflow starts has no runs of its own: the legs are in a run nested two deep
+                out[key] = {"unresolved": f"{f} is called by {', '.join(nested)}, which runs only when another workflow calls it: its legs are in a run nested two deep"}
                 continue
-            cf, cj, cname = calls[0]
-            entry = {"workflow": cf, "job": jid, "name": f"{_pattern(cname)} / {name}", "sizes": j["sizes"], "via": f"{f}, called by {cf}:{cj}"}
-        elif "workflow_call" in triggers and callers.get(f):
-            out[key] = {"unresolved": f"{f} runs on its own ({', '.join(sorted(triggers - {'workflow_call'}))}) and when {len(callers[f])} jobs call it: "
-                                      "its legs are in more than one workflow's runs"}
+            if not own and len(calls) == 1:
+                cf, cj, cname = calls[0]
+                entry = {"workflow": cf, "job": jid, "name": f"{_pattern(cname)} / {name}", "sizes": j["sizes"], "via": f"{f}, called by {cf}:{cj}"}
+            else:
+                # several callers, or callers and runs of its own: the legs are in the runs of each caller (one name for each caller job), and of the
+                # workflow itself when it has triggers of its own
+                lg = ([{"workflow": f, "name": name}] if own else []) + [{"workflow": cf, "name": f"{_pattern(cname)} / {name}"} for cf, _, cname in calls]
+                entry = {"workflow": lg[0]["workflow"], "job": jid, "name": lg[0]["name"], "sizes": j["sizes"], "legs": lg,
+                         "bare": name, "via": f + (f", on its own ({', '.join(sorted(own))}) and" if own else "") + f" called by {', '.join(cf + ':' + cj for cf, cj, _ in calls)}"}
+        elif triggers and triggers <= {"workflow_call"}:
+            out[key] = {"unresolved": f"{f} runs only when another workflow calls it, and none does"}
             continue
         out[key] = entry
     return out
@@ -161,7 +171,8 @@ def load(file=None):
 
 
 def resolve(key, keymap=None):
-    """(target, None) for a key the map resolves, else (None, why). A target is {"workflow", "job", "name", "sizes"}."""
+    """(target, None) for a key the map resolves, else (None, why). A target is {"workflow", "job", "name", "sizes"} and, when the
+    job's legs are in several workflows' runs, "legs": [{"workflow", "name"}, ...] (legs() and workflows() read either shape)."""
     keymap = load() if keymap is None else keymap
     key = key.split("@")[0]
     got = keymap.get("keys", {}).get(key)
@@ -171,6 +182,23 @@ def resolve(key, keymap=None):
     if "unresolved" in got:
         return None, f"{key}: {got['unresolved']} ({at})"
     return got, None
+
+
+def legs(target):
+    """[(workflow, leg name pattern)] of a resolved target: its `legs` when its job's legs are in several workflows' runs, else its one workflow and name."""
+    return [(l["workflow"], l["name"]) for l in target["legs"]] if target.get("legs") else [(target["workflow"], target["name"])]
+
+
+def gate_args(target):
+    """gate.py job's arguments that name a target's legs: --workflow and --job-name of its first, and an --also-leg WORKFLOW=PATTERN for each other."""
+    ls = legs(target)
+    return (["--workflow", ls[0][0], "--job-name", ls[0][1]] + [x for wf, name in ls[1:] for x in ("--also-leg", f"{wf}={name}")]
+            + (["--bare-name", target["bare"]] if len(ls) > 1 and target.get("bare") else []))
+
+
+def workflows(target):
+    """The distinct workflows of a resolved target's legs, in order: the runs to list for it."""
+    return list(dict.fromkeys(wf for wf, _ in legs(target)))
 
 
 def main(argv=None):
