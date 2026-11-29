@@ -1065,16 +1065,15 @@ func (d *Dispatcher) hand(st *DispatchSet, s *session, m *dmachine, mw *wire) {
 		st.abandon(s, m)
 		return
 	}
-	// The job goes live before a reclaim found at the handed point loses it, so the shim has its live frame before the
-	// loss ends its wire (the other order raced the loss's closeAll against goLive's send).
-	reclaimed := st.handed(s, time.Now())
-	if !reclaimed {
+	// The job goes live before a reclaim loses it, so the shim has its live frame before the loss ends its wire. A
+	// reclaim from here to goLive stops the job's bytes and leaves its loss to this hand-off (loseReclaimed).
+	if !st.handed(s, time.Now()) {
 		s.attachMachine(mw)
 	}
 	if s.goLive() {
 		st.finish(s, exitRelayed)
 	}
-	if reclaimed {
+	if st.isReclaimed(m) {
 		st.loseReclaimed(s)
 	}
 	slog.Info("dispatch handed", "set", st.spec.Name, "job", s.id, "machine", m.ID, "agent", s.agent, "run", s.head.Run, "name", s.head.Name)

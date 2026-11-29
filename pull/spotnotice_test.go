@@ -137,6 +137,56 @@ func TestAHandedJobWhoseMachinePostsItsSpotNoticeIsLostAtOnceAndReRunOnce(t *tes
 	}
 }
 
+// A notice that comes past the handed point but before the job goes live, while its hand-off still waits to send the
+// job's bytes, loses the job as a later one would: the shim gets exit code 1, not a connection ended with its 1 held,
+// and the machine gets none of the job's bytes.
+func TestASpotNoticeBeforeAHandedJobGoesLiveGivesItsShimExitCodeOne(t *testing.T) {
+	store := &fakeS3{objects: map[string]string{}}
+	hooked := &hookedClaims{Claims: &Claims{store: store, bucket: "claims"}}
+	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1"))
+	p.d.claims = hooked
+	h, _ := noticeServer(p, trusting{})
+	// Once the job's claim lands the hand-off is past the handed point; holding the job's machine writes keeps it
+	// there, short of sending the job's bytes and of going live.
+	sending := make(chan *session, 1)
+	hooked.after = func(name string) {
+		if name == jobFence(jobA) {
+			s := sessionOn(p.st, "i-0m1")
+			s.wm.Lock()
+			sending <- s
+		}
+	}
+	m1 := p.machine(t, "i-0m1")
+	waitUntil(t, "the machine waits", func() bool { return phaseOf(p.st, "i-0m1") == mWaiting })
+	sh := p.shim(t)
+	sh.sendJob(jobMessage(jobA, 7, "unit"))
+	m1.job()
+	sh.paired()
+	s := <-sending
+	phase := func() sessionPhase { p.st.mu.Lock(); defer p.st.mu.Unlock(); return s.phase }
+	waitUntil(t, "the job is handed", func() bool { return phase() == running })
+	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
+		t.Fatalf("notice: %d, want 204", code)
+	}
+	// A loss the notice made on the spot has ended the shim's wire before the hand-off goes on.
+	waitUntil(t, "the notice is taken in", func() bool { return phase() != over || s.shimWire().draining.Load() })
+	s.wm.Unlock()
+	if code := exitCode(sh.expect(frameExit)); code != 1 {
+		t.Fatalf("the shim's exit %d, want 1", code)
+	}
+	noPipeAfter(t, m1, "the noticed machine")
+	// The hand-off reports the loss just after the shim's 1 goes out.
+	var lost []JobRef
+	waitUntil(t, "the job is lost", func() bool {
+		_, l := p.st.Reconcile(time.Now(), bounds)
+		lost = append(lost, l...)
+		return len(lost) > 0
+	})
+	if _, later := p.st.Reconcile(time.Now(), bounds); len(lost) != 1 || len(later) != 0 || len(reRuns(t, lost)) != 1 {
+		t.Fatalf("lost %+v then %+v: want the job, re-run once", lost, later)
+	}
+}
+
 // A job a restarted dispatcher adopted is its machine's before the machine rejoins it: the machine's notice loses it
 // at once, and the machine, which cannot rejoin after, ends.
 func TestAnAdoptedJobWhoseMachinePostsItsSpotNoticeBeforeRejoiningIsLostAtOnce(t *testing.T) {
