@@ -139,6 +139,8 @@ def save(state):
 
 
 def aws(*args, stdin=None):
+    # An `s3 cp` here passes --only-show-errors, never --quiet: --quiet silences the CLI's errors too, and the callers read them
+    # (absent() tells S3's 404 from a refusal by that text; with --quiet a first install's missing copy read as a refusal for ever).
     return subprocess.run(["aws", "--profile", PROFILE, *args], input=stdin, capture_output=True, text=True, timeout=60)
 
 
@@ -157,7 +159,7 @@ def restore():
     listener never starts from nothing and then writes that nothing over the copy."""
     state = empty()
     if STATE_S3:
-        p = aws("s3", "cp", "--quiet", STATE_S3, "-")
+        p = aws("s3", "cp", "--only-show-errors", STATE_S3, "-")
         if p.returncode == 0 and p.stdout.strip():
             state = json.loads(p.stdout)
             state["restored"] = {"at": iso(now()), "from": STATE_S3}
@@ -180,7 +182,7 @@ def transaction():
         state["outbox"] = rollbacks + [d for d in state["outbox"] if d not in rollbacks][-OUTBOX:]
         save(state)
         if STATE_S3:
-            p = aws("s3", "cp", "--quiet", path("state.json"), STATE_S3)
+            p = aws("s3", "cp", "--only-show-errors", path("state.json"), STATE_S3)
             if p.returncode:
                 print(f"state not copied to {STATE_S3}: {p.stderr.strip()[:200]}", file=sys.stderr)
 
@@ -681,7 +683,7 @@ def run(a):
         return since(a.key, a.when)
     if a.s3:
         url = STATE_S3 or "s3://superci-pull-243891825325/canary-state/state.json"
-        q = aws("s3", "cp", "--quiet", url, "-")
+        q = aws("s3", "cp", "--only-show-errors", url, "-")
         if q.returncode:
             print(f"cannot read {url}: {q.stderr.strip()[:300]}", file=sys.stderr)
             return 1

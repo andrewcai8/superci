@@ -58,10 +58,17 @@ AWS = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$AWSLOG"
 case "$*" in
   *get-caller-identity*) echo "${STS_ACCOUNT:-243891825325}" ;;
-  *"s3 cp --quiet s3://"*" -") f="$S3/${6#s3://}"
-    [ -e "$FAIL_S3_READ" ] && { echo "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied" >&2; exit 1; }
-    [ -e "$f" ] || { echo "fatal error: An error occurred (404) when calling the HeadObject operation: Key does not exist" >&2; exit 1; }; cat "$f" ;;
-  *"s3 cp --quiet "*" s3://"*) f="$S3/${7#s3://}"; mkdir -p "$(dirname "$f")"; cp "$6" "$f" ;;
+  *"s3 cp "*) shift 4; mode=$1; src=$2; dst=$3
+    # As the real CLI (measured on the listener, Nov 29): --quiet prints no error at all, --only-show-errors prints only errors.
+    err() { [ "$mode" = --quiet ] || echo "$1" >&2; exit 1; }
+    case "$src $dst" in
+      "s3://"*" -") f="$S3/${src#s3://}"
+        [ -e "$FAIL_S3_READ" ] && err "download failed: $src to - An error occurred (AccessDenied) when calling the GetObject operation: Access Denied"
+        [ -e "$f" ] || err "download failed: $src to - An error occurred (404) when calling the HeadObject operation: Not Found"; cat "$f" ;;
+      *" s3://"*) f="$S3/${dst#s3://}"
+        [ -e "$FAIL_S3_WRITE" ] && err "upload failed: $src to $dst An error occurred (AccessDenied) when calling the PutObject operation: Access Denied"
+        mkdir -p "$(dirname "$f")"; cp "$src" "$f" ;;
+    esac ;;
   *put-metric-data*) [ -e "$FAIL_METRICS" ] && { echo "throttled" >&2; exit 1; }
     case "$*" in *'"MetricName": "Bad"'*) echo "An error occurred (InvalidParameterValue) when calling the PutMetricData operation: The value x for parameter MetricData.member.1.Value is invalid." >&2; exit 254 ;; esac
     while [ $# -gt 0 ]; do [ "$1" = --metric-data ] && printf '%s\n' "$2" >> "$METRICS"; shift; done ;;
@@ -93,7 +100,7 @@ class Listener(unittest.TestCase):
         self.env.update(PATH=self.bin + os.pathsep + os.environ["PATH"], SUPERCI_TEST="1", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_SCOPED,
                         GHLOG=f"{t}/gh.log", AWSLOG=f"{t}/aws.log", METRICS=f"{t}/metrics", FAIL_METRICS=f"{t}/fail-metrics", S3=f"{t}/s3",
                         JOBS=f"{t}/jobs.json", CANARY_STATE=f"{t}/state", CANARY_STATE_S3="s3://bucket/canary-state/state.json",
-                        EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0")
+                        EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_S3_WRITE=f"{t}/fail-s3-write", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0")
         open(self.env["GHLOG"], "w").close()
 
     def write(self, path, body, mode=0o644):
@@ -473,6 +480,25 @@ class Settle(Listener):
         self.canaryd("tick")
         self.assertEqual(self.gate_calls(), ["test-go", "test-go"], "the next tick checks it, not EVERY later")
         self.assertEqual(self.state()["keys"]["test-go"]["last"]["outcome"], "keep")
+
+    def test_a_first_install_with_no_state_and_no_copy_in_s3_starts_empty_and_writes_the_first_copy(self):
+        # Nov 29, the first release of the canary: no state.json on the host and none in S3. S3's 404 is the one answer that
+        # starts the state empty; read through --quiet it came back with no text, every run stopped as unready, and nothing
+        # ever wrote the first state.
+        copy = os.path.join(self.env["S3"], "bucket", "canary-state", "state.json")
+        self.assertFalse(os.path.exists(copy))
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("could not be read", p.stderr)
+        self.assertIsNone(self.state()["restored"], "a first install restores nothing")
+        self.assertTrue(os.path.exists(copy), "and its state is copied to S3")
+
+    def test_a_refused_copy_to_s3_says_why(self):
+        self.write(self.env["FAIL_S3_WRITE"], "")
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("state not copied to s3://bucket/canary-state/state.json: upload failed:", p.stderr)
+        self.assertIn("(AccessDenied)", p.stderr)
 
     def test_a_host_with_no_state_that_cannot_read_its_copy_in_s3_changes_nothing_and_restores_later(self):
         self.route('["test-go"]')
