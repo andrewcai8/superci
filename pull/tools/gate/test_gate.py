@@ -34,6 +34,22 @@ def stub(name, body):
     return path
 
 
+# aws and gh are stubs ahead of any on the machine's PATH for the whole file, so no test reaches a real CLI and the keys behind it. aws answers the
+# superci account's identity check (timeline.require_ci_runners, which every T.aws call runs first) and, as an account that has none, the reads the
+# gate makes of CloudWatch and the claims bucket (no datapoints, no alarm, no claim); any other call fails. gh refuses all. Without them these ran
+# against whoever's keys the host held, or none, and every test that reached an AWS read failed there. A test that wants data has its own T.aws.
+stub("aws", """case "$*" in
+  *get-caller-identity*) echo 243891825325 ;;
+  *get-metric-statistics*) echo '{"Datapoints": []}' ;;
+  *describe-alarm-history*) echo '{"AlarmHistoryItems": []}' ;;
+  *describe-alarms*) echo '{"MetricAlarms": []}' ;;
+  *list-objects-v2*) echo null ;;
+  *) echo "stub aws: no network in tests" >&2; exit 1 ;;
+esac
+""")
+stub("gh", 'echo "stub gh: no network in tests" >&2\nexit 1\n')
+os.environ["PATH"] = _STUBS + os.pathsep + os.environ.get("PATH", "")
+
 APP_TOKEN = "ghs_apptoken_for_the_tests"
 TOKEN_OK = stub("token_ok", f"printf '{{\"token\":\"{APP_TOKEN}\",\"expires\":\"2999-01-01T00:00:00Z\"}}\\n200\\n'\n")
 # A listener that answers by scope (the stub finds it in SUPERCI_TOKEN_SCOPE): a token of its own for each, or, for a scope named in
