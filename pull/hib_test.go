@@ -555,7 +555,7 @@ func TestAHibernatedPoolMachineSleepsUntilAHandOffResumesItIntoTheIdleQueue(t *t
 		t.Fatalf("a /work from a machine put to hibernate got %d, want 503 so its agent asks again", again.code)
 	}
 	pw := newPower(10, 10)
-	st.parkAll(context.Background(), powerFleet(pw), time.Now())
+	st.parkAll(context.Background(), powerFleet(pw), time.Now().Add(hibSoon)) // EC2 hibernates no machine just launched
 	if pw.stopped["i-0b1"] != 1 || !slices.Equal(pw.hibernate, []bool{true}) {
 		t.Fatalf("stopped %v hibernate %v, want i-0b1 hibernated", pw.stopped, pw.hibernate)
 	}
@@ -635,11 +635,12 @@ func TestFailedHibernationsAndTheSpendStopsEndPoolMachines(t *testing.T) {
 	waitUntil(t, "both are put to hibernate", func() bool { return phaseOf(st, "i-0b1") == mHibernating && phaseOf(st, "i-0b2") == mHibernating })
 	pw := newPower(10, 10)
 	pw.refuse["i-0b1"] = "UnsupportedHibernationConfiguration"
-	st.parkAll(context.Background(), powerFleet(pw), now)
+	asked := now.Add(hibSoon) // EC2 hibernates no machine just launched
+	st.parkAll(context.Background(), powerFleet(pw), asked)
 	if phaseOf(st, "i-0b1") != mEnding || phaseOf(st, "i-0b2") != mHibernating {
 		t.Fatalf("i-0b1 %v i-0b2 %v, want the refused one ending and the other going to sleep", phaseOf(st, "i-0b1"), phaseOf(st, "i-0b2"))
 	}
-	st.Plan(now.Add(parkLate + time.Second))
+	st.Plan(asked.Add(parkLate + time.Second))
 	if phaseOf(st, "i-0b2") != mEnding {
 		t.Fatal("a machine EC2 did not hibernate within parkLate was kept")
 	}

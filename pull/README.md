@@ -571,10 +571,17 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   the root's grow to the image's hibinit step, which does it before or as `boot.sh` runs (two on-line resizes at once fail
   one, and a failed hibinit step makes no swap file).
 - **Sleep.** A pool machine that asks `/work` with no job waiting is never put in the idle queue: it is hibernated
-  (StopInstances `Hibernate=true`), and a `/work` from it meanwhile is answered 503. With a job waiting it takes it. EC2's
-  `not ready to hibernate yet` for a fresh machine is asked again after 15, 30 and then 60 s, until 6 minutes after the launch,
-  and only then ends the machine. Any other refusal ends it at once, and one EC2 took but has not listed stopped within 3
-  minutes of the call it took ends it too.
+  (StopInstances `Hibernate=true`), and a `/work` from it meanwhile is answered 503. With a job waiting it takes it. EC2
+  refuses a machine's hibernation in its first-launch window (`not ready to hibernate yet`, fitted at 90 s for 4cpu and 98 s
+  for 8cpu, Nov 28), and refuses a whole call while any one machine in it is in that window: on Nov 28 at 23:13Z us-east-1's
+  calls of 17 to 67 refills were refused whole for 2 minutes, and none slept until the youngest was ready. So a machine is
+  first asked 90 s after its launch (`hibSoon`), never with the ready ones before then. The ready ones go in calls of at
+  most 50, oldest first. A call refused as not ready is split at once: the machine EC2 names, and every machine launched
+  no earlier, wait, and the older ones are asked again in the same tick. A refusal that names no machine halves the call,
+  older half first. Each call splits at most 12 times a tick. A machine still not ready is asked again after 15, 30 and
+  then 60 s, until 6 minutes after its launch, and only then ended (only one EC2 named; a machine left out by its age, or
+  by a refusal that names none, is never ended for it). Any other refusal ends it at once, and counts toward the
+  breaker. A hibernation EC2 took but has not listed stopped within 3 minutes of the call ends the machine too.
 - **Resume.** Each launcher tick draws the oldest hibernated machines for the running pool's deficit before it launches
   cold (`Plan`): a resuming machine counts as supply. Starts are batched (50 a call) and a throttle is asked again with
   backoff, so none is dropped. The agent sees that it slept (`CLOCK_BOOTTIME` past `CLOCK_MONOTONIC`) and asks
