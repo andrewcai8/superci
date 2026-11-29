@@ -1,0 +1,13 @@
+# The Docker Hub images that are not Docker official images (so not on ECR Public), copied by digest into our ECR by
+# ecr-sync.sh: one line per image, <Docker Hub name> <tag> <digest>. The machine's mirror answers <name>:<tag> and
+# <name>@<digest> from dockerhub/<name> in its region; a tag or digest not listed here is pulled from Docker Hub as before.
+# On a version bump, change the line, run `pull/deploy/ecr-mirror.sh` (a new name needs its repository) and
+# `pull/deploy/ecr-sync.sh`, each first as a dry run, then with --apply.
+#
+# megpt's Dockerfiles and image-node-modules.sh (BUN_VERSION, and the digest pins of oven/bun:1.4.3 and -alpine)
+oven/bun 1.4.3 sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598
+oven/bun 1.4.3-alpine sha256:629e17411f1f129dbec3af78d5af9c9f2a937435c80349437206c6b0b7422373
+# mongoose's base (docker.io/chromedp/headless-shell:stable): a moving tag, so the copy is the digest it had on Nov 29
+chromedp/headless-shell stable sha256:5bb2432d550896f4cb4266c367c48d82e6e2ed61f71ced68687bb175d62ce312
+# the image setup-buildx-action's docker-container driver starts (moby/buildkit:buildx-stable-1), a moving tag too
+moby/buildkit buildx-stable-1 sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c

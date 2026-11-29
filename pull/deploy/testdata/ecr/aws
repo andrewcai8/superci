@@ -1,0 +1,122 @@
+#!/usr/bin/env -S python3 -I
+"""The aws CLI as ecr_mirror_test.sh and ecr_sync_test.sh need it: ECR's rules, templates, repositories and lifecycles per region, and
+the machine role's inline policies, kept in $FAKE_AWS/world.json; every call logged to $FAKE_AWS/calls.log. Errors are the CLI's
+(exit 254 and the exception's name on stderr). $FAKE_AWS/account is the account sts answers (ci-runners by default);
+$FAKE_AWS/lifecycle-drops makes put-lifecycle-policy answer success and keep nothing, as a write that did not take would.
+Stored lifecycle text gains "storageClass": "standard", as ECR may add its default."""
+import json, os, sys
+
+root = os.environ["FAKE_AWS"]
+args = sys.argv[1:]
+with open(os.path.join(root, "calls.log"), "a") as log:
+    log.write(" ".join(args) + "\n")
+
+
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+pos, skip = [], False
+for a in args:
+    if skip:
+        skip = False
+    elif a.startswith("--"):
+        skip = True
+    else:
+        pos.append(a)
+svc, cmd = pos[0], pos[1] if len(pos) > 1 else ""
+W = os.path.join(root, "world.json")
+world = json.load(open(W)) if os.path.isfile(W) else {}
+reg = world.setdefault(opt("--region", "us-east-1"), {})
+reg.setdefault("rules", []); reg.setdefault("templates", []); reg.setdefault("repos", {})
+iam = world.setdefault("iam", {"role": True, "policies": {}})
+
+
+def save():
+    json.dump(world, open(W, "w"), indent=1)
+
+
+def fail(exc, msg="the fake says so"):
+    sys.stderr.write(f"\naws: [ERROR]: An error occurred ({exc}) when calling the {cmd} operation: {msg}\n")
+    sys.exit(254)
+
+
+def out(v):
+    print(json.dumps(v))
+
+
+def stored(text):
+    p = json.loads(text)
+    for r in p.get("rules", []):
+        r.setdefault("selection", {})["storageClass"] = "standard"
+    return json.dumps(p)
+
+
+def repo(name):
+    if name not in reg["repos"]:
+        fail("RepositoryNotFoundException", f"The repository with name '{name}' does not exist")
+    return reg["repos"][name]
+
+
+if svc == "sts":
+    f = os.path.join(root, "account")
+    print(open(f).read().strip() if os.path.isfile(f) else "243891825325")
+elif svc == "ecr" and cmd == "describe-pull-through-cache-rules":
+    out({"pullThroughCacheRules": reg["rules"]})
+elif svc == "ecr" and cmd == "describe-repository-creation-templates":
+    out({"registryId": "243891825325", "repositoryCreationTemplates": reg["templates"]})
+elif svc == "ecr" and cmd == "describe-repositories":
+    names = [opt("--repository-names")] if opt("--repository-names") else sorted(reg["repos"])
+    out({"repositories": [{"repositoryName": n, "imageTagMutability": repo(n)["imageTagMutability"],
+                           "encryptionConfiguration": {"encryptionType": repo(n)["encryptionType"]}} for n in names]})
+elif svc == "ecr" and cmd == "get-lifecycle-policy":
+    r = repo(opt("--repository-name"))
+    if not r.get("lifecycle"):
+        fail("LifecyclePolicyNotFoundException", "Lifecycle policy does not exist for the repository")
+    out({"registryId": "243891825325", "repositoryName": opt("--repository-name"), "lifecyclePolicyText": r["lifecycle"]})
+elif svc == "ecr" and cmd in ("create-repository-creation-template", "update-repository-creation-template"):
+    p = opt("--prefix")
+    have = [t for t in reg["templates"] if t["prefix"] == p]
+    if cmd.startswith("create") and have:
+        fail("TemplateAlreadyExistsException")
+    if cmd.startswith("update") and not have:
+        fail("TemplateNotFoundException")
+    reg["templates"] = [t for t in reg["templates"] if t["prefix"] != p] + [{
+        "prefix": p, "description": opt("--description"), "appliedFor": [opt("--applied-for")], "imageTagMutability": opt("--image-tag-mutability"),
+        "encryptionConfiguration": {"encryptionType": opt("--encryption-configuration").split("=", 1)[1]}, "lifecyclePolicy": stored(opt("--lifecycle-policy"))}]
+    save()
+elif svc == "ecr" and cmd == "create-pull-through-cache-rule":
+    if any(r["ecrRepositoryPrefix"] == opt("--ecr-repository-prefix") for r in reg["rules"]):
+        fail("PullThroughCacheRuleAlreadyExistsException")
+    reg["rules"].append({"ecrRepositoryPrefix": opt("--ecr-repository-prefix"), "upstreamRegistryUrl": opt("--upstream-registry-url"), "registryId": "243891825325"})
+    save()
+elif svc == "ecr" and cmd == "create-repository":
+    n = opt("--repository-name")
+    if n in reg["repos"]:
+        fail("RepositoryAlreadyExistsException")
+    reg["repos"][n] = {"imageTagMutability": opt("--image-tag-mutability"), "encryptionType": opt("--encryption-configuration").split("=", 1)[1], "tags": opt("--tags")}
+    save()
+elif svc == "ecr" and cmd == "put-image-tag-mutability":
+    repo(opt("--repository-name"))["imageTagMutability"] = opt("--image-tag-mutability")
+    save()
+elif svc == "ecr" and cmd == "put-lifecycle-policy":
+    r = repo(opt("--repository-name"))
+    if not os.path.exists(os.path.join(root, "lifecycle-drops")):
+        r["lifecycle"] = stored(opt("--lifecycle-policy-text"))
+    save()
+elif svc == "ecr" and cmd == "get-login-password":
+    print("fake-ecr-password-" + opt("--region", "us-east-1") + "-not-to-be-printed")
+elif svc == "iam" and cmd == "get-role":
+    if not iam["role"]:
+        fail("NoSuchEntity", "The role with name superci-pull-cache-machine cannot be found.")
+    out({"Role": {"RoleName": opt("--role-name")}})
+elif svc == "iam" and cmd == "get-role-policy":
+    d = iam["policies"].get(opt("--policy-name")) if iam["role"] else None
+    if d is None:
+        fail("NoSuchEntity", "The role policy with name ecr-mirror cannot be found.")
+    out(d)
+elif svc == "iam" and cmd == "put-role-policy":
+    iam["policies"][opt("--policy-name")] = json.load(open(opt("--policy-document")[len("file://"):]))
+    save()
+else:
+    fail("NotModelled", "the fake does not model " + " ".join(args))

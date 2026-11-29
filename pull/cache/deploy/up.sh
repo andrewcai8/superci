@@ -115,6 +115,8 @@ logs() { echo "{ \"Sid\": \"Logs\", \"Effect\": \"Allow\", \"Action\": [\"logs:C
 # 404 to a role without ListBucket), call the broker, and write the marker of use of an entry they restore (a/, an
 # empty object per entry per day, read only by the janitor as a hint of what to evict last). A job's step can take
 # these, and what it could do with them is keep an entry alive or let one go first: no entry is ever written.
+# The role's ECR reads, for the machines' Docker Hub mirror, are a second inline policy, ecr-mirror (pull/deploy/ecr-machine-policy.json),
+# which only pull/deploy/ecr-mirror.sh writes, after its dry run: putting this policy, as every cache release does, leaves it as it is.
 cat > "$tmp/machine.json" <<JSON
 {
   "Version": "2012-10-17",
