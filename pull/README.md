@@ -574,6 +574,17 @@ is a resume, ready about 10 s later with its page cache and pin, instead of a co
   is sized by the image's root snapshot (read once from DescribeImages) less the root partition's start, and `disk()` leaves
   the root's grow to the image's hibinit step, which does it before or as `boot.sh` runs (two on-line resizes at once fail
   one, and a failed hibinit step makes no swap file).
+- **RunsOn's `ro_syn` rule.** The image masquerades port-443 connections to GitHub and AWS for a machine's first two minutes
+  (nft table `ip ro_syn`, chain `post`, flushed by `runs-on-syn-reroll-stop.timer` at 120 s of uptime) so a SYN lost early in
+  boot is retried on a new source port. A sleeper that parks before 120 s resumes with the rule on, and each resume's address
+  bounce (networkd deletes and re-adds the DHCP address, again 2 s later) makes the kernel destroy every masqueraded entry:
+  the connections opened in the first 2 s hang for 45 s (Nov 29 conntrack lab: 28 of 38 and 22 of 35 resumed machines
+  stalled). In dispatch mode `boot.sh`'s `rosyn` runs before the machine's first ask for work, only where the metadata
+  service says hibernation is configured and the table exists: it stops the timer and, in one `nft -f` transaction, replaces
+  the chain's rule with the same match and ct timeout and `snat to <the machine's address> fully-random`, which an address
+  bounce leaves alone (0 of 22 and 1 of 34 stalled; the one was a SYN loss, the stall cold machines have). On any error it
+  flushes the chain (RunsOn's own timer does that at 120 s) and logs why to the boot log; it never fails the boot. A machine
+  that cannot hibernate keeps the image's rule and timer. It ships in `boot.sh`, so with a release, not an image build.
 - **Sleep.** A pool machine that asks `/work` with no job waiting is never put in the idle queue: it is hibernated
   (StopInstances `Hibernate=true`), and a `/work` from it meanwhile is answered 503. With a job waiting it takes it. EC2
   refuses a machine's hibernation in its first-launch window (`not ready to hibernate yet`, fitted at 90 s for 4cpu and 98 s
