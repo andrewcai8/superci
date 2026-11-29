@@ -2595,10 +2595,11 @@ docker no-sudo ok
 docker buildx ok
 dockerinfo buildx 0.20.1
 docker build ok 3s
-docker pull ok redis:7 4s
+docker pull ok redis:7-alpine 4s
 docker network ok
+docker port ok 6379
 docker service-healthy ok 3s
 docker service-network ok
-docker service-published ok 127.0.0.1:32768
+docker service-published ok localhost:6379
 docker cleanup ok
 dockerinfo seconds 14

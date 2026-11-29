@@ -60,11 +60,12 @@ tool go 1.24
 #   no-sudo            it answers to the runner user alone (the docker group), who is not root
 #   buildx             `docker buildx version`
 #   build              `docker buildx build` of a two-line Dockerfile, no push
-#   pull               `docker pull redis:7`
+#   pull               `docker pull redis:7-alpine`, the image of megpt's `services: redis`
 #   network            `docker network create`
-#   service-healthy    `docker run -d --network <it> --health-cmd 'redis-cli ping'` becomes healthy within 45 s
+#   port               port 6379 is free to publish on every address (`-p 6379:6379`, as megpt's jobs publish it)
+#   service-healthy    `docker run -d --network <it> --health-cmd 'redis-cli ping' -p 6379:6379 redis:7-alpine` becomes healthy within 45 s
 #   service-network    `redis-cli -h redis ping` answers from a second container on that network
-#   service-published  a PING from the host to the service's published port answers
+#   service-published  a PING from the host to localhost:6379, where the jobs reach the service, answers
 #   cleanup            the containers, the network and the image the checks made are gone, and nothing of theirs runs
 # Not held yet: the values the probe records as `dockerinfo` (version, storage-driver, cgroup-driver, cgroup-version, buildx),
 # which are to be compared with a Blacksmith job's once a megpt smoke workflow has printed them there (`tool docker 28` holds the
@@ -75,6 +76,7 @@ docker buildx ok
 docker build ok
 docker pull ok
 docker network ok
+docker port ok
 docker service-healthy ok
 docker service-network ok
 docker service-published ok

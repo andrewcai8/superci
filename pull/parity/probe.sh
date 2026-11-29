@@ -11,13 +11,14 @@
 #   pkg <package> <version>          each installed Debian package
 #   tool <name> <version> <path>     the key tools, `-` where one is missing
 #   docker <check> ok [detail]       a check of docker as megpt's jobs use it, run as this user with no sudo (below):
-#   docker <check> FAIL <why>        info, no-sudo, buildx, build, pull, network, service-healthy, service-network,
+#   docker <check> FAIL <why>        info, no-sudo, buildx, build, pull, network, port, service-healthy, service-network,
 #                                    service-published, cleanup; compare.py fails a check the manifest holds that is not ok
 #   dockerinfo <key> <value>         what the docker checks recorded (version, storage-driver, cgroup-driver, cgroup-version,
 #                                    buildx, seconds), evidence for a later comparison: compare.py does not hold them
 #
 # It prints no value of any variable and reads nothing a job could not. The docker checks pull one small image (REDIS_IMAGE),
-# start a container and a network and remove them: they are bounded as a whole (DOCKER_BUDGET) and leave nothing behind.
+# start a container and a network and remove them: they are bounded as a whole (DOCKER_BUDGET, and the cleanup's own cap after
+# it) and leave nothing behind.
 set -u
 LC_ALL=C
 export LC_ALL
@@ -71,9 +72,14 @@ tool sudo --version
 # Docker, as the jobs that use it do (megpt: seven `services: redis` jobs, one `container:` job, scripts that `docker run`,
 # buildx builds): as this user in the docker group, with no sudo and no --privileged, nothing here uses either. Each check
 # prints a `docker <check> ok|FAIL` line; a check whose step before it failed prints FAIL "not run", so each line is there.
-# The whole section is held to DOCKER_BUDGET seconds (a step is cut at what is left of it), the cleanup apart.
-# The bounds are the probe's own; a test shortens them (PARITY_DOCKER_BUDGET, PARITY_DOCKER_HEALTH_WAIT).
-REDIS_IMAGE=redis:7
+# The service is the one megpt's `services: redis` jobs start: redis:7-alpine, port 6379 published on every address, reached at
+# localhost:6379. The checks are held to DOCKER_BUDGET seconds (a step is cut at what is left of it) and the cleanup after them to
+# its own D_CLEAN_CAP, so the section takes at most the two and a few seconds of kill grace, whatever docker does.
+# The bounds and the port are the probe's own; a test shortens them (PARITY_DOCKER_BUDGET, PARITY_DOCKER_CLEAN_CAP,
+# PARITY_DOCKER_HEALTH_WAIT) and moves the port (PARITY_DOCKER_PORT, as a host may run a redis on 6379).
+REDIS_IMAGE=redis:7-alpine
+D_PORT=${PARITY_DOCKER_PORT:-6379}
+D_CLEAN_CAP=${PARITY_DOCKER_CLEAN_CAP:-45}
 DOCKER_BUDGET=${PARITY_DOCKER_BUDGET:-240}
 D_HEALTH_WAIT=${PARITY_DOCKER_HEALTH_WAIT:-45}
 D_TAG=superci-parity-$$
@@ -94,28 +100,43 @@ d_bound() {
 # d_why <rc> <output>: why a step failed, for the line.
 d_why() {
   case $1 in
-    98) echo "the docker checks' ${DOCKER_BUDGET} s budget was spent" ;;
+    98) echo "the docker checks' ${DOCKER_BUDGET} s budget (or the cleanup's ${D_CLEAN_CAP} s) was spent" ;;
     124 | 137) echo "timed out: ${2:-no output}" ;;
     *) echo "${2:-exit $1, no output}" ;;
   esac
 }
-# d_clean: removes what the checks made and says whether anything of theirs is left.
+# c_bound <seconds> <command...>: d_bound against the cleanup's own deadline.
+c_bound() {
+  local n=$1 left=$((D_CLEAN_DEADLINE - SECONDS))
+  shift
+  [ "$left" -ge 1 ] || return 98
+  [ "$n" -le "$left" ] || n=$left
+  timeout -k 2 "$n" "$@" < /dev/null
+}
+# d_clean: removes what the checks made, within D_CLEAN_CAP seconds as a whole, and says whether anything of theirs is left: a
+# listing that fails or is cut is a failed cleanup, not an empty one.
 d_clean() {
-  local left
+  local ids left= out rc what
+  D_CLEAN_DEADLINE=$((SECONDS + D_CLEAN_CAP))
   if [ -n "$D_STARTED" ]; then
-    timeout -k 2 30 docker ps -aq --filter "label=$D_LABEL" < /dev/null 2> /dev/null | xargs -r timeout -k 2 30 docker rm -f -v > /dev/null 2>&1
-    timeout -k 2 30 docker network ls -q --filter "label=$D_LABEL" < /dev/null 2> /dev/null | xargs -r timeout -k 2 30 docker network rm > /dev/null 2>&1
-    timeout -k 2 30 docker rmi -f "$D_IMG" < /dev/null > /dev/null 2>&1
+    ids=$(c_bound 30 docker ps -aq --filter "label=$D_LABEL" 2> /dev/null) && { [ -z "$ids" ] || c_bound 30 docker rm -f -v $ids > /dev/null 2>&1; }
+    ids=$(c_bound 30 docker network ls -q --filter "label=$D_LABEL" 2> /dev/null) && { [ -z "$ids" ] || c_bound 30 docker network rm $ids > /dev/null 2>&1; }
+    c_bound 30 docker rmi -f "$D_IMG" > /dev/null 2>&1
   fi
   [ -z "$D_CTX" ] || rm -rf "$D_CTX"
   D_CTX=
   if [ -z "$D_STARTED" ]; then d_ok cleanup "nothing was started"; return; fi
-  left=$({
-    timeout -k 2 30 docker ps -aq --filter "label=$D_LABEL" < /dev/null 2>&1 | sed 's/^/container /'
-    timeout -k 2 30 docker network ls -q --filter "label=$D_LABEL" < /dev/null 2>&1 | sed 's/^/network /'
-    timeout -k 2 30 docker images -q "$D_IMG" < /dev/null 2>&1 | sed 's/^/image /'
-  })
-  if [ -z "$left" ]; then d_ok cleanup; else d_fail cleanup "left behind: $(echo "$left" | head -5 | paste -sd' ' -)"; fi
+  for what in "container:ps -aq --filter label=$D_LABEL" "network:network ls -q --filter label=$D_LABEL" "image:images -q $D_IMG"; do
+    # shellcheck disable=SC2086
+    out=$(c_bound 30 docker ${what#*:} 2>&1); rc=$?
+    if [ $rc != 0 ]; then
+      d_fail cleanup "could not list the ${what%%:*}s left ($(d_why $rc "$out" | head -1 | cut -c1-80)); the cleanup is not known to be done"
+      D_STARTED=
+      return
+    fi
+    [ -z "$out" ] || left+="$(printf '%s\n' "$out" | sed "s/^/${what%%:*} /")"$'\n'
+  done
+  if [ -z "$left" ]; then d_ok cleanup; else d_fail cleanup "left behind: $(printf '%s' "$left" | head -5 | paste -sd' ' -)"; fi
   D_STARTED=
 }
 # d_skip <check...>: the checks that cannot run, as FAIL lines.
@@ -123,7 +144,7 @@ d_skip() { local c; for c in "$@"; do d_fail "$c" "not run: $WHY"; done; }
 # d_end: the cleanup, and the seconds the section took.
 d_end() { d_clean; echo "dockerinfo seconds $((SECONDS - D_T0))"; trap - INT TERM; }
 docker_checks() {
-  local t out rc st svc port line
+  local t out rc st svc line
   D_T0=$SECONDS D_DEADLINE=$((SECONDS + DOCKER_BUDGET))
   trap 'd_clean; exit 130' INT TERM
   # info: the server answers (the first call may start dockerd by its socket).
@@ -149,7 +170,7 @@ docker_checks() {
     else
       d_fail no-sudo "not checked: docker info failed"
     fi
-    d_skip buildx build pull network service-healthy service-network service-published
+    d_skip buildx build pull network port service-healthy service-network service-published
     d_end
     return
   fi
@@ -176,59 +197,69 @@ docker_checks() {
     rc=$?
     WHY="the pull of $REDIS_IMAGE failed"
     d_fail pull "$(d_why $rc "$out")"
-    d_skip network service-healthy service-network service-published
+    d_skip network port service-healthy service-network service-published
     d_end
     return
   fi
-  # A service container as GitHub runs one: its own network, the service started with a health command and a published
-  # port, waited on until healthy, then reached from a second container on the network and from this host.
+  # A service container as megpt's jobs have one (`services: redis`: redis:7-alpine, ports 6379:6379, a health command): its own
+  # network, port 6379 published on every address, waited on until healthy, then reached from a second container on the network
+  # and from this host at localhost:6379. A port something else holds is its own check (port): the jobs would fail on it too.
   D_STARTED=1
   if out=$(d_bound 30 docker network create --label "$D_LABEL" "$D_NET" 2>&1); then d_ok network; else
     rc=$?
     WHY="the network was not made"
     d_fail network "$(d_why $rc "$out")"
-    d_skip service-healthy service-network service-published
+    d_skip port service-healthy service-network service-published
     d_end
     return
   fi
-  t=$SECONDS svc=1
+  t=$SECONDS svc=1 skip=
   if out=$(d_bound 40 docker run -d --name "$D_REDIS" --label "$D_LABEL" --network "$D_NET" --network-alias redis \
-    --health-cmd 'redis-cli ping' --health-interval 2s --health-timeout 3s --health-retries 5 -p 127.0.0.1::6379 "$REDIS_IMAGE" 2>&1); then
+    --health-cmd 'redis-cli ping' --health-interval 2s --health-timeout 3s --health-retries 5 -p "$D_PORT:6379" "$REDIS_IMAGE" 2>&1); then
+    d_ok port "$D_PORT"
     st=none
     until [ "$st" = healthy ]; do
       [ "$((SECONDS - t))" -lt "$D_HEALTH_WAIT" ] || break
-      st=$(d_bound 10 docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-health{{end}}' "$D_REDIS" 2>&1) || st=none
+      st=$(d_bound 10 docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-health{{end}}' "$D_REDIS" 2>&1)
+      rc=$?
+      [ $rc != 98 ] || { st="the docker checks' ${DOCKER_BUDGET} s budget was spent"; break; }
+      [ $rc = 0 ] || st=none
       [ "$st" != unhealthy ] || break
       [ "$st" = healthy ] || sleep 1
     done
     if [ "$st" = healthy ]; then d_ok service-healthy "$((SECONDS - t))s"; else
-      svc=0
+      svc=0 skip="service-network service-published"
       WHY="the service never became healthy"
-      d_fail service-healthy "not healthy within ${D_HEALTH_WAIT} s: $(printf '%s' "$st" | head -1)"
+      d_fail service-healthy "not healthy after $((SECONDS - t)) s (it waits ${D_HEALTH_WAIT}): $(printf '%s' "$st" | head -1)"
     fi
   else
     rc=$?
     svc=0
-    WHY="the service did not start"
-    d_fail service-healthy "docker run -d: $(d_why $rc "$out")"
+    if printf '%s' "$out" | grep -qiE 'address already in use|port is already allocated|failed to bind'; then
+      WHY="the port $D_PORT is not free"
+      d_fail port "$D_PORT is in use (a services: redis job publishes it): $(printf '%s' "$out" | tr '\n' ' ' | tail -c 110)"
+      skip="service-healthy service-network service-published"
+    else
+      WHY="the service did not start"
+      d_fail port "not run: $WHY"
+      d_fail service-healthy "docker run -d: $(d_why $rc "$out")"
+      skip="service-network service-published"
+    fi
   fi
-  if [ "$svc" = 0 ]; then
-    d_skip service-network service-published
-  else
+  if [ "$svc" = 1 ]; then
     # From a second container on the network, by the service's alias.
     if out=$(d_bound 30 docker run --rm --label "$D_LABEL" --network "$D_NET" "$REDIS_IMAGE" redis-cli -h redis ping 2>&1) && [ "$out" = PONG ]; then d_ok service-network; else
       rc=$?
       d_fail service-network "redis-cli -h redis ping from a second container: $(d_why $rc "${out:-no answer}")"
     fi
-    # From this host, to the published port.
-    port=$(d_bound 10 docker port "$D_REDIS" 6379/tcp 2> /dev/null | head -1 | sed 's/.*://')
-    line=
-    if [ -n "$port" ]; then
-      line=$(d_bound 10 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1; printf "PING\r\n" >&3; IFS= read -r -t 5 l <&3; printf "%s" "$l" | tr -d "\r"' _ "$port" 2> /dev/null)
+    # From this host, to the published port, as the job's steps do: localhost:6379.
+    line=$(d_bound 10 bash -c 'exec 3<>"/dev/tcp/localhost/$1" || exit 1; printf "PING\r\n" >&3; IFS= read -r -t 5 l <&3; printf "%s" "$l" | tr -d "\r"' _ "$D_PORT" 2> /dev/null)
+    if [ "$line" = +PONG ]; then d_ok service-published "localhost:$D_PORT"; else
+      d_fail service-published "PING to localhost:$D_PORT: ${line:-no answer}"
     fi
-    if [ "$line" = +PONG ]; then d_ok service-published "127.0.0.1:$port"; else
-      d_fail service-published "PING to the published port ${port:-(none published)}: ${line:-no answer}"
-    fi
+  else
+    # shellcheck disable=SC2086
+    d_skip $skip
   fi
   d_end
 }

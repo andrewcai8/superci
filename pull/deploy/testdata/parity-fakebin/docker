@@ -1,15 +1,20 @@
 #!/bin/bash
 # A docker for parity/probe.sh's docker checks (deploy/parity_probe_test.sh): state in $FAKE_DOCKER, each call logged to its
 # calls.log, and $FAKE_MODE a comma list of what is wrong with it:
-#   noserver denied nobuildx buildfail pullfail netfail runfail unhealthy neverhealthy rtfail nopublished portdead leak slow
+#   noserver denied nobuildx buildfail pullfail netfail runfail portinuse unhealthy neverhealthy rtfail nopublished leak listfail slow
+#   hang (answers docker info, then every call hangs, as a daemon that stopped answering) hangafterrun (the same, once the service runs)
 here=$(dirname "$0")
 D=${FAKE_DOCKER:?}
 mkdir -p "$D/containers" "$D/networks" "$D/images"
 echo "${FAKE_DOCKER_SUDO:+sudo }docker $*" >> "$D/calls.log"
 mode() { case ",${FAKE_MODE:-}," in *",$1,"*) return 0 ;; esac; return 1; }
 slow() { mode slow && sleep 2; return 0; }
+# hung: a daemon that stopped answering: the call waits for the caller's timeout to kill it.
+hung() { if mode hang && [ "$sub" != info ] && [ "$sub" != --version ]; then exec sleep 3600; fi; if mode hangafterrun && [ -e "$D/ran" ] && [ "$sub" != --version ]; then exec sleep 3600; fi; return 0; }
 sub=$1; shift
+hung
 case "$sub" in
+  --version) echo "Docker version 28.0.4, build fake" ;;
   info)
     slow
     mode noserver && { echo "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running" >&2; exit 1; }
@@ -30,7 +35,7 @@ case "$sub" in
   network)
     case "$1" in
       create) slow; mode netfail && { echo "Error response from daemon: could not find an available, non-overlapping IPv4 address pool" >&2; exit 1; }; touch "$D/networks/${!#}"; echo net0123 ;;
-      ls) ls "$D/networks" ;;
+      ls) mode listfail && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; ls "$D/networks" ;;
       rm) shift; rm -f "$D/networks/$1" ;;
     esac ;;
   run)
@@ -44,13 +49,16 @@ case "$sub" in
     [ -z "$net" ] || [ -e "$D/networks/$net" ] || { echo "Error response from daemon: network $net not found" >&2; exit 125; }
     if [ -n "$detach" ]; then
       mode runfail && { echo "docker: Error response from daemon: driver failed programming external connectivity" >&2; exit 125; }
+      mode portinuse && { echo "docker: Error response from daemon: failed to set up container networking: failed to bind host port for 0.0.0.0:$PARITY_DOCKER_PORT:172.18.0.2:6379/tcp: address already in use" >&2; exit 125; }
       grep -qx -e '--health-cmd' <<< "$(printf '%s\n' "$@")" || { echo "fake docker: no --health-cmd" >&2; exit 125; }
-      touch "$D/containers/$name"
-      mode nopublished || { python3 -I "$here/pong.py" "$D/port" > /dev/null 2>&1 & echo $! > "$D/pid"; until [ -s "$D/port" ]; do sleep 0.05; done; }
+      grep -qx -e "$PARITY_DOCKER_PORT:6379" <<< "$(printf '%s\n' "$@")" || { echo "fake docker: not published on every address as -p $PARITY_DOCKER_PORT:6379" >&2; exit 125; }
+      grep -qx -e 'redis:7-alpine' <<< "$(printf '%s\n' "$@")" || { echo "fake docker: not redis:7-alpine" >&2; exit 125; }
+      touch "$D/containers/$name" "$D/ran"
+      mode nopublished || { python3 -I "$here/pong.py" "$PARITY_DOCKER_PORT" > /dev/null 2>&1 & echo $! > "$D/pid"; for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PARITY_DOCKER_PORT") 2> /dev/null && break; sleep 0.05; done; }
       echo 0123456789abcdef
     else
       mode rtfail && { echo "Could not connect to Redis at redis:6379: Name or service not known" >&2; exit 1; }
-      case " $* " in *" redis-cli -h redis ping"*) echo PONG ;; esac
+      case " $* " in *" redis:7-alpine redis-cli -h redis ping"*) echo PONG ;; esac
     fi ;;
   inspect)
     slow
@@ -58,17 +66,13 @@ case "$sub" in
     mode neverhealthy && { echo starting; exit 0; }
     n=$(cat "$D/inspects" 2> /dev/null || echo 0); echo $((n + 1)) > "$D/inspects"
     [ "$n" -ge 1 ] && echo healthy || echo starting ;;
-  port)
-    slow
-    mode nopublished && exit 1
-    if mode portdead; then echo "127.0.0.1:1"; else echo "127.0.0.1:$(cat "$D/port")"; fi ;;
-  ps) ls "$D/containers" ;;
+  ps) mode listfail && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; ls "$D/containers" ;;
   rm)
     if ! mode leak; then
       for a; do case "$a" in -*) ;; *) rm -f "$D/containers/$a" ;; esac; done
       [ -z "$(ls "$D/containers")" ] && [ -e "$D/pid" ] && kill "$(cat "$D/pid")" 2> /dev/null
     fi ;;
   rmi) shift; mode leak || rm -f "$D/images/${!#}" ;;
-  images) ls "$D/images" ;;
+  images) mode listfail && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; ls "$D/images" ;;
   *) echo "fake docker: unexpected $sub $*" >&2; exit 2 ;;
 esac
