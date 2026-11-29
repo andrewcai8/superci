@@ -1,5 +1,6 @@
 #!/bin/bash
-# Every suite superci has, one at a time, under fakes, and one summary: the line a superci PR body carries.
+# Every suite under pull/, one at a time, under fakes, and one summary: the line a superci PR body carries. The Rust crates and
+# crates/layers/conformance's Go module are not run here; CI runs them.
 #
 #   pull/test-all.sh            (from the repository root or from pull/)
 #
@@ -16,8 +17,10 @@
 # lookup (an EC2 host's role would answer it) and an empty gh config directory (gh keeps its login there), and with testdata/no-real-cli's aws
 # and gh first on PATH. Those two refuse every call and write it to $TESTALL_REFUSALS, so a suite that has no fake of its own fails when it
 # reaches them even if it swallows the failure. A suite's own fake (PATH=testdata:$PATH) is ahead of them and answers as before. The real aws
-# and gh are also taken off PATH (a directory that holds one is mirrored without it), so that a suite that rebuilds its PATH cannot reach them
-# either; test-all fails before any suite runs if it cannot show that.
+# and gh are also taken off PATH (a directory that holds one is mirrored without it), so that a suite that rebuilds its PATH from the
+# inherited one cannot reach them either; test-all fails before any suite runs if it cannot show that. A suite that builds PATH from literal
+# system directories (PATH=/usr/bin:/bin), `env -i` or a login shell can still reach a real aws or gh: closing that needs a mount namespace,
+# which this host refuses. No suite does it (#133's review found and fixed the one that did); a new one must keep a fake first.
 #
 # Output: a line per suite (PASS or FAIL, ok and fail counts, the exit code, seconds), the commit it ran on, then
 # `test-all: PASS` or `test-all: FAIL (<suites>)`. Exit 0 only on PASS. Each suite's full output is in the log directory it names;
@@ -60,7 +63,7 @@ guarded() {
     PATH="$fakes:$clean" TESTALL_REFUSALS="$refusals" PYTHONDONTWRITEBYTECODE=1 "$@"
 }
 
-printf 'test-all: every superci suite under fakes, from %s\n' "$here"
+printf 'test-all: every pull/ suite under fakes, from %s\n' "$here"
 # No step can reach a real aws or gh: both resolve to the refusing fakes, and nothing else on the PATH holds one.
 bad=""
 for c in aws gh; do
@@ -85,9 +88,13 @@ run_suite() {
     *.py)
       ok=$(sed -n 's/^Ran \([0-9]*\) test.*/\1/p' "$log" | tail -1); ok=${ok:-0}
       fail=$(sed -n 's/^FAILED (\(.*\))$/\1/p' "$log" | tail -1 | grep -o '[0-9]\+' | awk '{ n += $1 } END { print n + 0 }')
-      ok=$((ok - fail)) ;;
+      ok=$((ok - fail))
+      # A test file that never calls unittest.main() runs nothing and exits 0: no "Ran N" line is a failure, not a pass.
+      grep -q '^Ran [0-9]* test' "$log" || { [ "$rc" != 0 ] || rc=96; why=" (no unittest result: the file ran no test)"; } ;;
     *) ok=$(grep -c '^ok ' "$log"); fail=$(grep -c '^FAIL' "$log") ;;
   esac
+  # A suite that prints a failure but exits 0 still fails.
+  if [ "$fail" -gt 0 ] && [ "$rc" = 0 ]; then rc=95; why="$why (it printed $fail failure(s) and exited 0)"; fi
   if [ -s "$refusals" ]; then
     [ "$rc" != 0 ] || rc=97
     why=" (unfaked: $(wc -l < "$refusals") call(s) to aws/gh with no fake ahead of the guard, first: $(head -1 "$refusals" | cut -c1-80))"

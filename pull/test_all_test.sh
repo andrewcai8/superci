@@ -37,6 +37,14 @@ d=$(mk py-fails); printf 'import unittest\n\n\nclass T(unittest.TestCase):\n    
 run "$d" bash test-all.sh
 [ $RC != 0 ] && has '^FAIL tools/t/test_bad.py +ok +0 +fail +1 ' && has '^test-all: FAIL \(tools/t/test_bad.py\)$'; check $? "a failing Python test makes it FAIL and names the file, with its count"
 
+d=$(mk bash-fail-rc0); printf 'echo "ok    a"; echo "FAIL  printed but exit 0"\n' > "$d/deploy/f_test.sh"
+run "$d" bash test-all.sh
+[ $RC != 0 ] && has '^FAIL deploy/f_test.sh .*exited 0' && has '^test-all: FAIL \(deploy/f_test.sh\)$'; check $? "a bash suite that prints a failure but exits 0 makes it FAIL (rc $RC)"
+
+d=$(mk py-no-main); printf 'import unittest\n\n\nclass T(unittest.TestCase):\n    def test_never_run(self):\n        self.assertEqual(1, 2)\n' > "$d/tools/t/test_nomain.py"
+run "$d" bash test-all.sh
+[ $RC != 0 ] && has '^FAIL tools/t/test_nomain.py .*no unittest result' && has '^test-all: FAIL \(tools/t/test_nomain.py\)$'; check $? "a Python test file that never runs its tests (no unittest.main) makes it FAIL"
+
 d=$(mk go-fails); printf 'package fixture\n\nimport "testing"\n\nfunc TestBroken(t *testing.T) { t.Fatal("deploy script exits 1") }\n' > "$d/broken_test.go"
 run "$d" bash test-all.sh
 [ $RC != 0 ] && has '^FAIL go test \. +ok +1 +fail +1 ' && has '^test-all: FAIL \(go test \.\)$'; check $? "a failing Go test makes it FAIL and names the Go suite, though every bash suite passed"
