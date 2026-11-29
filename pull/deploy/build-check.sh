@@ -24,6 +24,8 @@ cd "$dir"
 unformatted=$(gofmt -l .) || { echo "refusing: gofmt failed" >&2; exit 1; }
 [ -z "$unformatted" ] || { echo "refusing: gofmt would change: $(echo $unformatted)" >&2; exit 1; }
 go vet ./... || { echo "refusing: go vet failed" >&2; exit 1; }
-go test -count=1 ./... || exit 1
+# The timeout is test-all.sh's for each module, so the release gate stops the suite where a PR's run does: Go's default 10 minutes
+# stopped d132747's build at 600 s, three seconds past 3ff29e6's 597 s (Nov 29).
+go test -count=1 -timeout 40m ./... || exit 1
 # agent.py runs on the machines under that python3: its tests (the Go tests do not run them).
 python3 -I -m unittest discover -s . -p test_agent.py

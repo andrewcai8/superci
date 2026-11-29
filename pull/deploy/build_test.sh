@@ -32,8 +32,11 @@ refuses "build-check.sh refuses tests under the build host's python3 (3.9)" "the
 refuses "build-check.sh refuses a python3 newer than the machines'" "the tests' python3 is 3.13, the machines' is $WANT" C 3.13
 out=$(C "$WANT" 2>&1); rc=$?
 [ $rc = 0 ] && grep -qF "build-check: python3 $WANT, the machines'" <<< "$out"; check $? "build-check.sh passes under the machines' python3"
-grep -q '^go test -count=1 ./\.\.\.$' "$CALLS" && grep -q '^go vet ./\.\.\.$' "$CALLS" && grep -qx 'python3 -I -m unittest discover -s . -p test_agent.py' "$CALLS"
+grep -q '^go vet ./\.\.\.$' "$CALLS" && grep -qx 'python3 -I -m unittest discover -s . -p test_agent.py' "$CALLS" && grep -q '^go test -count=1 ' "$CALLS"
 check $? "and runs the Go tests and agent.py's tests, from the pull directory, under that python3"
+# The release gate times the Go suite out where test-all.sh (every PR's run) does, not at Go's default 10 minutes.
+TT=$(sed -n 's/.*go test -count=1 -timeout \([0-9][0-9]*[smh]\) .*/\1/p' "$here/../test-all.sh" | head -1)
+[ -n "$TT" ] && grep -q "^go test -count=1 -timeout $TT ./\.\.\.$" "$CALLS"; check $? "and gives the Go tests test-all.sh's timeout (${TT:-none found})"
 : > "$CALLS"
 CF() { env GOFMT_OUT=fleet.go PATH="$H:$PATH" PYV="$1" "$here/build-check.sh" "$T/pull" "$PARITY"; }
 CV() { env GO_VET_RC=1 PATH="$H:$PATH" PYV="$1" "$here/build-check.sh" "$T/pull" "$PARITY"; }
