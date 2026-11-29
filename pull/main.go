@@ -1225,7 +1225,9 @@ func sweepProbes(ctx context.Context, c registrar, runners map[string]ListedRunn
 
 // setPools sets each set's hot pool: the operator's pin, or the burst the set's recent jobs ask for within the hour's
 // floor and cap. An autoscaled dispatch set's floor is its profile's, and its hibernated reserve the profile's for the
-// hour (autoscale.go); a pin sets only the running pool.
+// hour (autoscale.go); a pin sets only the running pool. A dispatch set autopool names follows its demand
+// (autopool.go); under a pin its rule goes on measuring, so dropping the pin returns to what demand asks, but it draws
+// as main does (toResume).
 func (l *Listener) setPools(now time.Time) {
 	cfg := l.config()
 	l.mu.Lock()
@@ -1244,13 +1246,20 @@ func (l *Listener) setPools(now time.Time) {
 		if auto {
 			prof = l.profile(d.spec.Name)
 		}
+		follow := cfg.AutoPool.On(d.spec.Label)
 		n, pinned := pins[d.spec.Name]
-		if !pinned {
-			if auto {
-				n = cfg.AutoPoolTarget(d.spec, now, d.Burst(now, cfg.Pool), prof)
-			} else {
-				n = cfg.PoolTarget(d.spec, now, d.Burst(now, cfg.Pool))
+		d.SetFollow(follow, pinned)
+		switch {
+		case follow:
+			floor, top := cfg.PoolBounds(d.spec, now)
+			if f := d.Follow(now, cfg.AutoPool.For(d.spec.Label), floor, top); !pinned {
+				n = f
 			}
+		case pinned:
+		case auto:
+			n = cfg.AutoPoolTarget(d.spec, now, d.Burst(now, cfg.Pool), prof)
+		default:
+			n = cfg.PoolTarget(d.spec, now, d.Burst(now, cfg.Pool))
 		}
 		d.SetPool(n)
 		if auto {

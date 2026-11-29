@@ -28,5 +28,11 @@
       "dispatch": true,
       "hibernated": 0
     }
+  },
+  "autopool": {
+    "sizes": ["superci-4cpu", "superci-8cpu"],
+    "by_size": {
+      "superci-8cpu": {"quantile": 0.99, "window_minutes": 60}
+    }
   }
 }

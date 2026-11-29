@@ -92,6 +92,16 @@
     "quiet_minutes": 120,
     "refresh_minutes": 60
   },
+  "autopool": {
+    "sizes": [],
+    "quantile": 0.95,
+    "window_minutes": 30,
+    "down_after_seconds": 900,
+    "down_step": 0.25,
+    "down_every_seconds": 60,
+    "idle_after_seconds": 0,
+    "by_size": {}
+  },
   "registration": {
     "cap": 1500,
     "window_s": 300,
