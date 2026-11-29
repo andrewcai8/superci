@@ -32,7 +32,7 @@ import (
 //     when it sleeps; a /work it sends meanwhile is answered 503, so its agent asks again later.
 //   - Once EC2 lists it stopped it is mHibernated: it may be resumed.
 //   - Draw takes the oldest for the running pool's deficit before Deficit launches cold: each is drawn (back false),
-//     mResuming, counted as supply as a booting machine is, and started (Fleet.Start). Its agent sees that it slept and
+//     mResuming, counted as supply as a booting machine is, and started (Fleet.Start: its region's queue, startq.go). Its agent sees that it slept and
 //     asks /work at once (agent.py), which puts it in the idle queue as a waiting machine.
 //   - A resume EC2 refuses, or one whose machine has not asked /work within resumeLate, is ended: it stops counting, and
 //     the next Plan launches cold for it (st.owed), never another resume. A hibernation EC2 refuses, or that EC2 has not finished within parkLate,
@@ -373,15 +373,8 @@ func clientToken(set, round, step, region string, part int) string {
 	return tokenOf(fmt.Sprintf("%s/%s/%s/%s/%d", set, round, step, region, part))
 }
 
-// Start resumes hibernated machines of one region, and Hibernate hibernates running ones: powerCall's pacing for each.
-// Each returns the machines EC2 refused, with why.
-func (f *Fleet) Start(ctx context.Context, region string, ids []string) map[string]error {
-	return f.powerCall(ctx, region, ids, func(ctx context.Context, r *Region, batch []string) error {
-		_, err := r.power.StartInstances(ctx, &ec2.StartInstancesInput{InstanceIds: batch})
-		return err
-	})
-}
-
+// Hibernate hibernates running machines of one region at powerCall's pacing, and returns the machines EC2 refused, with
+// why. Resumes go through the region's queue (Fleet.Start, startq.go).
 func (f *Fleet) Hibernate(ctx context.Context, region string, ids []string) map[string]error {
 	return f.powerCall(ctx, region, ids, func(ctx context.Context, r *Region, batch []string) error {
 		_, err := r.power.StopInstances(ctx, &ec2.StopInstancesInput{InstanceIds: batch, Hibernate: aws.Bool(true)})
@@ -390,7 +383,7 @@ func (f *Fleet) Hibernate(ctx context.Context, region string, ids []string) map[
 }
 
 // powerCall makes call for ids, at most powerBatch a call. A throttle (RequestLimitExceeded) or EC2's own fault is
-// asked again after a jittered wait that doubles from f.powerWait (250 ms) up to 4 s, until ctx ends: of 100 starts
+// asked again after a jittered wait that doubles from f.powerWait (250 ms) up to 4 s, until ctx ends: of 100 calls
 // fired at once in the lab 55 were throttled, and every one went through on its retries, so a throttle never drops a
 // machine. A batch refused for any other reason is asked again one machine a call, so a machine in a wrong state fails
 // only itself. It returns each machine that did not go through, with why.
@@ -1000,25 +993,26 @@ func untaggedStopped(leaving []*Machine) []string {
 	return out
 }
 
-// resumeAll starts the machines Draw drew, and takes in EC2's refusals; a call still throttled or unanswered at
-// resumeLate gives up, and its machines go back to sleep with the deficit owed a cold launch (ResumeRefused).
+// resumeAll starts the machines Draw drew through their regions' queues (Fleet.Start), and takes in EC2's refusals; a
+// machine still queued (throttled) or unanswered at resumeLate goes back to sleep with the deficit owed a cold launch
+// (ResumeRefused).
 func (st *DispatchSet) resumeAll(ctx context.Context, f *Fleet, ms []*Machine) {
-	by := map[string][]string{}
+	by := map[string][]*Machine{}
 	for _, m := range ms {
-		by[m.Region] = append(by[m.Region], m.ID)
+		by[m.Region] = append(by[m.Region], m)
 	}
 	ctx, cancel := context.WithTimeout(ctx, resumeLate)
 	defer cancel()
 	var wg sync.WaitGroup
-	for region, ids := range by {
+	for region, rms := range by {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			started := time.Now()
-			refused := f.Start(ctx, region, ids)
-			slog.Info("resume", "set", st.spec.Name, "region", region, "asked", len(ids), "refused", len(refused), "ms", time.Since(started).Milliseconds())
+			refused := f.Start(ctx, region, rms)
+			slog.Info("resume", "set", st.spec.Name, "region", region, "asked", len(rms), "refused", len(refused), "ms", time.Since(started).Milliseconds())
 			st.ResumeRefused(refused)
-			st.resumeStarted(ids, refused)
+			st.resumeStarted(rms, refused)
 		}()
 	}
 	wg.Wait()
