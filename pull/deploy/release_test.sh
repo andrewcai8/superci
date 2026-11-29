@@ -439,6 +439,28 @@ check $? "the functions run the released zip"
 cmp -s "$R/cache/bin/warm/superci-8cpu.list" "$FAKE_AWS/s3/superci-pull-cache-243891825325-us-east-2/bin/warm/superci-8cpu.list"
 check $? "the cache buckets hold superci-8cpu's read set, as RELEASE.json names it"
 ok "verify-release.sh passes on the release" env SSH="$here/testdata/ssh" "$D/verify-release.sh" all
+# The listener check over the real ssh.sh and its key push (Nov 28: one ServiceException on the push failed a release that was
+# fine). An ssh ahead on the PATH drops the options ssh.sh gives it and runs the command as testdata/ssh does.
+mkdir -p "$T/eicbin"
+cat > "$T/eicbin/ssh" << STUB
+#!/bin/bash
+while [ \$# -gt 0 ]; do case \$1 in *@*) shift; break ;; -i | -o) shift 2 ;; *) shift ;; esac; done
+exec "$here/testdata/ssh" "\$@"
+STUB
+chmod +x "$T/eicbin/ssh"
+VS() { env IC_BACKOFF=0 PATH="$T/eicbin:$PATH" SSH="$D/ssh.sh" "$D/verify-release.sh" listener; }
+: > "$FAKE_AWS/calls.log"
+ok "verify-release.sh passes the listener check over ssh.sh" VS
+[ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 1 ]; check $? "with one key push"
+: > "$FAKE_AWS/calls.log"; printf 'ServiceException\n' > "$FAKE_AWS/eic-fail"
+out=$(VS 2>&1); rc=$?
+[ $rc = 0 ] && grep -qF "ok    listener runs $C" <<< "$out" && grep -qF 'attempt 1 of 4 failed (ServiceException)' <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 2 ]
+check $? "verify-release.sh passes it when the first key push fails with a ServiceException, the push made again"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
+: > "$FAKE_AWS/calls.log"; printf 'AccessDeniedException\nServiceException\n' > "$FAKE_AWS/eic-fail"
+out=$(VS 2>&1); rc=$?
+[ $rc != 0 ] && grep -qF "FAIL  listener runs sha256 , -version none" <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 1 ]
+check $? "and still fails it when the push is refused, with one push"
+rm -f "$FAKE_AWS/eic-fail"
 W 'hibs()'
 ok "verify-release.sh passes the release with the hibernated pool's templates present" env SSH="$here/testdata/ssh" "$D/verify-release.sh" all
 W clean

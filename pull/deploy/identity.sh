@@ -72,6 +72,7 @@ BUCKET=superci-pull-identities-$ACCOUNT
 
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/release-lib.sh"
+. "$here/ic-lib.sh"
 LOCK=${IDENTITY_LOCK:-${XDG_RUNTIME_DIR:-$HOME/.cache}/superci-identity.lock}
 case $cmd in
   up | register | relabel | down)
@@ -126,7 +127,7 @@ resolve_hosts() {
 # gives up on it after HOST_TIMEOUT seconds.
 hssh() {
   local id=$1 zone=$2 ip=$3; shift 3
-  $A ec2-instance-connect send-ssh-public-key --instance-id "$id" --availability-zone "$zone" --instance-os-user "$SSH_USER" \
+  ic_retry $A ec2-instance-connect send-ssh-public-key --instance-id "$id" --availability-zone "$zone" --instance-os-user "$SSH_USER" \
     --ssh-public-key "file://$kdir/key.pub" > /dev/null < /dev/null
   timeout "${HOST_TIMEOUT:-300}" ssh -q -i "$kdir/key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$kdir/known" -o ConnectTimeout=10 "$SSH_USER@$ip" "$@"
 }

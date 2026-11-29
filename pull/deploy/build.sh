@@ -21,6 +21,7 @@ R=us-east-1
 [ "$($A sts get-caller-identity --query Account --output text)" = 243891825325 ] || { echo "refusing: not ci-runners" >&2; exit 1; }
 [ ! -e "$OUT" ] || { echo "refusing: $OUT exists" >&2; exit 1; }
 here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/deploy/ic-lib.sh"
 REV=$(git -C "$here" rev-parse --verify "${2:-HEAD}^{commit}")
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
@@ -46,7 +47,7 @@ dnf install -y -q git python$PYWANT && mkdir /opt/py && ln -s /usr/bin/python$PY
 trap '$A ec2 terminate-instances --region $R --instance-ids $ID >/dev/null; echo "terminated $ID"; rm -rf "$tmp"' EXIT
 $A ec2 wait instance-running --region $R --instance-ids "$ID"
 read -r IP ZONE < <($A ec2 describe-instances --region $R --instance-ids "$ID" --query 'Reservations[0].Instances[0].[PublicIpAddress,Placement.AvailabilityZone]' --output text)
-push() { $A ec2-instance-connect send-ssh-public-key --region $R --instance-id "$ID" --availability-zone "$ZONE" --instance-os-user ec2-user --ssh-public-key "file://$tmp/key.pub" >/dev/null; }
+push() { ic_retry $A ec2-instance-connect send-ssh-public-key --region $R --instance-id "$ID" --availability-zone "$ZONE" --instance-os-user ec2-user --ssh-public-key "file://$tmp/key.pub" >/dev/null; }
 S="ssh -i $tmp/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 ec2-user@$IP"
 until push && $S test -f /tmp/go-ready 2>/dev/null; do sleep 5; done
 push
