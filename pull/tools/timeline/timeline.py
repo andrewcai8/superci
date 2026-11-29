@@ -521,15 +521,25 @@ def show_job(tl):
 
 def gather(profile, jobs, before, after=900, regions=("us-east-1", "us-east-2"), legacy=False, legacy_before=1800):
     """The events for a set of jobs: the listener's tl lines from `before` seconds ahead of the first job, EC2's states of
-    their machines, and, where the listener wrote no tl lines or legacy is asked, the rebuilt ones."""
+    their machines, and, where the listener wrote no tl lines or legacy is asked, the rebuilt ones (legacy_events: CloudTrail).
+
+    A window that has tl lines and no machine.launched is not one from before the listener wrote them: its machines were launched
+    before it (a warm pool's, or a hibernated machine resumed for a job), and the listener's own lines (job.record with inst, the
+    machine's marks) are all there is of them. CloudTrail's CreateFleet over the shorter legacy_before could not name them either,
+    so it is not asked. SUPERCI_TIMELINE_LEGACY=0 (the listener's canary: its role has no CloudTrail grant, and LookupEvents is
+    rate-limited) never rebuilds, said on stderr when a window would have been."""
     sup = [j for j in jobs if fleet_of(j) == "superci" and j.get("completed_at")]
     if not sup:
         return []
     first_created = min(ts(j["created_at"]) for j in sup)
     hi = max(ts(j["completed_at"]) for j in sup) + after
     ev = listener_events(profile, first_created - before, hi)
-    if legacy or not any(e["ev"] == "machine.launched" for e in ev):
-        ev += legacy_events(profile, first_created - legacy_before, hi, regions)
+    if legacy or not ev:
+        if os.environ.get("SUPERCI_TIMELINE_LEGACY") == "0":
+            print(f"timeline: {'--legacy asked' if legacy else 'no tl line from ' + iso(first_created - before) + ' to ' + iso(hi)}, and "
+                  "SUPERCI_TIMELINE_LEGACY=0: no rebuild from CloudTrail, so these jobs' timelines have no launch", file=sys.stderr)
+        else:
+            ev += legacy_events(profile, first_created - legacy_before, hi, regions)
     ids = sorted({instance_of(j["runner_name"]) for j in sup if instance_of(j.get("runner_name"))})
     ev += ec2_events(profile, regions, ids, first_created - before, hi + 3600)
     return ev

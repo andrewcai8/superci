@@ -18,6 +18,9 @@ said so (`--personal-token`, SUPERCI_PERSONAL_TOKEN=1), which is announced. The 
 EXCEPTION: canary.sh's write of SUPERCI_JOBS in a rollback or a re-route when the variables token is refused and the operator
 set SUPERCI_PERSONAL_TOKEN=1; pull/README.md lists it.
 
+On the listener itself (canaryd.py's systemd units) SUPERCI_TOKEN_LOCAL=1 asks localhost:8080 directly with the same curl, no ssh.sh:
+the endpoint is that host's own.
+
 SUPERCI_APP_TOKEN_CMD replaces the ssh call, and is honoured only when SUPERCI_TEST=1 is also set (the tests set both): a
 command whose stdout is the listener's answer, then a line with the HTTP status, and which finds the scope asked for in
 SUPERCI_TOKEN_SCOPE. Without the flag the variable is ignored, so an environment that happens to carry it cannot redirect
@@ -70,7 +73,11 @@ def _clean(text):
 
 def _command(scope="actions"):
     override = os.environ.get("SUPERCI_APP_TOKEN_CMD") if os.environ.get("SUPERCI_TEST") == "1" else None
-    return shlex.split(override) if override else [os.path.join(_HERE, "..", "..", "deploy", "ssh.sh"), _ASK.replace("@SCOPE@", scope)]
+    if override:
+        return shlex.split(override)
+    if os.environ.get("SUPERCI_TOKEN_LOCAL") == "1":
+        return shlex.split(_ASK.replace("@SCOPE@", scope))
+    return [os.path.join(_HERE, "..", "..", "deploy", "ssh.sh"), _ASK.replace("@SCOPE@", scope)]
 
 
 def _timeout():

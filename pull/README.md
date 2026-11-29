@@ -1095,6 +1095,24 @@ wait or failure rows against Blacksmith over the same window (`tools/gate`, `gat
 others show on the dashboard and tell no one. `superci-pull-registration-refusals` is the organization's cap, which every runner of the organization shares:
 a job moved from Blacksmith takes one registration on either fleet.
 
+**The canary runs on the listener.** Two systemd timers there run `tools/gate/canaryd.py` (installed by `deploy/canary-install.sh` at
+each release and each boot): `observe` reads `SUPERCI_JOBS` every minute and gives each key it newly lists a SINCE, the variable's
+`updated_at` (the time of the write that listed it: `canary.sh set`, GitHub's page or anything else); `tick`, a minute after the last
+one ended, runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is due (at once when it has had no check, then EVERY,
+900 s, after its last), so canary.sh's rules all hold. Its state is `/var/lib/superci-canary/state.json` (each key's SINCE, last
+verdict, ticks with no check and rollbacks, and the last 200 results), copied after each change to
+`s3://superci-pull-243891825325/canary-state/state.json`, from which a replaced listener starts. It sends `CanaryRun`,
+`CanaryRollback`, `CanaryRollbackFailed` and `CanaryNoCheckTicks` (dimension `Job`) to the `superci-pull` namespace; no alarm reads
+them. Read it with `python3 pull/tools/gate/canaryd.py status --s3` (no SSH), or on the listener with
+`deploy/ssh.sh 'sudo env CANARY_STATE=/var/lib/superci-canary /opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py status'`.
+A key routed before the canary first looked gets a SINCE that may be late, and its `since_by` says so: set it with
+`canaryd.py since <key> <YYYY-MM-DDTHH:MM:SSZ>` over SSH, with the same prefix as `status` (the files it writes keep the timers' owner).
+It keeps its use of the listener's root volume bounded: gate.py's cache of GitHub answers is `/var/lib/superci-canary/gate-cache`, pruned
+each tick to a day and 2 GB; and a tick with under 3 GB free runs no check and says so. `verify-release.sh` runs `canaryd.py health`,
+which also starts `superci-canary-probe.service` (the tick's own user and environment): the role must answer as ci-runners, read the
+`superci-pull-` alarms and run `gh`. The canary's IAM statements (`Canary*` in `deploy/listener-policy.json`) and the launch template's
+canary boot line go in with `deploy/canary-iam.sh --also MetricsRead --dry-run`, then the same without `--dry-run` (`--also` names a statement besides `Canary*` that may differ), which changes nothing else (not the AMI).
+
 **`superci-pull-pool-at-floor`.** The pool is not following the jobs. Read `curl -s localhost:8080/state | jq '.sets[]'`
 on the listener: a set whose `pool` stays at its floor, or at 0, while jobs wait is reading no arrivals, or has no carried burst.
 Look in the listener log for `load pools` and `save pools` errors (the IAM grant for `/superci-pull/pool/*`, or a

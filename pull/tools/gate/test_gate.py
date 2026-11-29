@@ -1062,7 +1062,8 @@ class JobRecords(unittest.TestCase):
 class GateJobFromRecords(unittest.TestCase):
     """cmd_job reading superci's side from job.record events: GitHub is asked only about Blacksmith's runs."""
 
-    def run_gate(self, records, blacksmith_runs, extra=(), github_runs=None):
+    def run_gate(self, records, blacksmith_runs, extra=(), github_runs=None, timeline=False):
+        """timeline: the real T.gather and T.build run, over the records as the listener's lines; else both are stubs."""
         now = __import__("time").time()
         FakeGitHub.runs_jobs, runs = {}, []
         for i, jobs in enumerate(blacksmith_runs):
@@ -1081,8 +1082,9 @@ class GateJobFromRecords(unittest.TestCase):
         listed, calls = [], []
         saved = (G.T.GitHub, G.runs_of, G.T.gather, G.T.build, G.T.listener_events)
         G.T.GitHub, G.runs_of = FakeGitHub, lambda gh, wf, lo, hi: (listed.append((lo, hi)), runs)[1]
-        G.T.gather = lambda *a, **k: {}
-        G.T.build = lambda j, ev: type("TL", (), {"wall": 1.0, "unexplained": 0.5})()
+        if not timeline:
+            G.T.gather = lambda *a, **k: {}
+            G.T.build = lambda j, ev: type("TL", (), {"wall": 1.0, "unexplained": 0.5})()
         G.T.listener_events = lambda profile, lo, hi, where=None: records
         orig = FakeGitHub.run_jobs
         FakeGitHub.run_jobs = lambda self, run_id, attempts="latest", fresh=False: (calls.append(run_id), orig(self, run_id, attempts))[1]
@@ -1284,6 +1286,32 @@ class GateScaleFromRecords(unittest.TestCase):
         self.assertGreaterEqual(windows[0][1], lo + 60 + 7200, "records are written when jobs finish: the read runs past the replay's end")
         self.assertEqual(s.stranded, [("verify-tools", "failure")])
         self.assertEqual(sorted(s.waits)[:3], [1.0, 1.0, 1.0])
+
+
+class CanaryOverResumedMachines(unittest.TestCase):
+    """A canary whose window's machines were all resumed from the hibernated pool (or warm): the listener's lines hold its records, each with
+    its machine's inst, and no machine.launched. The real gather and build run, and CloudTrail answers as the listener's role does (no grant)."""
+    run_gate, blacksmith = GateJobFromRecords.run_gate, GateJobFromRecords.blacksmith
+
+    def test_its_verdict_comes_from_the_listeners_own_lines_and_cloudtrail_is_never_asked(self):
+        asked = []
+
+        def aws(profile, *args):
+            asked.append(args[:2])
+            if args[0] == "cloudtrail":
+                raise SystemExit("aws cloudtrail lookup-events: An error occurred (AccessDeniedException): not authorized to perform: cloudtrail:LookupEvents")
+            return {}
+        recs = [dict(record(f"g{i}", 1, 81, run=100 + i), inst="i-0abc") for i in range(5)]  # resumed: each record names its machine
+        saved = (G.T.aws, G.T.insights, G.alarm_states)
+        G.T.aws, G.T.insights, G.alarm_states = aws, (lambda *a, **k: []), (lambda *a, **k: {})
+        try:
+            code, out, _, _ = self.run_gate(recs, self.blacksmith(8), extra=("--canary",), timeline=True)
+        finally:
+            G.T.aws, G.T.insights, G.alarm_states = saved
+        self.assertNotIn(("cloudtrail", "lookup-events"), asked)
+        self.assertEqual(code, G.KEEP, out)
+        self.assertRegex(out, r"canary verify-tools: KEEP")
+        self.assertRegex(out, r"unexplained p50 \(timeline\)\s+\d")
 
 
 def dispatched(e, identity="superci-id-4cpu-0001"):
@@ -1856,6 +1884,11 @@ class CanaryChecksAtOnce(CanaryTree):
         p = self.rollback(gate="import os\nopen(os.environ['TRACE'], 'a').write('gate\\n')\nprint('canary FAIL: stub')\nraise SystemExit(3)\n", lasts=1000, STOP_ON_ROLLBACK="1")
         self.assertEqual(p.returncode, 3, (p.stdout, p.stderr))
         self.assertEqual(self.seen(), ["gate"])
+
+    def test_once_is_one_tick_however_far_until_is(self):
+        p = self.rollback(gate=self.GATE, lasts=86400, ONCE="1")
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertEqual(self.seen(), ["gate"], "ONCE=1: the tick checks and the watch ends, with no sleep (canaryd.py keeps the schedule)")
 
     def test_every_keeps_its_floor_of_600(self):
         until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
@@ -4973,6 +5006,92 @@ class NonSplitIsByteIdentical(unittest.TestCase):
         self.assertNotIn(E2E, rows)
         for name in QUEUE_ROWS:
             self.assertNotIn("report-only", rows[name].note)
+
+
+class CanaryResultFile(CanaryTree):
+    """RESULT=<file> gets one JSON line for each job a tick looks at (canaryd.py, the listener's timer, keeps them as the canary's state), and
+    ONCE=1 makes the watch one tick long: canaryd.py runs canary.sh once per due job and keeps the schedule itself."""
+
+    KEEP = "print('canary verify-tools: KEEP')\n"
+
+    def once(self, gate=KEEP, jobs=("verify-tools",), lasts=6, **extra):
+        res = os.path.join(self.tmp, "result.jsonl")
+        until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + lasts))
+        env = dict(self.env, EVERY="600", LOG=self.tmp, RESULT=res, APP_REMAINING="4000")
+        env.update(extra)
+        p = subprocess.run(["bash", self.tree(gate), "2026-11-27T00:00:00Z", until, *jobs], env=env, capture_output=True, text=True, timeout=120)
+        lines = []
+        if os.path.exists(res):
+            with open(res) as fh:
+                lines = [json.loads(line) for line in fh if line.strip()]
+        return p, lines
+
+    def jobs(self, value):
+        self.stateful_jobs()
+        with open(self.env["JOBS_FILE"], "w") as fh:
+            fh.write(value)
+
+    def test_a_kept_check_is_its_verdict_line(self):
+        p, lines = self.once(ONCE="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([(r["outcome"], r["job"], r["exit"]) for r in lines], [("verdict", "verify-tools", "0")], p.stdout)
+        self.assertIn("canary verify-tools: KEEP", lines[0]["text"])
+        self.assertTrue(lines[0]["out"].startswith(self.tmp), lines[0])
+
+    def test_a_rollback_is_its_verdict_then_the_rollback_with_the_variable_before_and_after(self):
+        self.jobs('["verify-tools","test-go"]')
+        p, lines = self.once(gate="print('canary FAIL: stub')\nraise SystemExit(3)\n", ONCE="1")
+        self.assertEqual([(r["outcome"], r["job"]) for r in lines], [("verdict", "verify-tools"), ("rollback", "verify-tools")], p.stdout + p.stderr)
+        self.assertEqual(lines[0]["exit"], "3")
+        self.assertIn("canary FAIL: stub", lines[1]["text"])
+        self.assertEqual((lines[1]["before"], lines[1]["after"]), ('["verify-tools","test-go"]', '["test-go"]'))
+
+    def test_a_rollback_github_refuses_is_a_rollback_failed_line(self):
+        p, lines = self.once(gate="print('canary FAIL: stub')\nraise SystemExit(3)\n", ONCE="1", FAIL_WRITE_FOR=VARS_TOKEN, TOKEN_TIMEOUT="1", VT_TTL="0")
+        self.assertEqual([r["outcome"] for r in lines], ["verdict", "rollback-failed"], p.stdout + p.stderr)
+        self.assertIn("ROLLBACK FAILED", lines[1]["text"])
+
+    def test_a_job_under_the_budget_floor_is_a_nocheck_line_that_says_why(self):
+        p, lines = self.once(ONCE="1", APP_REMAINING="100")
+        self.assertEqual([(r["outcome"], r["job"]) for r in lines], [("nocheck", "verify-tools")], p.stdout)
+        self.assertIn("100 GitHub reads left", lines[0]["text"])
+
+    def test_a_job_off_the_list_and_a_variable_deleted_are_lines_too(self):
+        self.jobs('["other"]')
+        _, lines = self.once(ONCE="1")
+        self.assertEqual([r["outcome"] for r in lines], ["unlisted"])
+        os.remove(self.env["JOBS_FILE"])
+        os.remove(os.path.join(self.tmp, "result.jsonl"))
+        _, lines = self.once(ONCE="1")
+        self.assertEqual([r["outcome"] for r in lines], ["unset"])
+
+    def test_no_result_file_is_written_unless_asked(self):
+        p, lines = self.once(ONCE="1", RESULT="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "result.jsonl")))
+
+
+class TokenOnTheListener(unittest.TestCase):
+    """canaryd.py runs on the listener, whose admin endpoint is its own localhost:8080: SUPERCI_TOKEN_LOCAL=1 asks it there, with no ssh.sh."""
+
+    def test_the_token_is_asked_of_localhost_with_curl_and_no_ssh(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        log = os.path.join(d, "curl.log")
+        for name, body in {"curl": f'printf "%s\\n" "$*" >> {log}\nprintf \'{{"token":"{VARS_TOKEN}","expires":"2999-01-01T00:00:00Z"}}\\n200\\n\'\n',
+                           "ssh": f'echo ssh >> {log}\nexit 255\n', "aws": f'echo aws >> {log}\nexit 255\n'}.items():
+            path = os.path.join(d, name)
+            with open(path, "w") as fh:
+                fh.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("SUPERCI_TEST", "SUPERCI_APP_TOKEN_CMD")}
+        env.update(PATH=d + os.pathsep + os.environ["PATH"], SUPERCI_TOKEN_LOCAL="1")
+        p = subprocess.run([sys.executable, "-B", T.apptoken.__file__, "variables"], env=env, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout), (0, VARS_TOKEN), p.stderr)
+        with open(log) as fh:
+            calls = fh.read().splitlines()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("localhost:8080/github/token?scope=variables", calls[0])
 
 
 if __name__ == "__main__":

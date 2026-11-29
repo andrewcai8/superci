@@ -48,13 +48,25 @@ bucket() {
 
 if [ "$PART" = listener ] || [ "$PART" = all ]; then
   m=$tmp/listener.json
-  if bucket "$LISTENER_BUCKET" us-east-1 "$m" bin/ deploy/ config/; then
+  if bucket "$LISTENER_BUCKET" us-east-1 "$m" bin/ deploy/ config/ tools/; then
     want=$(release_json_sha "$m" bin/superci-pull); commit=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$m")
     if [ "$($A ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=superci-pull-listener Name=instance-state-name,Values=running --query 'length(Reservations[].Instances[])' --output text)" = 0 ]; then
       echo "note  no listener instance is running"
     else
       read -r got rev < <(${SSH:-$here/ssh.sh} 'p=$(systemctl show -p MainPID --value superci-pull); echo "$(sudo sha256sum /proc/$p/exe | cut -d" " -f1 | grep . || echo none) $(sudo /proc/$p/exe -version 2>/dev/null || echo none)"')
       if [ "$got" = "$want" ] && [ "$rev" = "$commit" ]; then ok "listener runs $commit ($got)"; else fail "listener runs sha256 $got, -version ${rev:-none}; RELEASE.json says $want, $commit"; fi
+      # The canary runs on the listener's timers (canary-install.sh): both are active, observe read SUPERCI_JOBS within 180 s and a tick
+      # began within 180 s or is running (canaryd.py health). The install's first observation can take a few seconds, so a failure is
+      # checked again CANARY_TRIES (12) times, 5 s apart. A release from before the canary has none to check.
+      if [ -n "$(release_json_sha "$m" deploy/canary-install.sh)" ]; then
+        for ((i = 1; i <= ${CANARY_TRIES:-12}; i++)); do
+          canary=$(${SSH:-$here/ssh.sh} 'sudo env CANARY_STATE=/var/lib/superci-canary /opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py health' 2>&1) && break
+          [ $i = "${CANARY_TRIES:-12}" ] || sleep 5
+        done
+        case "$canary" in "ok    "*) ok "${canary#ok    }" ;; *) fail "${canary#FAIL  }" ;; esac
+      else
+        echo "note  release $commit has no canary (deploy/canary-install.sh)"
+      fi
     fi
   fi
 fi

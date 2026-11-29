@@ -80,6 +80,10 @@ grep -qF 'cd ~/src/pull && PATH=/opt/py:$PATH bash ~/build-check.sh . ~/parity.t
 check $? "and runs its tests only through build-check.sh, with that python3 first on the PATH"
 cmp -s "$FAKE_BUILD/build-check.sh" "$here/build-check.sh" && cmp -s "$FAKE_BUILD/parity.txt" "$PARITY"; check $? "which is this checkout's, with the parity file of the commit built"
 [ "$(grep -n 'build-check.sh \. ' <<< "$script" | cut -d: -f1)" -lt "$(grep -n 'go build' <<< "$script" | head -1 | cut -d: -f1)" ]; check $? "before anything is built"
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/timeline/timeline.py tools/timeline/apptoken.py deploy/canary-install.sh deploy/canary-aws-config \
+  deploy/superci-canary.service deploy/superci-canary.timer deploy/superci-canary-observe.service deploy/superci-canary-observe.timer deploy/superci-canary-probe.service; do
+  cmp -s "$T/release/listener/$f" "$W/pull/$f" || echo "missing or different: listener/$f"
+done | grep -q .; check $((1 - $?)) "the listener tree carries the canary: its tools and its units, as the commit has them"
 # A ServiceException on a key push (Nov 28, on verify-release.sh's) is tried again; the build is the same as without it.
 : > "$FAKE_AWS/calls.log"; printf 'ServiceException\n' > "$FAKE_AWS/eic-fail"
 out=$(env IC_BACKOFF=0 PATH="$B:$PATH" "$W/pull/deploy/build.sh" "$T/release-ic" 2>&1); rc=$?

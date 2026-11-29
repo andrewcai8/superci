@@ -1,0 +1,15 @@
+[Unit]
+Description=superci-pull canary probe: what a tick needs, under the tick's own user and environment (canaryd.py probe; verify-release.sh starts it)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=superci-canary
+DynamicUser=yes
+StateDirectory=superci-canary
+Environment=EVERY=900 SUPERCI_TOKEN_LOCAL=1 AWS_CONFIG_FILE=/opt/superci-canary/aws-config AWS_SHARED_CREDENTIALS_FILE=/dev/null
+Environment=CANARY_STATE=/var/lib/superci-canary CANARY_STATE_S3=s3://superci-pull-243891825325/canary-state/state.json
+Environment=HOME=/var/lib/superci-canary PATH=/opt/superci-canary/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/superci-canary/bin/python3 -B /opt/superci-canary/tools/gate/canaryd.py probe
+TimeoutStartSec=2min

@@ -53,6 +53,9 @@ install -m 644 /tmp/superci-deploy/cloudwatch-agent.json /etc/superci-pull/cloud
 echo "FLAGS=-public-ip=@EIP@ -security-groups=@RUNNER_SGS@" > /etc/superci-pull.env
 systemctl daemon-reload
 systemctl enable --now superci-pull.service superci-pull-sync.timer superci-pull-health.timer
+# The canary (canaryd.py on its own timers), from the same release; its state comes back from s3://$BUCKET/canary-state/.
+# A canary that fails to install does not stop the listener: verify-release.sh reports it, and the next release installs it.
+bash /tmp/superci-deploy/canary-install.sh "$BUCKET" || echo "superci-pull: the canary did not install (deploy/canary-install.sh); the listener runs without it"
 # The log shipper comes after the listener is serving (installing it takes about two minutes), and does not fail the boot.
 dnf install -y -q amazon-cloudwatch-agent &&
   /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/etc/superci-pull/cloudwatch-agent.json || :

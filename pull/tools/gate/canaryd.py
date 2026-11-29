@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""canaryd: canary.sh run by the listener's own systemd timers, with its schedule and its verdicts kept on disk.
+
+The canary used to run as a long canary.sh watch in an operator's session; when the session ended, nothing rolled a job back.
+On the listener two timers run this instead (deploy/superci-canary*.timer, installed by deploy/canary-install.sh at each release):
+
+  canaryd.py observe       every minute: reads SUPERCI_JOBS and its updated_at on the App's variables token. A key that newly appears
+                           (or comes back at another percent) gets SINCE = updated_at, the time of the write that listed it, whoever
+                           made it (`canary.sh set`, GitHub's page, a script). A key that leaves is marked unlisted.
+  canaryd.py tick          a minute after the last tick ended: runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is due,
+                           one key at a time, and keeps what canary.sh's RESULT line says. A key is due at once when it has had no tick
+                           (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep).
+                           canary.sh keeps every other rule: the 1,500-read floor, a rollback that takes out only that key, a split run
+                           with legs on both fleets reported and not rolled back, the App's tokens.
+  canaryd.py since KEY T   an operator sets a key's SINCE by hand (a key routed before this ran, or a SINCE observe got wrong).
+  canaryd.py status        read-only: the state, each key's last verdict, next check and rollbacks, and the recent results.
+                           --s3 reads the copy in S3 from an operator's host (aws --profile ci-runners), --json prints it raw.
+  canaryd.py health        what verify-release.sh asks on the listener: both timers active, observe ran within 180 s, a tick ran
+                           within 180 s or is running now, and the probe (superci-canary-probe.service: the tick's own user and
+                           environment) reached AWS as ci-runners, read the superci-pull- alarms and ran gh.
+  canaryd.py probe         that probe: aws sts get-caller-identity, cloudwatch describe-alarms, gh --version; kept in the state.
+
+The state is one JSON file, STATE_DIR/state.json (/var/lib/superci-canary: the root volume, kept across a restart, a crash and a release).
+Each change is a transaction under STATE_DIR/state.lock: read, change, write a temporary file, fsync, rename. After each one it is copied to
+CANARY_STATE_S3 (s3://superci-pull-243891825325/canary-state/state.json), and a host that has no state.json (a replaced listener) starts
+from that copy. A tick marks a key `inflight` before canary.sh runs and clears it in the transaction that keeps the result, so a tick that
+dies is found by the next one: what canary.sh's RESULT file holds is kept then (once), and a key still listed is due at once. A second
+rollback of the same key cannot happen: canary.sh's rollback reads SUPERCI_JOBS again and finds the key gone.
+
+The disk is the listener's root volume, so the canary keeps its own use of it bounded: gate.py's cache of GitHub answers is GATE_CACHE
+(STATE_DIR/gate-cache), pruned each tick to CACHE_DAYS and CACHE_MB; canary.sh's outputs are kept OUT_DAYS; and a tick with under
+MIN_FREE_MB free on the volume runs no check (each due key is a tick with no check that says why).
+
+Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so each is sent at least once:
+  CanaryRun             1 for each tick
+  CanaryRollback        1 for each rollback (dimension Job: the key)
+  CanaryRollbackFailed  1 for each rollback GitHub would not take (dimension Job)
+  CanaryNoCheckTicks    each tick, each listed key's ticks running with no check (dimension Job); 3 is canary.sh's old notice
+"""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
+import apptoken  # noqa: E402
+
+REPO = "Authentic-Intelligence/megpt-mono"
+NAMESPACE = "superci-pull"
+REGION = "us-east-1"
+PROFILE = "ci-runners"  # on the listener, AWS_CONFIG_FILE gives this profile no keys, so the CLI takes the instance role's
+STATE_DIR = os.environ.get("CANARY_STATE", "/var/lib/superci-canary")
+STATE_S3 = os.environ.get("CANARY_STATE_S3", "")
+CANARY_SH = os.environ.get("CANARY_SH", os.path.join(HERE, "canary.sh"))
+CHECK_TIMEOUT = int(os.environ.get("CANARY_CHECK_TIMEOUT", "1800"))  # one gate is about 10 minutes (Nov 28); a hung one is a no-check
+RECENT = 200  # results kept in the state for a reporter
+OUTBOX = 500  # metric data kept while CloudWatch refuses them, rollbacks apart (those are all kept)
+FRESH = 180  # health: seconds within which observe and a tick must have run
+OUT_DAYS = 3  # canary.sh's gate outputs are kept this long
+CACHE_DAYS = 1  # gate.py's cached GitHub answers are kept this long (a later check reads an older one again)
+CACHE_MB = int(os.environ.get("CANARY_CACHE_MB", "2048"))  # and no more than this in all, the oldest dropped first
+MIN_FREE_MB = int(os.environ.get("CANARY_MIN_FREE_MB", "3072"))  # under this free on the state's volume, no tick runs a check
+ACCOUNT = "243891825325"
+
+
+def every():
+    e = int(os.environ.get("EVERY", "900"))
+    if e < 600:
+        raise SystemExit("refusing: EVERY under 600 s spends the shared GitHub read budget")
+    return e
+
+
+def now():
+    return time.time()
+
+
+def iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def epoch(text):
+    return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The state: one file, changed only in a transaction.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+def empty():
+    return {"v": 1, "jobs": None, "observe_error": None, "ticked": None, "restored": None, "keys": {}, "outbox": [], "recent": []}
+
+
+def path(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def gate_cache():
+    return os.environ.get("CANARY_GATE_CACHE") or path("gate-cache")
+
+
+def load(file=None):
+    try:
+        with open(file or path("state.json")) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def own(p):
+    """Run as root (an operator's `since` over SSH), a file takes the state directory's owner, the timers' user, which must still open it."""
+    if os.geteuid() == 0:
+        st = os.stat(STATE_DIR)
+        os.chown(p, st.st_uid, st.st_gid)
+
+
+def save(state):
+    tmp = path(f"state.json.{os.getpid()}")
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    own(tmp)
+    os.replace(tmp, path("state.json"))
+    d = os.open(STATE_DIR, os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def aws(*args, stdin=None):
+    return subprocess.run(["aws", "--profile", PROFILE, *args], input=stdin, capture_output=True, text=True, timeout=60)
+
+
+class Unready(RuntimeError):
+    """This run cannot go on without risk to the state (its copy in S3 unread): it changes nothing, and the timer's next run tries again."""
+
+
+def absent(stderr):
+    """S3 says there is no such object (a 404 to the CLI's HeadObject, NoSuchKey to a GetObject), as opposed to any other failure."""
+    return re.search(r"\(404\)|NoSuchKey|Not Found|does not exist", stderr) is not None
+
+
+def restore():
+    """A host with no state.json takes the last copy in S3 (a replaced listener); with neither, the state starts empty. Only S3's own
+    answer that there is no copy starts it empty: any other failure (a refused role, a timeout, a throttle) raises Unready, so a replaced
+    listener never starts from nothing and then writes that nothing over the copy."""
+    state = empty()
+    if STATE_S3:
+        p = aws("s3", "cp", "--quiet", STATE_S3, "-")
+        if p.returncode == 0 and p.stdout.strip():
+            state = json.loads(p.stdout)
+            state["restored"] = {"at": iso(now()), "from": STATE_S3}
+        elif p.returncode and not absent(p.stderr):
+            raise Unready(f"no state.json here, and its copy {STATE_S3} could not be read ({p.stderr.strip()[:200]}): nothing done, the next run tries again")
+    return state
+
+
+@contextlib.contextmanager
+def transaction():
+    """The state under its lock, written back (and copied to S3) when the block ends without an exception."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(path("state.lock"), "a") as lock:
+        own(path("state.lock"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load() or restore()
+        yield state
+        state["recent"] = state["recent"][-RECENT:]
+        rollbacks = [d for d in state["outbox"] if d["MetricName"].startswith("CanaryRollback")]
+        state["outbox"] = rollbacks + [d for d in state["outbox"] if d not in rollbacks][-OUTBOX:]
+        save(state)
+        if STATE_S3:
+            p = aws("s3", "cp", "--quiet", path("state.json"), STATE_S3)
+            if p.returncode:
+                print(f"state not copied to {STATE_S3}: {p.stderr.strip()[:200]}", file=sys.stderr)
+
+
+def note(state, **event):
+    event = {"at": iso(now()), **event}
+    state["recent"].append(event)
+    print(json.dumps(event, sort_keys=True), flush=True)  # the journal's copy
+
+
+def metric(state, name, value, key=None):
+    datum = {"MetricName": name, "Value": value, "Unit": "Count", "Timestamp": iso(now())}
+    if key is not None:
+        datum["Dimensions"] = [{"Name": "Job", "Value": key}]
+    state["outbox"].append(datum)
+
+
+INVALID = re.compile(r"InvalidParameter|MissingParameter|ValidationError|Parameter validation failed|Invalid type for parameter|Unknown parameter")
+
+
+def put(batch):
+    return aws("cloudwatch", "put-metric-data", "--region", REGION, "--namespace", NAMESPACE, "--metric-data", json.dumps(batch))
+
+
+def flush():
+    """Sends the outbox; a datum leaves it only once CloudWatch took it, so a crash in between sends it again (at least once). A batch
+    CloudWatch refuses is sent again one datum at a time: one it calls invalid is dropped (said in the journal and the state), so it
+    blocks no other, and the first other refusal (a throttle, the network) keeps the rest for the next tick."""
+    out = list((load() or empty())["outbox"])
+    for i in range(0, len(out), 20):
+        batch = out[i:i + 20]
+        p = put(batch)
+        if not p.returncode:
+            sent, dropped = batch, []
+        else:
+            sent, dropped = [], []
+            for d in batch:
+                q = put([d])
+                if not q.returncode:
+                    sent.append(d)
+                elif INVALID.search(q.stderr):
+                    dropped.append((d, q.stderr.strip()[:200]))
+                else:
+                    print(f"metrics not sent: {q.stderr.strip()[:200]}", file=sys.stderr)
+                    break
+        with transaction() as state:
+            for d in sent + [d for d, _ in dropped]:
+                if d in state["outbox"]:
+                    state["outbox"].remove(d)
+            for d, why in dropped:
+                note(state, outcome="metric-dropped", metric=d.get("MetricName"), text=why)
+        if len(sent) + len(dropped) < len(batch):
+            return
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# observe: SUPERCI_JOBS -> each key's entry, listing and SINCE.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+def entry_of(entries):
+    """The entry canary.sh checks for a key: the plain job when it is listed (every run of it is on superci), else its largest split."""
+    if any("@" not in e for e in entries):
+        return next(e for e in entries if "@" not in e)
+    return max(entries, key=lambda e: int(e.split("@")[1]))
+
+
+def read_jobs():
+    """(entries, updated_at) of SUPERCI_JOBS, or (None, None) when it is unset; raises RuntimeError with why when it cannot be read."""
+    try:
+        p = apptoken.AUTH.gh(["api", f"repos/{REPO}/actions/variables/SUPERCI_JOBS"], scope="variables")
+    except apptoken.AppTokenRefused as e:
+        raise RuntimeError(str(e).splitlines()[0]) from None
+    if p.returncode:
+        if "Not Found" in p.stderr:
+            return None, None
+        raise RuntimeError(apptoken._clean(p.stderr.strip()[:300]))
+    got = json.loads(p.stdout)
+    value = json.loads(got["value"])
+    if not isinstance(value, list):
+        raise RuntimeError(f"SUPERCI_JOBS is not a JSON array: {got['value'][:100]}")
+    return [e for e in value if isinstance(e, str) and e != "*"], got.get("updated_at") or iso(now())
+
+
+def apply_jobs(state, entries, updated_at):
+    by_key = {}
+    for e in entries or []:
+        by_key.setdefault(e.split("@")[0], []).append(e)
+    first = state["jobs"] is None  # nothing seen before: a key listed now may have been routed before updated_at
+    for key, es in sorted(by_key.items()):
+        entry = entry_of(es)
+        k = state["keys"].get(key)
+        if k is not None and k["listed"] and k["entry"] == entry:
+            continue
+        if k is not None and not k["listed"] and k["last"] is None and k["since_by"].startswith("operator"):
+            k["listed"], k["entry"] = True, entry  # SINCE set by hand before observe saw the key: the operator's SINCE stands
+            note(state, key=key, outcome="routed", entry=entry, since=k["since"])
+            continue
+        since_by = ("SUPERCI_JOBS updated_at at the first observation: later than the routing if SUPERCI_JOBS was written since; "
+                    "set it with canaryd.py since") if first else "SUPERCI_JOBS updated_at: the write that listed it"
+        state["keys"][key] = {"entry": entry, "since": updated_at, "since_by": since_by, "listed": True, "last": None, "last_check": None,
+                              "nocheck": 0, "inflight": (k or {}).get("inflight"), "rollbacks": (k or {}).get("rollbacks", [])}
+        note(state, key=key, outcome="routed", entry=entry, since=updated_at)
+    for key, k in state["keys"].items():
+        if k["listed"] and key not in by_key:
+            k["listed"] = False
+            note(state, key=key, outcome="unrouted", entry=k["entry"])
+    state["jobs"] = {"value": entries, "updated_at": updated_at, "at": iso(now())}
+
+
+def observe():
+    try:
+        entries, updated_at = read_jobs()
+    except RuntimeError as e:
+        with transaction() as state:
+            state["observe_error"] = {"at": iso(now()), "why": str(e)}
+        print(f"SUPERCI_JOBS unread: {e}", file=sys.stderr)
+        return 1
+    with transaction() as state:
+        state["observe_error"] = None
+        apply_jobs(state, entries, updated_at)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# tick: canary.sh once for each due key; its RESULT lines are the key's new state.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+def due(state, t):
+    """Listed keys whose check is due at t, the longest waiting first: never ticked, or EVERY after the last tick ended."""
+    e = every()
+    ready = [(k["last"]["at"] if k["last"] else "", key) for key, k in state["keys"].items()
+             if k["listed"] and not k["inflight"] and (k["last"] is None or epoch(k["last"]["at"]) + e <= t)]
+    return [key for _, key in sorted(ready)]
+
+
+def results(file, job):
+    """The RESULT lines of a job; a line the crash cut short is no line."""
+    out = []
+    try:
+        with open(file) as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("job") == job:
+                    out.append(r)
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def keep(state, key, lines, fallback):
+    """The key's state from canary.sh's RESULT lines for it. `fallback` is the no-check reason when there are none (canary.sh refused or died)."""
+    k = state["keys"][key]
+    k["inflight"] = None
+    t = iso(now())
+    primary = next((r for r in lines if r["outcome"] in ("verdict", "nocheck", "unset", "unlisted")), None)
+    after = next((r for r in lines if r["outcome"] in ("rollback", "gone", "rollback-failed")), None)
+    if primary is None:
+        k["nocheck"] += 1
+        k["last"] = {"at": t, "outcome": "nocheck", "text": fallback}
+        note(state, key=key, outcome="nocheck", text=fallback, ticks=k["nocheck"])
+        return
+    if primary["outcome"] == "nocheck":
+        k["nocheck"] += 1
+        k["last"] = {"at": t, "outcome": "nocheck", "text": primary["text"]}
+        note(state, key=key, outcome="nocheck", text=primary["text"], ticks=k["nocheck"])
+        return
+    k["nocheck"] = 0
+    if primary["outcome"] in ("unset", "unlisted"):
+        k["listed"] = False
+        k["last"] = {"at": t, "outcome": primary["outcome"], "text": ""}
+        note(state, key=key, outcome=primary["outcome"])
+        return
+    outcome = {"0": "keep", "3": "harm"}.get(primary["exit"], "keep")
+    if after is not None:
+        outcome = after["outcome"]
+    check = {"at": primary["at"], "verdict": primary["text"], "exit": primary["exit"], "out": primary["out"]}
+    k["last_check"] = check
+    k["last"] = {"at": t, "outcome": outcome, "text": primary["text"]}
+    if outcome == "rollback":
+        k["listed"] = False
+        k["rollbacks"].append({"at": after["at"], "entry": k["entry"], "line": after["text"], "before": after["before"], "after": after["after"]})
+        metric(state, "CanaryRollback", 1, key)
+    elif outcome == "gone":
+        k["listed"] = False
+    elif outcome == "rollback-failed":
+        metric(state, "CanaryRollbackFailed", 1, key)
+    note(state, key=key, outcome=outcome, text=(after or primary)["text"], out=primary["out"])
+
+
+def keys_of(entries):
+    return {e.split("@")[0] for e in entries or []}
+
+
+def settle_harm(state, key, k, lines, how):
+    """canary.sh said harm and wrote no rollback line: it stopped somewhere in the rollback. SUPERCI_JOBS, read now, says what happened.
+    - The key is still listed: the write did not land. No verdict is kept, so the key is due at once and checked (and rolled back) again.
+    - The read fails: unknown, the same as listed. A rollback is never recorded on a read that did not answer.
+    - The variable holds other keys and not this one: the rollback's write landed. One rollback is kept.
+    - The variable is unset: canary.sh deletes it only when this key was the last one listed. When the last observation listed others too,
+      canary.sh would have written them back, so the delete is someone else's (`canary.sh unset`, GitHub's page): the key is gone, no rollback."""
+    verdict = next(r for r in lines if r["outcome"] == "verdict" and r["exit"] == "3")
+    try:
+        entries, _ = read_jobs()
+    except RuntimeError as e:
+        print(f"SUPERCI_JOBS unread after a check of {key} stopped in its rollback ({e}): no verdict kept, checked again at once", file=sys.stderr)
+        return [r for r in lines if r["outcome"] != "verdict"]
+    if entries is not None and key in keys_of(entries):
+        return [r for r in lines if r["outcome"] != "verdict"]
+    observed = (state.get("jobs") or {}).get("value") or []
+    if entries is None and keys_of(observed) - {key}:
+        return lines + [{"at": iso(now()), "outcome": "gone", "job": k["entry"], "before": " ".join(observed) + " (observed)", "after": "unset",
+                         "text": f"{verdict['text']} [{how} in its rollback; SUPERCI_JOBS is now unset, which this rollback would not write "
+                                 f"while it listed {sorted(keys_of(observed) - {key})}: not a rollback of the canary's]", "exit": "3", "out": verdict["out"]}]
+    return lines + [{"at": iso(now()), "outcome": "rollback", "job": k["entry"], "before": " ".join(observed) + " (observed)",
+                     "after": json.dumps(entries) if entries is not None else "unset",
+                     "text": f"{verdict['text']} [{how} during this rollback; the key is gone from SUPERCI_JOBS]", "exit": "3", "out": verdict["out"]}]
+
+
+def settle(state, key, why, how="the tick died"):
+    """A key whose check ended without its result being kept (the tick died, or the check was stopped at CHECK_TIMEOUT): inflight is
+    cleared in this write, so it is settled once.
+    - canary.sh wrote its lines: they are kept as if the check had finished (a harm with no rollback line goes through settle_harm).
+    - it wrote none: a tick with no check (`why`), and the key stays due (its last tick is unchanged), so it is checked at once."""
+    k = state["keys"][key]
+    lines = results(k["inflight"]["result"], k["entry"])
+    harm = any(r["outcome"] == "verdict" and r["exit"] == "3" for r in lines)
+    ended = any(r["outcome"] in ("rollback", "gone", "rollback-failed") for r in lines)
+    if harm and not ended:
+        lines = settle_harm(state, key, k, lines, how)
+    if lines:
+        keep(state, key, lines, why)
+        return
+    k["inflight"] = None
+    k["nocheck"] += 1
+    note(state, key=key, outcome="interrupted", text=why, ticks=k["nocheck"])
+
+
+def recover(state):
+    """Keys a tick that died left inflight (a restart, a crash, a release, a host replaced)."""
+    for key, k in state["keys"].items():
+        f = k.get("inflight")
+        if f:
+            settle(state, key, f"the tick that ran its check at {f['at']} ended before a verdict (a restart, a crash or a release); checked again at once")
+
+
+def run_check(key, k, result, log):
+    """canary.sh, one tick of one key, in its own process group (a timeout kills the gate with it). (exit code, stderr tail)."""
+    e = every()
+    # GATE_CACHE: gate.py's GitHub answers go where prune() bounds them. SUPERCI_TIMELINE_LEGACY=0: the timeline never rebuilds launches from
+    # CloudTrail, which this role may not read (and whose LookupEvents is rate-limited): the gate's verdict reads no timeline row.
+    env = dict(os.environ, ONCE="1", RESULT=result, LOG=path("out"), EVERY=str(e), GATE_CACHE=gate_cache(), SUPERCI_TIMELINE_LEGACY="0")
+    env.pop("ON_ROLLBACK", None)
+    env.pop("STOP_ON_ROLLBACK", None)
+    argv = ["bash", CANARY_SH, k["since"], iso(now() + e), k["entry"]]
+    with open(log, "w") as out:
+        p = subprocess.Popen(argv, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = p.wait(timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            return None, f"the check ran past {CHECK_TIMEOUT} s and was stopped ({log}); checked again at once"
+    with open(log) as fh:
+        tail = [line.strip() for line in fh if line.strip()]
+    why = next((line for line in tail if line.startswith("refusing")), tail[-1] if tail else "")
+    return code, apptoken._clean(f"canary.sh exited {code}: {why[:250]} ({log})")
+
+
+def prune():
+    """canary.sh's outputs past OUT_DAYS; gate.py's cache past CACHE_DAYS, then its oldest entries until it is under CACHE_MB."""
+    cut = now() - OUT_DAYS * 86400
+    for f in glob.glob(path("out/*")):
+        if os.path.getmtime(f) < cut:
+            os.remove(f)
+    shutil.rmtree(path(".cache/superci-timeline"), ignore_errors=True)  # gate.py's default under HOME, before the cache had a place of its own
+    cut, kept = now() - CACHE_DAYS * 86400, []
+    with contextlib.suppress(FileNotFoundError), os.scandir(gate_cache()) as it:
+        for f in it:
+            with contextlib.suppress(FileNotFoundError):
+                st = f.stat()
+                if st.st_mtime < cut:
+                    os.remove(f.path)
+                else:
+                    kept.append((st.st_mtime, st.st_size, f.path))
+    total = sum(size for _, size, _ in kept)
+    for _, size, f in sorted(kept):
+        if total <= CACHE_MB * 2**20:
+            break
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(f)
+        total -= size
+
+
+def free_mb():
+    st = os.statvfs(STATE_DIR)
+    return st.f_bavail * st.f_frsize // 2**20
+
+
+def tick():
+    os.makedirs(path("out"), exist_ok=True)
+    with open(path("tick.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("a tick is running", file=sys.stderr)
+            return 0
+        start = now()
+        prune()
+        free = free_mb()
+        with transaction() as state:
+            state["ticked"] = {"at": iso(start), "done": None, "every": every()}
+            recover(state)
+            keys = due(state, start)
+            if free < MIN_FREE_MB:  # the listener needs the volume more than a check does
+                for key in keys:
+                    keep(state, key, [], f"refusing: {free} MB free on {STATE_DIR}'s volume, under the canary's floor of {MIN_FREE_MB} MB "
+                                         f"(CANARY_MIN_FREE_MB): no check, so the listener keeps its disk")
+                keys = []
+        for key in keys:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now())) + f"-{time.time_ns() % 10**9:09d}"  # a file of its own per run
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
+            result, log = path(f"out/result-{safe}-{stamp}.jsonl"), path(f"out/run-{safe}-{stamp}.log")
+            with transaction() as state:
+                k = state["keys"][key]
+                if key not in due(state, now()):  # observe unlisted it, or an operator changed it, since the tick began
+                    continue
+                k["inflight"] = {"at": iso(now()), "result": result, "log": log}
+                entry = dict(k)
+            code, why = run_check(key, entry, result, log)
+            with transaction() as state:
+                if code is None:  # stopped at CHECK_TIMEOUT: whatever it wrote, or did to SUPERCI_JOBS, is settled as a dead tick's is
+                    settle(state, key, why, f"the check was stopped at {CHECK_TIMEOUT} s")
+                else:
+                    keep(state, key, results(result, entry["entry"]), why)
+        with transaction() as state:
+            state["ticked"]["done"] = iso(now())
+            metric(state, "CanaryRun", 1)
+            for key, k in sorted(state["keys"].items()):
+                if k["listed"]:
+                    metric(state, "CanaryNoCheckTicks", k["nocheck"], key)
+        flush()
+        prune()
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The operator's commands.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+def since(key, when):
+    epoch(when)  # refuses anything but YYYY-MM-DDTHH:MM:SSZ
+    key = key.split("@")[0]
+    with transaction() as state:
+        k = state["keys"].get(key)
+        if k is None:
+            k = state["keys"][key] = {"entry": key, "since": when, "since_by": "", "listed": False, "last": None, "last_check": None,
+                                      "nocheck": 0, "inflight": None, "rollbacks": []}
+        k["since"], k["since_by"] = when, f"operator, {iso(now())}"
+        note(state, key=key, outcome="since", since=when)
+    return 0
+
+
+def ago(text, t):
+    return f"{int(t - epoch(text))} s ago" if text else "never"
+
+
+def status(state, as_json=False):
+    if state is None:
+        print("no canary state")
+        return 1
+    if as_json:
+        print(json.dumps(state, indent=1, sort_keys=True))
+        return 0
+    jobs, ticked = state.get("jobs") or {}, state.get("ticked") or {}
+    t, e = now(), ticked.get("every") or every()
+    print(f"SUPERCI_JOBS {jobs.get('value')} (updated {jobs.get('updated_at')}, observed {ago(jobs.get('at'), t)})")
+    if state.get("observe_error"):
+        print(f"  observe failing since {state['observe_error']['at']}: {state['observe_error']['why']}")
+    print(f"last tick began {ago(ticked.get('at'), t)}, {'ended ' + ago(ticked['done'], t) if ticked.get('done') else 'running or died'}")
+    if state.get("restored"):
+        print(f"state restored from {state['restored']['from']} at {state['restored']['at']}")
+    if state.get("outbox"):
+        print(f"{len(state['outbox'])} metric data not yet sent")
+    for key, k in sorted(state["keys"].items()):
+        last, check = k.get("last") or {}, k.get("last_check") or {}
+        nxt = "now" if k["listed"] and not last else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
+        print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})")
+        print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
+        print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
+        print(f"  next check: {nxt}; ticks with no check: {k['nocheck']}{'; a check is running since ' + k['inflight']['at'] if k.get('inflight') else ''}")
+        for rb in k["rollbacks"]:
+            print(f"  ROLLED BACK {rb['at']}: {rb['line'][:300]} (SUPERCI_JOBS was {rb['before']}, now {rb['after']})")
+    print("recent:")
+    for r in state["recent"][-20:]:
+        print("  " + json.dumps(r, sort_keys=True)[:400])
+    return 0
+
+
+def probe():
+    """What a check needs, asked the way canary.sh and gate.py ask it: the instance role as ci-runners (243891825325), a read of the
+    superci-pull- alarms (gate.py's alarm_states), and gh. Run by superci-canary-probe.service, which has the tick's user and
+    environment, so it fails when the tick would; kept in the state as `probe` for health. Exit 1 when any fails."""
+    bad, seen = [], []
+    p = aws("sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    who = p.stdout.strip()
+    if p.returncode or who != ACCOUNT:
+        bad.append(f"aws --profile {PROFILE} sts get-caller-identity: {who or p.stderr.strip()[:200]}, not {ACCOUNT}")
+    else:
+        seen.append(f"account {who}")
+    p = aws("cloudwatch", "describe-alarms", "--region", REGION, "--alarm-name-prefix", "superci-pull-", "--max-items", "1")
+    if p.returncode:
+        bad.append(f"cloudwatch describe-alarms: {p.stderr.strip()[:200]}")
+    else:
+        seen.append("describe-alarms")
+    try:
+        g = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=30)
+        gh = g.stdout.split("\n")[0].strip() if not g.returncode else ""
+        why = g.stderr.strip()[:200] or f"exit {g.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        gh, why = "", str(e)[:200]
+    if gh:
+        seen.append(gh)
+    else:
+        bad.append(f"gh --version: {why}")
+    text = apptoken._clean("; ".join(bad) if bad else ", ".join(seen))
+    with transaction() as state:
+        state["probe"] = {"at": iso(now()), "ns": time.time_ns(), "ok": not bad, "text": text}
+    print(("ok    " if not bad else "FAIL  ") + "probe: " + text)
+    return 1 if bad else 0
+
+
+def health():
+    """verify-release.sh's check on the listener (as root): one line, exit 1 on a failure. It starts the probe unit and waits for it."""
+    bad = []
+    for unit in ("superci-canary.timer", "superci-canary-observe.timer"):
+        state = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True).stdout.strip()
+        if state != "active":
+            bad.append(f"{unit} is {state or 'unknown'}")
+    asked = time.time_ns()
+    started = subprocess.run(["systemctl", "start", "superci-canary-probe.service"], capture_output=True, text=True)
+    s, t = load(), now()
+    pr = (s or {}).get("probe") or {}
+    if (pr.get("ns") or 0) < asked:  # a probe record from before this ask is an older run's
+        bad.append(f"the probe did not run (systemctl start superci-canary-probe.service: exit {started.returncode} {started.stderr.strip()[:200]})")
+    elif not pr.get("ok"):
+        bad.append(f"the probe failed: {pr['text']}")
+    if s is None:
+        bad.append(f"no {path('state.json')}")
+    else:
+        seen = (s.get("jobs") or {}).get("at")
+        if not seen or t - epoch(seen) > FRESH:
+            bad.append(f"observe last read SUPERCI_JOBS {ago(seen, t)}" + (f" ({s['observe_error']['why'][:200]})" if s.get("observe_error") else ""))
+        began = (s.get("ticked") or {}).get("at")
+        running = subprocess.run(["systemctl", "is-active", "superci-canary.service"], capture_output=True, text=True).stdout.strip() == "activating"
+        if not running and (not began or t - epoch(began) > FRESH):
+            bad.append(f"the last tick began {ago(began, t)} and none is running")
+    if bad:
+        print("FAIL  canary: " + "; ".join(bad))
+        return 1
+    print(f"ok    canary: timers active, SUPERCI_JOBS observed {ago(s['jobs']['at'], t)}, last tick began {ago(s['ticked']['at'], t)}, probe: {pr['text']}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("observe")
+    sub.add_parser("tick")
+    sub.add_parser("health")
+    sub.add_parser("probe")
+    s = sub.add_parser("since")
+    s.add_argument("key")
+    s.add_argument("when", help="YYYY-MM-DDTHH:MM:SSZ")
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true")
+    st.add_argument("--s3", action="store_true", help=f"read the copy in S3 ({STATE_S3 or 'CANARY_STATE_S3'}) with aws --profile {PROFILE}")
+    a = p.parse_args(argv)
+    try:
+        return run(a)
+    except Unready as e:
+        print(f"canaryd {a.cmd}: {e}", file=sys.stderr)
+        return 1
+
+
+def run(a):
+    if a.cmd == "observe":
+        return observe()
+    if a.cmd == "tick":
+        return tick()
+    if a.cmd == "health":
+        return health()
+    if a.cmd == "probe":
+        return probe()
+    if a.cmd == "since":
+        return since(a.key, a.when)
+    if a.s3:
+        url = STATE_S3 or "s3://superci-pull-243891825325/canary-state/state.json"
+        q = aws("s3", "cp", "--quiet", url, "-")
+        if q.returncode:
+            print(f"cannot read {url}: {q.stderr.strip()[:300]}", file=sys.stderr)
+            return 1
+        return status(json.loads(q.stdout), a.json)
+    return status(load(), a.json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

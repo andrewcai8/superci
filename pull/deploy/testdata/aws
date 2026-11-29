@@ -48,9 +48,46 @@ def world():
     return json.load(open(f)) if os.path.isfile(f) else {}
 
 
+def listed(name):
+    """The values of a list option (--versions 1 2): the arguments after it up to the next option."""
+    vs = args[args.index(name) + 1:] if name in args else []
+    return vs[:next((i for i, a in enumerate(vs) if a.startswith("--")), len(vs))]
+
+
+# canary-iam.sh's world: $FAKE_AWS/listener-lt.json is the listener's launch template, {"id", "default", "versions": {"<n>": LaunchTemplateData}};
+# with no file the listener's template is not modelled. $FAKE_AWS/lt-drift makes a new version differ from its source in ImageId as well, as a
+# version EC2 made otherwise than asked would.
+LTF = os.path.join(root, "listener-lt.json")
+LT = json.load(open(LTF)) if os.path.isfile(LTF) else None
 svc, cmd = pos[0], pos[1] if len(pos) > 1 else ""
 if svc == "sts":
-    print("243891825325")
+    # $FAKE_AWS/account, when it exists, is the account the credentials are (canary-iam.sh's refusal of another).
+    f = os.path.join(root, "account")
+    print(open(f).read().strip() if os.path.isfile(f) else "243891825325")
+elif LT is not None and svc == "ec2" and (opt("--launch-template-names") == "superci-pull-listener" or opt("--launch-template-id") == LT["id"]):
+    def save():
+        json.dump(LT, open(LTF, "w"))
+    if cmd == "describe-launch-templates":
+        print(LT["id"])
+    elif cmd == "describe-launch-template-versions":
+        ns = [str(LT["default"]) if v == "$Default" else str(max(map(int, LT["versions"]))) if v == "$Latest" else v for v in listed("--versions")]
+        print(json.dumps({"LaunchTemplateVersions": [{"LaunchTemplateId": LT["id"], "VersionNumber": int(n), "DefaultVersion": int(n) == LT["default"],
+                                                      "LaunchTemplateData": LT["versions"][n]} for n in ns if n in LT["versions"]]}))
+    elif cmd == "create-launch-template-version":
+        n = str(max(map(int, LT["versions"])) + 1)
+        data = dict(LT["versions"][opt("--source-version")], **json.loads(opt("--launch-template-data")))
+        if os.path.exists(os.path.join(root, "lt-drift")):
+            data["ImageId"] = data.get("ImageId", "") + "-drift"
+        LT["versions"][n] = data
+        save()
+        print(n)
+    elif cmd == "modify-launch-template":
+        LT["default"] = int(opt("--default-version"))
+        save()
+    elif cmd == "delete-launch-template-versions":
+        for n in listed("--versions"):
+            LT["versions"].pop(n, None)
+        save()
 elif svc == "s3" and cmd == "cp":
     src, dst = pos[2], pos[3]
     if src.startswith("s3://"):
@@ -74,6 +111,13 @@ elif svc == "s3api" and cmd == "list-objects-v2":
     print("\t".join(ks) if ks else "None")
 elif svc == "s3api" and cmd == "head-object":
     sys.exit(0 if os.path.isfile(os.path.join(root, "s3", opt("--bucket"), opt("--key"))) else 254)
+elif svc == "iam" and cmd == "get-role-policy":
+    # The listener role's policy as up.sh put it: $FAKE_AWS/role-policy.json, or by default the checked-in listener-policy.json.
+    f = os.path.join(root, "role-policy.json")
+    print(open(f if os.path.isfile(f) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "listener-policy.json")).read())
+elif svc == "iam" and cmd == "put-role-policy" and opt("--role-name") == "superci-pull" and opt("--policy-document", "").startswith("file://"):
+    # The listener role's policy becomes the document put, so the next get-role-policy reads it (another role's is only logged).
+    shutil.copyfile(opt("--policy-document")[len("file://"):], os.path.join(root, "role-policy.json"))
 elif svc == "s3api" and cmd == "get-bucket-policy":
     print('{"Condition":{"Null":{"s3:if-none-match":"true"}}}')
 elif svc == "lambda":

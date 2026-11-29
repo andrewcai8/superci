@@ -1,0 +1,686 @@
+"""canaryd.py: canary.sh on the listener's timers, with its state on disk. The real canary.sh and canaryd.py run over stubs of gh (SUPERCI_JOBS as
+a file, its updated_at beside it), aws (S3 as a directory, CloudWatch as a log) and gate.py; the listener's token endpoint is test_gate's stub."""
+import configparser
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_gate as TG  # noqa: E402  (its token stubs; importing it runs none of its tests here)
+import canaryd as D  # noqa: E402
+
+DEPLOY = os.path.join(HERE, "..", "..", "deploy")
+KEEP = "print('canary @JOB@: KEEP')\n"
+HARM = "print('canary @JOB@: FAIL wall p90 1.9x')\nraise SystemExit(3)\n"
+
+GH = r"""#!/bin/sh
+printf '%s\t%s\n' "${GH_TOKEN-UNSET}" "$*" >> "$GHLOG"
+case "$*" in
+  "variable "*) if [ -n "${CRASH_BEFORE_WRITE-}" ] && [ ! -e "$CRASH_BEFORE_WRITE" ]; then touch "$CRASH_BEFORE_WRITE"; crash; fi
+    [ -n "${GH_LEAK_ON_WRITE-}" ] && { echo "HTTP 401: Bad credentials for token $GH_TOKEN" >&2; exit 1; } ;;
+esac
+case "$*" in
+  *rate_limit*) echo "${APP_REMAINING:-4000}" ;;
+  *actions/variables/SUPERCI_JOBS*)
+    [ -e "$JOBS" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    case "$*" in
+      *"--jq .value"*) cat "$JOBS" ;;
+      *) printf '{"name":"SUPERCI_JOBS","value":%s,"updated_at":"%s"}\n' "$(jq -Rs . < "$JOBS")" "$(cat "$JOBS.updated")" ;;
+    esac ;;
+  "variable set"*) for a; do last=$a; done; printf %s "$last" > "$JOBS"; date -u +%Y-%m-%dT%H:%M:%SZ > "$JOBS.updated"
+    if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
+    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep 60
+    echo ok ;;
+  "variable delete"*) rm -f "$JOBS"
+    if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
+    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep 60
+    echo ok ;;
+  --version) echo "gh version 2.62.0 (stub)" ;;
+  *) echo '{}' ;;
+esac
+"""
+# The host dies here: canaryd.py (found up the process tree) and canary.sh's whole group (this gh, the shell, the gate) are killed at once.
+CRASH = r"""#!/bin/sh
+p=$$
+while [ "$p" -gt 1 ]; do
+  p=$(awk '{print $4}' /proc/$p/stat)
+  case "$(tr '\0' ' ' < /proc/$p/cmdline)" in *canaryd.py*) kill -9 "$p"; break ;; esac
+done
+kill -9 0
+"""
+AWS = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$AWSLOG"
+case "$*" in
+  *get-caller-identity*) echo "${STS_ACCOUNT:-243891825325}" ;;
+  *"s3 cp --quiet s3://"*" -") f="$S3/${6#s3://}"
+    [ -e "$FAIL_S3_READ" ] && { echo "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied" >&2; exit 1; }
+    [ -e "$f" ] || { echo "fatal error: An error occurred (404) when calling the HeadObject operation: Key does not exist" >&2; exit 1; }; cat "$f" ;;
+  *"s3 cp --quiet "*" s3://"*) f="$S3/${7#s3://}"; mkdir -p "$(dirname "$f")"; cp "$6" "$f" ;;
+  *put-metric-data*) [ -e "$FAIL_METRICS" ] && { echo "throttled" >&2; exit 1; }
+    case "$*" in *'"MetricName": "Bad"'*) echo "An error occurred (InvalidParameterValue) when calling the PutMetricData operation: The value x for parameter MetricData.member.1.Value is invalid." >&2; exit 254 ;; esac
+    while [ $# -gt 0 ]; do [ "$1" = --metric-data ] && printf '%s\n' "$2" >> "$METRICS"; shift; done ;;
+  *"cloudwatch describe-alarms --region us-east-1 --alarm-name-prefix superci-pull- --max-items 1") [ -e "$FAIL_ALARMS" ] && {
+      echo "An error occurred (AccessDenied) when calling the DescribeAlarms operation: not authorized to perform: cloudwatch:DescribeAlarms" >&2; exit 254; }
+    echo '{"MetricAlarms": []}' ;;
+  *) echo "stub aws: no such call" >&2; exit 1 ;;
+esac
+"""
+
+
+class Listener(unittest.TestCase):
+    """A listener's canary: the tree as canary-install.sh lays it out, its state directory, and SUPERCI_JOBS."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin, self.root = os.path.join(self.tmp, "bin"), os.path.join(self.tmp, "opt")
+        for d in (self.bin, os.path.join(self.root, "gate"), os.path.join(self.root, "timeline")):
+            os.makedirs(d)
+        for name, body in {"gh": GH, "crash": CRASH, "aws": AWS, "sleep": "#!/bin/sh\nexec /bin/sleep 0.1\n"}.items():
+            self.write(os.path.join(self.bin, name), body, 0o755)
+        for f in ("canary.sh", "canaryd.py"):
+            shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
+        shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(self.root, "timeline", "apptoken.py"))
+        self.gate(KEEP)
+        t = self.tmp
+        self.env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "SUPERCI_PERSONAL_TOKEN", "EVERY")}
+        self.env.update(PATH=self.bin + os.pathsep + os.environ["PATH"], SUPERCI_TEST="1", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_SCOPED,
+                        GHLOG=f"{t}/gh.log", AWSLOG=f"{t}/aws.log", METRICS=f"{t}/metrics", FAIL_METRICS=f"{t}/fail-metrics", S3=f"{t}/s3",
+                        JOBS=f"{t}/jobs.json", CANARY_STATE=f"{t}/state", CANARY_STATE_S3="s3://bucket/canary-state/state.json",
+                        EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0")
+        open(self.env["GHLOG"], "w").close()
+
+    def write(self, path, body, mode=0o644):
+        with open(path, "w") as fh:
+            fh.write(body)
+        os.chmod(path, mode)
+
+    def gate(self, body, crash_first=False):
+        """gate.py: logs each call's job, then runs body (@JOB@: the job); crash_first kills the host in its first call."""
+        head = "import os, subprocess, sys\njob = sys.argv[sys.argv.index('job') + 1]\nopen(os.environ['GATE_CALLS'], 'a').write(job + '\\n')\n"
+        if crash_first:
+            head += "m = os.environ['GATE_CALLS'] + '.crashed'\nif not os.path.exists(m):\n    open(m, 'w').close()\n    subprocess.run(['crash'])\n"
+        self.write(os.path.join(self.root, "gate", "gate.py"), head + body.replace("@JOB@", "' + job + '"))
+
+    def route(self, value, updated="2026-11-28T03:45:12Z"):
+        if value is None:
+            os.remove(self.env["JOBS"])
+            return
+        self.write(self.env["JOBS"], value)
+        self.write(self.env["JOBS"] + ".updated", updated + "\n")
+
+    def canaryd(self, *args, **extra):
+        p = subprocess.run([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), *args], env=dict(self.env, **extra),
+                           capture_output=True, text=True, timeout=120)
+        return p
+
+    def state(self):
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            return json.load(fh)
+
+    def gate_calls(self):
+        try:
+            with open(self.env["GATE_CALLS"]) as fh:
+                return fh.read().split()
+        except FileNotFoundError:
+            return []
+
+    def writes(self):
+        with open(self.env["GHLOG"]) as fh:
+            return [line for line in fh if "\tvariable " in line]
+
+    def metrics(self, name=None):
+        try:
+            with open(self.env["METRICS"]) as fh:
+                data = [d for line in fh for d in json.loads(line)]
+        except FileNotFoundError:
+            return []
+        return [d for d in data if name is None or d["MetricName"] == name]
+
+    def systemctl(self, timers="active"):
+        """systemd as health asks it: the timers' state, and the probe unit run as `canaryd.py probe` with the test's environment."""
+        canaryd = os.path.join(self.root, "gate", "canaryd.py")
+        self.write(os.path.join(self.bin, "systemctl"), f'#!/bin/sh\ncase "$1 $2" in\n  "start superci-canary-probe.service") exec {sys.executable} -B {canaryd} probe > /dev/null ;;\n'
+                   f'  "is-active "*.timer) echo {timers} ;;\n  *) echo inactive ;;\nesac\n', 0o755)
+
+    def age(self, key, seconds):
+        """Moves the key's last tick into the past, as if seconds had gone by since it ended."""
+        path = os.path.join(self.env["CANARY_STATE"], "state.json")
+        s = self.state()
+        k = s["keys"][key]
+        k["last"]["at"] = D.iso(D.epoch(k["last"]["at"]) - seconds)
+        self.write(path, json.dumps(s))
+
+
+class Observe(Listener):
+    def test_a_routed_key_gets_since_from_the_write_that_listed_it(self):
+        self.route('["test-go"]', "2026-11-28T03:45:12Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.route('["test-go","unit-tests@50"]', "2026-11-28T17:51:33Z")
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        k = self.state()["keys"]
+        self.assertEqual((k["test-go"]["since"], k["unit-tests"]["since"], k["unit-tests"]["entry"]),
+                         ("2026-11-28T03:45:12Z", "2026-11-28T17:51:33Z", "unit-tests@50"))
+        self.assertIn("first observation", k["test-go"]["since_by"], "a key already listed when the canary first looks: its SINCE may be late, and it says so")
+        self.assertEqual(k["unit-tests"]["since_by"], "SUPERCI_JOBS updated_at: the write that listed it")
+
+    def test_a_new_percent_is_a_new_routing_and_a_key_that_leaves_is_unlisted(self):
+        self.route('["unit-tests@10"]', "2026-11-28T10:00:00Z")
+        self.canaryd("observe")
+        self.route('["unit-tests@50"]', "2026-11-28T12:00:00Z")
+        self.canaryd("observe")
+        self.assertEqual(self.state()["keys"]["unit-tests"]["since"], "2026-11-28T12:00:00Z", "a split's window restarts at its new percent")
+        self.route(None)
+        self.canaryd("observe")
+        self.assertFalse(self.state()["keys"]["unit-tests"]["listed"])
+
+    def test_the_operators_since_stands_before_and_after_observe_sees_the_key(self):
+        self.assertEqual(self.canaryd("since", "mind-snapshot@50", "2026-11-28T17:51:33Z").returncode, 0)
+        self.route('["mind-snapshot@50"]', "2026-11-28T20:00:00Z")
+        self.canaryd("observe")
+        k = self.state()["keys"]["mind-snapshot"]
+        self.assertEqual((k["since"], k["entry"], k["listed"]), ("2026-11-28T17:51:33Z", "mind-snapshot@50", True))
+        self.canaryd("since", "mind-snapshot", "2026-11-28T17:00:00Z")
+        self.canaryd("observe")
+        self.assertEqual(self.state()["keys"]["mind-snapshot"]["since"], "2026-11-28T17:00:00Z")
+        self.assertNotEqual(self.canaryd("since", "x", "yesterday").returncode, 0, "a SINCE is YYYY-MM-DDTHH:MM:SSZ")
+
+    def test_an_unread_variable_keeps_the_keys_and_says_why(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        p = self.canaryd("observe", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_DOWN)
+        self.assertEqual(p.returncode, 1)
+        s = self.state()
+        self.assertTrue(s["keys"]["test-go"]["listed"])
+        self.assertIn("no GitHub App token", s["observe_error"]["why"])
+
+
+class Schedule(Listener):
+    def test_the_first_check_comes_at_once_then_one_every_every_seconds(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.assertEqual(self.canaryd("tick").returncode, 0)
+        self.assertEqual(self.gate_calls(), ["test-go"], "checked in the first tick after it was routed")
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), ["test-go"], "not again before EVERY")
+        self.age("test-go", 590)  # (the state keeps whole seconds, and each run takes some: 590 s stays clear of 600)
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), ["test-go"], "590 s after the last tick ended is still early")
+        self.age("test-go", 10)
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), ["test-go", "test-go"])
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["last"]["outcome"], k["nocheck"]), ("keep", 0))
+        self.assertIn("canary test-go: KEEP", k["last_check"]["verdict"])
+
+    def test_each_key_is_checked_with_its_own_since_and_entry(self):
+        self.route('["test-go","unit-tests@50"]')
+        self.canaryd("observe")
+        self.canaryd("since", "test-go", "2026-11-28T03:45:12Z")
+        self.write(os.path.join(self.root, "gate", "gate.py"),
+                   "import os, sys\nopen(os.environ['GATE_CALLS'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\nprint('canary: KEEP')\n")
+        self.canaryd("tick")
+        with open(self.env["GATE_CALLS"]) as fh:
+            calls = fh.read().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        go, ut = sorted(calls, key=lambda c: "unit-tests" in c)
+        self.assertIn("job test-go", go)
+        self.assertIn("--since 2026-11-28T03:45:12Z --baseline-until 2026-11-28T03:45:12Z", go)
+        self.assertIn("job unit-tests", ut)
+        self.assertIn("--split 50", ut)
+
+    def test_every_keeps_its_floor_of_600(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        p = self.canaryd("tick", EVERY="599")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("EVERY under 600", p.stderr)
+        self.assertEqual(self.gate_calls(), [])
+
+    def test_a_tick_with_no_check_counts_and_the_count_is_a_metric(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        for i in range(3):
+            self.canaryd("tick", APP_REMAINING="100")
+            self.age("test-go", 600)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["nocheck"], k["last"]["outcome"]), (3, "nocheck"))
+        self.assertIn("100 GitHub reads left", k["last"]["text"], "canary.sh's floor of 1,500 still decides")
+        self.assertEqual([d["Value"] for d in self.metrics("CanaryNoCheckTicks")], [1, 2, 3])
+        self.assertEqual(self.gate_calls(), [])
+        self.canaryd("tick")
+        self.assertEqual(self.state()["keys"]["test-go"]["nocheck"], 0, "a check ends the run of ticks with none")
+
+    def test_a_canary_sh_that_refuses_to_start_is_a_tick_with_no_check(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.canaryd("tick", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_DOWN)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["nocheck"], k["last"]["outcome"]), (1, "nocheck"))
+        self.assertIn("refusing: no GitHub App token", k["last"]["text"])
+
+
+class Rollback(Listener):
+    def test_a_harm_rolls_back_only_that_key_and_is_kept_with_its_gate_line(self):
+        self.route('["test-go","verify-tools@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary ' + job + ': FAIL wall p90 1.9x' if job == 'test-go' else 'canary ' + job + ': KEEP')\nraise SystemExit(3 if job == 'test-go' else 0)\n")
+        self.canaryd("tick")
+        with open(self.env["JOBS"]) as fh:
+            self.assertEqual(fh.read(), '["verify-tools@50"]')
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["listed"], k["last"]["outcome"], len(k["rollbacks"])), (False, "rollback", 1))
+        self.assertIn("FAIL wall p90 1.9x", k["rollbacks"][0]["line"])
+        self.assertEqual((k["rollbacks"][0]["before"], k["rollbacks"][0]["after"]), ('["test-go","verify-tools@50"]', '["verify-tools@50"]'))
+        self.assertEqual([(d["Value"], d["Dimensions"]) for d in self.metrics("CanaryRollback")], [(1, [{"Name": "Job", "Value": "test-go"}])])
+        self.assertEqual(self.state()["keys"]["verify-tools"]["last"]["outcome"], "keep")
+
+    def test_a_metric_cloudwatch_refuses_stays_in_the_outbox_and_is_sent_once_later(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        self.write(self.env["FAIL_METRICS"], "")
+        self.canaryd("tick")
+        self.assertEqual(self.metrics(), [])
+        self.assertIn("CanaryRollback", [d["MetricName"] for d in self.state()["outbox"]])
+        os.remove(self.env["FAIL_METRICS"])
+        self.canaryd("tick")
+        self.canaryd("tick")
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1)
+        self.assertEqual(self.state()["outbox"], [])
+
+
+class Metrics(Listener):
+    def test_a_datum_cloudwatch_calls_invalid_is_dropped_and_blocks_no_other(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        path = os.path.join(self.env["CANARY_STATE"], "state.json")
+        s = self.state()
+        s["outbox"] = [{"MetricName": "Bad", "Value": 1, "Unit": "Count", "Timestamp": D.iso(time.time())}]
+        self.write(path, json.dumps(s))
+        p = self.canaryd("tick")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1, "the rollback's datum went out though the batch it was in was refused")
+        self.assertEqual(len(self.metrics("CanaryRun")), 1)
+        self.assertEqual((self.metrics("Bad"), self.state()["outbox"]), ([], []))
+        dropped = [r for r in self.state()["recent"] if r["outcome"] == "metric-dropped"]
+        self.assertEqual([(r["metric"], "InvalidParameterValue" in r["text"]) for r in dropped], [("Bad", True)])
+
+    def test_a_throttle_keeps_every_datum_for_the_next_tick(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.write(self.env["FAIL_METRICS"], "")
+        self.canaryd("tick")
+        kept = len(self.state()["outbox"])
+        self.assertGreaterEqual(kept, 2)
+        self.assertNotIn("metric-dropped", [r["outcome"] for r in self.state()["recent"]])
+        os.remove(self.env["FAIL_METRICS"])
+        self.canaryd("tick")
+        self.assertEqual(self.state()["outbox"], [])
+        self.assertEqual(len(self.metrics("CanaryRun")), 2)
+
+
+class Resume(Listener):
+    """A restart, a crash or a release in the middle of a tick: the next tick picks up with no gap and no second rollback."""
+
+    def assert_one_rollback(self):
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((len(k["rollbacks"]), k["listed"], k["inflight"]), (1, False, None), k)
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1)
+
+    def test_dying_after_the_rollback_write_and_before_its_line_keeps_one_rollback(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        died = self.canaryd("tick", CRASH_ON_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertFalse(os.path.exists(self.env["JOBS"]), "the rollback's write landed before the crash")
+        self.assertIsNotNone(self.state()["keys"]["test-go"]["inflight"])
+        self.canaryd("tick")
+        self.canaryd("tick")
+        self.assert_one_rollback()
+        self.assertIn("the tick died during this rollback", self.state()["keys"]["test-go"]["rollbacks"][0]["line"])
+
+    def test_dying_after_canary_sh_finished_and_before_its_lines_were_kept_keeps_one_rollback(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        wrapper = os.path.join(self.tmp, "canary-then-die.sh")
+        self.write(wrapper, f'bash {os.path.join(self.root, "gate", "canary.sh")} "$@"\nkill -9 $PPID\n', 0o755)
+        died = self.canaryd("tick", CANARY_SH=wrapper)
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.canaryd("tick")
+        self.canaryd("tick")
+        self.assert_one_rollback()
+        self.assertIn("FAIL wall p90 1.9x", self.state()["keys"]["test-go"]["rollbacks"][0]["line"])
+
+    def test_a_result_line_the_crash_cut_short_is_skipped(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        wrapper = os.path.join(self.tmp, "canary-cut-then-die.sh")
+        self.write(wrapper, f'bash {os.path.join(self.root, "gate", "canary.sh")} "$@"\nprintf \'{{"outcome": "verd\' >> "$RESULT"\nkill -9 $PPID\n', 0o755)
+        self.assertEqual(self.canaryd("tick", CANARY_SH=wrapper).returncode, -9)
+        p = self.canaryd("tick")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_one_rollback()
+
+    def test_dying_in_the_middle_of_a_check_checks_again_at_once(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(KEEP, crash_first=True)
+        died = self.canaryd("tick")
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), ["test-go", "test-go"], "the next tick checks it, not EVERY later")
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["last"]["outcome"], k["inflight"], k["nocheck"]), ("keep", None, 0))
+        self.assertIn("interrupted", [r["outcome"] for r in self.state()["recent"]])
+
+    def test_a_replaced_host_starts_from_the_copy_in_s3(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.canaryd("since", "test-go", "2026-11-28T03:45:12Z")
+        self.canaryd("tick")
+        shutil.rmtree(self.env["CANARY_STATE"])
+        self.canaryd("tick")
+        s = self.state()
+        self.assertEqual(s["restored"]["from"], "s3://bucket/canary-state/state.json")
+        self.assertEqual(s["keys"]["test-go"]["since"], "2026-11-28T03:45:12Z")
+        self.assertEqual(self.gate_calls(), ["test-go"], "its schedule came with it: no check before EVERY")
+
+
+class Settle(Listener):
+    """A check that ended without its result kept (the tick died, or it ran past the cap): a rollback is recorded only when SUPERCI_JOBS
+    answers that the key is gone and the canary's own write would leave it so."""
+
+    def test_a_harm_whose_rollback_read_fails_is_no_rollback_and_is_checked_again_at_once(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        died = self.canaryd("tick", CRASH_BEFORE_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertTrue(os.path.exists(self.env["JOBS"]), "the host died before the rollback's write")
+        self.canaryd("tick", SUPERCI_APP_TOKEN_CMD=TG.TOKEN_DOWN)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["rollbacks"], k["listed"], k["inflight"]), ([], True, None), "SUPERCI_JOBS did not answer: no rollback is recorded")
+        self.assertEqual(self.metrics("CanaryRollback"), [])
+        self.assertIn("interrupted", [r["outcome"] for r in self.state()["recent"]])
+        self.age("test-go", 600)
+        self.canaryd("tick")
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((len(k["rollbacks"]), k["listed"]), (1, False), "checked again once the read answers, and rolled back once")
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1)
+        self.assertFalse(os.path.exists(self.env["JOBS"]))
+
+    def test_an_unset_variable_while_other_keys_were_listed_is_not_the_canarys_rollback(self):
+        self.route('["test-go","verify-tools@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary ' + job + (': FAIL wall p90 1.9x' if job == 'test-go' else ': KEEP'))\nraise SystemExit(3 if job == 'test-go' else 0)\n")
+        self.assertEqual(self.canaryd("tick", CRASH_BEFORE_WRITE=os.path.join(self.tmp, "crashed")).returncode, -9)
+        self.route(None)  # `canary.sh unset` by hand: every job back to Blacksmith, which this rollback (of test-go alone) would not write
+        self.canaryd("tick")
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["rollbacks"], k["listed"], k["last"]["outcome"]), ([], False, "gone"), k)
+        self.assertEqual(self.metrics("CanaryRollback"), [])
+        self.assertIn("not a rollback of the canary's", next(r for r in self.state()["recent"] if r.get("key") == "test-go" and r["outcome"] == "gone")["text"])
+
+    def test_a_harm_whose_write_never_landed_is_checked_again_at_once_and_rolled_back_once(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        self.assertEqual(self.canaryd("tick", CRASH_BEFORE_WRITE=os.path.join(self.tmp, "crashed")).returncode, -9)
+        self.canaryd("tick")
+        self.canaryd("tick")
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((len(k["rollbacks"]), k["listed"], k["inflight"]), (1, False, None), k)
+        self.assertEqual(self.gate_calls(), ["test-go", "test-go"], "the key was still listed: checked again at once, not EVERY later")
+        self.assertEqual(len(self.writes()), 2, "the write the crash cut off, and the one that landed")
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1)
+
+    def test_a_check_stopped_at_the_cap_after_its_rollback_write_keeps_that_rollback(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        p = self.canaryd("tick", HANG_ON_WRITE="1", CANARY_CHECK_TIMEOUT="5")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(self.env["JOBS"]), "the rollback's write landed before the check was stopped")
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((len(k["rollbacks"]), k["listed"], k["inflight"]), (1, False, None), k)
+        self.assertIn("the check was stopped at 5 s during this rollback", k["rollbacks"][0]["line"])
+        self.assertEqual(len(self.metrics("CanaryRollback")), 1)
+        self.canaryd("tick")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_a_check_stopped_at_the_cap_before_its_verdict_is_checked_again_at_once(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), "import os, time\nopen(os.environ['GATE_CALLS'], 'a').write('test-go\\n')\n"
+                   "m = os.environ['GATE_CALLS'] + '.hung'\nif not os.path.exists(m):\n    open(m, 'w').close()\n    time.sleep(60)\nprint('canary test-go: KEEP')\n")
+        p = self.canaryd("tick", CANARY_CHECK_TIMEOUT="3")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["last"], k["nocheck"], k["inflight"]), (None, 1, None), k)
+        self.assertIn("ran past 3 s", self.state()["recent"][-1]["text"])
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), ["test-go", "test-go"], "the next tick checks it, not EVERY later")
+        self.assertEqual(self.state()["keys"]["test-go"]["last"]["outcome"], "keep")
+
+    def test_a_host_with_no_state_that_cannot_read_its_copy_in_s3_changes_nothing_and_restores_later(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.canaryd("since", "test-go", "2026-11-28T03:45:12Z")
+        self.canaryd("tick")
+        copy = os.path.join(self.env["S3"], "bucket", "canary-state", "state.json")
+        with open(copy) as fh:
+            before = fh.read()
+        shutil.rmtree(self.env["CANARY_STATE"])
+        self.write(self.env["FAIL_S3_READ"], "")
+        p = self.canaryd("tick")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("could not be read", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.env["CANARY_STATE"], "state.json")), "no state started from nothing")
+        with open(copy) as fh:
+            self.assertEqual(fh.read(), before, "and the copy in S3 is not written over")
+        self.assertEqual(self.gate_calls(), ["test-go"])
+        os.remove(self.env["FAIL_S3_READ"])
+        self.canaryd("tick")
+        s = self.state()
+        self.assertEqual((s["restored"]["from"], s["keys"]["test-go"]["since"]), ("s3://bucket/canary-state/state.json", "2026-11-28T03:45:12Z"))
+
+
+class Disk(Listener):
+    """The canary's use of the listener's root volume is bounded."""
+
+    def test_the_gates_cache_is_a_directory_of_its_own_pruned_by_age_and_by_size(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), "import os, sys\nopen(os.environ['GATE_CALLS'], 'a').write(' '.join(sys.argv[1:]) + "
+                   "' SUPERCI_TIMELINE_LEGACY=' + os.environ.get('SUPERCI_TIMELINE_LEGACY', '') + '\\n')\nprint('canary test-go: KEEP')\n")
+        cache = os.path.join(self.env["CANARY_STATE"], "gate-cache")
+        os.makedirs(cache)
+        t = time.time()
+        for name, age, kb in (("old", 2 * 86400, 1), ("a", 300, 400), ("b", 200, 400), ("c", 100, 400)):
+            f = os.path.join(cache, name + ".json")
+            with open(f, "wb") as fh:
+                fh.write(b"x" * kb * 1024)
+            os.utime(f, (t - age, t - age))
+        before = os.path.join(self.env["CANARY_STATE"], ".cache", "superci-timeline")  # where 59015a8's gate.py wrote it, under HOME
+        os.makedirs(before)
+        self.write(os.path.join(before, "x.json"), "{}")
+        p = self.canaryd("tick", CANARY_CACHE_MB="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(sorted(os.listdir(cache)), ["b.json", "c.json"], "a day old goes, then the oldest until 1 MB")
+        self.assertFalse(os.path.exists(before))
+        with open(self.env["GATE_CALLS"]) as fh:
+            call = fh.read()
+        self.assertIn(f"--cache {cache} job test-go", call, "gate.py caches where the prune bounds it")
+        self.assertIn("SUPERCI_TIMELINE_LEGACY=0", call, "and never rebuilds a timeline from CloudTrail")
+
+    def test_a_tick_under_the_free_space_floor_runs_no_check_and_says_why(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        p = self.canaryd("tick", CANARY_MIN_FREE_MB=str(10**9))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        k = self.state()["keys"]["test-go"]
+        self.assertEqual((k["nocheck"], k["last"]["outcome"]), (1, "nocheck"))
+        self.assertIn("under the canary's floor of 1000000000 MB", k["last"]["text"])
+        self.assertEqual(self.gate_calls(), [])
+        self.assertEqual([d["Value"] for d in self.metrics("CanaryNoCheckTicks")], [1])
+
+
+class Secrets(Listener):
+    def test_no_app_token_reaches_the_state_s3_metrics_or_the_logs(self):
+        self.route('["test-go","verify-tools@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary ' + job + (': FAIL wall p90 1.9x' if job == 'test-go' else ': KEEP') + ' ' + os.environ.get('GH_TOKEN', '') + os.environ.get('GITHUB_TOKEN', ''))\n"
+                  "raise SystemExit(3 if job == 'test-go' else 0)\n")
+        outs = [self.canaryd("tick", GH_LEAK_ON_WRITE="1")]  # GitHub refuses the rollback's write, and its error names the token
+        self.assertEqual(self.state()["keys"]["test-go"]["last"]["outcome"], "rollback-failed")
+        self.age("test-go", 600)
+        outs.append(self.canaryd("tick"))
+        self.assertEqual(self.state()["keys"]["test-go"]["last"]["outcome"], "rollback")
+        self.systemctl()
+        outs += [self.canaryd("status"), self.canaryd("status", "--json"), self.canaryd("health"), self.canaryd("observe")]
+        texts = {f"canaryd {i} stdout and stderr": p.stdout + p.stderr for i, p in enumerate(outs)}
+        for d in (self.env["CANARY_STATE"], self.env["S3"]):
+            for dirpath, _, files in os.walk(d):
+                for f in files:
+                    with open(os.path.join(dirpath, f), errors="replace") as fh:
+                        texts[os.path.join(dirpath, f)] = fh.read()
+        with open(self.env["METRICS"]) as fh:
+            texts["metrics"] = fh.read()
+        self.assertTrue(any("Bad credentials for token <token>" in t for t in texts.values()), "the leaked error was kept, scrubbed")
+        for where, text in texts.items():
+            for token in (TG.APP_TOKEN, TG.VARS_TOKEN, TG.LIMITS_TOKEN):
+                self.assertNotIn(token, text, where)
+
+
+class Reporting(Listener):
+    def test_status_reads_the_state_and_writes_nothing(self):
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.gate(HARM)
+        self.canaryd("tick")
+        before = os.listdir(self.env["CANARY_STATE"])
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            body = fh.read()
+        p = self.canaryd("status")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ROLLED BACK", p.stdout)
+        self.assertIn("FAIL wall p90 1.9x", p.stdout)
+        self.assertEqual(os.listdir(self.env["CANARY_STATE"]), before)
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            self.assertEqual(fh.read(), body)
+        q = self.canaryd("status", "--s3", "--json", CANARY_STATE=os.path.join(self.tmp, "elsewhere"))
+        self.assertEqual(json.loads(q.stdout)["keys"]["test-go"]["rollbacks"][0]["line"], self.state()["keys"]["test-go"]["rollbacks"][0]["line"])
+
+    def test_health_fails_on_a_stale_state_and_passes_on_a_fresh_one(self):
+        self.systemctl()
+        self.route('["test-go"]')
+        self.assertEqual(self.canaryd("health").returncode, 1)
+        self.canaryd("observe")
+        self.canaryd("tick")
+        p = self.canaryd("health")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        s = self.state()
+        s["ticked"]["at"] = D.iso(time.time() - 600)
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        p = self.canaryd("health")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("the last tick began", p.stdout)
+        self.write(os.path.join(self.bin, "systemctl"), '#!/bin/sh\necho inactive\n', 0o755)
+        self.assertIn("superci-canary.timer is inactive", self.canaryd("health").stdout)
+
+
+    def test_health_runs_the_probe_under_the_units_and_fails_on_each_thing_a_check_needs(self):
+        self.systemctl()
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        self.canaryd("tick")
+        p = self.canaryd("health")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("probe: account 243891825325, describe-alarms, gh version 2.62.0", p.stdout)
+        self.write(self.env["FAIL_ALARMS"], "")
+        p = self.canaryd("health")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("the probe failed: cloudwatch describe-alarms: An error occurred (AccessDenied)", p.stdout)
+        os.remove(self.env["FAIL_ALARMS"])
+        p = self.canaryd("health", STS_ACCOUNT="111111111111")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("sts get-caller-identity: 111111111111, not 243891825325", p.stdout)
+        self.assertFalse(self.state()["probe"]["ok"])
+        self.write(os.path.join(self.bin, "systemctl"), '#!/bin/sh\ncase "$1 $2" in "is-active "*.timer) echo active ;; *) exit 5 ;; esac\n', 0o755)
+        self.assertIn("the probe did not run (systemctl start superci-canary-probe.service: exit 5", self.canaryd("health").stdout)
+
+
+class Units(unittest.TestCase):
+    """The units canary-install.sh installs: what they run, as whom, how often."""
+
+    def unit(self, name):
+        c = configparser.ConfigParser(strict=False, interpolation=None)
+        c.optionxform = str
+        c.read(os.path.join(DEPLOY, name))
+        return c
+
+    def env(self, name):
+        """Every Environment= line of a unit (systemd adds them up; configparser would keep only the last)."""
+        out = {}
+        with open(os.path.join(DEPLOY, name)) as fh:
+            for line in fh:
+                if line.startswith("Environment="):
+                    for kv in line[len("Environment="):].split():
+                        k, _, v = kv.partition("=")
+                        out[k] = v
+        return out
+
+    def test_the_tick_runs_a_minute_after_the_last_ended_and_once_soon_after_install(self):
+        t = self.unit("superci-canary.timer")["Timer"]
+        self.assertEqual(t["OnUnitInactiveSec"], "60s", "a minute after the last tick ended: a long check never stacks a second tick")
+        self.assertIn("OnActiveSec", t, "a timer just enabled has no last run to count from")
+        self.assertIn("OnBootSec", t)
+        o = self.unit("superci-canary-observe.timer")["Timer"]
+        self.assertEqual(o["OnUnitActiveSec"], "60s")
+
+    def test_the_services_run_canaryd_on_the_listener_token_and_the_instance_role(self):
+        for name, cmd in (("superci-canary.service", "tick"), ("superci-canary-observe.service", "observe")):
+            s = self.unit(name)
+            self.assertEqual(s["Service"]["Type"], "oneshot")
+            self.assertEqual(s["Service"]["ExecStart"].split()[-1], cmd)
+            self.assertIn("/opt/superci-canary/tools/gate/canaryd.py", s["Service"]["ExecStart"])
+            self.assertEqual(s["Service"]["StateDirectory"], "superci-canary")
+            self.assertEqual(s["Service"]["User"], "superci-canary")
+            env = self.env(name)
+            self.assertEqual(env["SUPERCI_TOKEN_LOCAL"], "1", "the token is asked of the listener's own endpoint")
+            self.assertEqual(env["AWS_CONFIG_FILE"], "/opt/superci-canary/aws-config")
+            self.assertEqual(env["CANARY_STATE_S3"], "s3://superci-pull-243891825325/canary-state/state.json")
+            self.assertGreaterEqual(int(env["EVERY"]), 600)
+            self.assertTrue(env["PATH"].startswith("/opt/superci-canary/bin:"), "canary.sh's python3 is the one the install links")
+            for secret in ("GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "ON_ROLLBACK"):
+                self.assertNotIn(secret, env)
+
+    def test_the_probe_runs_as_the_tick_does(self):
+        tick, probe = self.unit("superci-canary.service")["Service"], self.unit("superci-canary-probe.service")["Service"]
+        self.assertEqual(probe["Type"], "oneshot")
+        self.assertEqual(probe["ExecStart"], tick["ExecStart"].rsplit(" ", 1)[0] + " probe")
+        for k in ("User", "DynamicUser", "StateDirectory"):
+            self.assertEqual(probe[k], tick[k], k)
+        self.assertEqual(self.env("superci-canary-probe.service"), self.env("superci-canary.service"), "the same environment, so it fails when a tick would")
+        self.assertNotIn("Install", self.unit("superci-canary-probe.service"), "started by health alone, never by a timer or at boot")
+
+    def test_the_aws_profile_has_no_keys_so_the_instance_role_answers(self):
+        c = configparser.ConfigParser()
+        c.read(os.path.join(DEPLOY, "canary-aws-config"))
+        self.assertEqual(dict(c["profile ci-runners"]), {"region": "us-east-1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

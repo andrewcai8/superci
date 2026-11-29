@@ -13,6 +13,38 @@ export SUPERCI_TEST=1 PARITY_SSH=$here/testdata/parity-ssh PARITY_PROBE=$T/probe
 cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
 mkdir -p "$FAKE_AWS" "$FAKE_HOST/usr/local/bin" "$FAKE_HOST/tmp"
 printf '#!/bin/sh\nexit 0\n' > "$FAKE_HOST/usr/local/bin/superci-pull-sync"; chmod 755 "$FAKE_HOST/usr/local/bin/superci-pull-sync"
+# The canary's install (canary-install.sh) on the fake host: under $FAKE_HOST (CANARY_ROOT), every package already there (rpm), and a systemd
+# that logs each call, keeps each unit's state in $FAKE_HOST/systemd, and, when the observe service starts, stands for both canary units
+# having run: it stamps the state's last observation and last tick with the time now (keeping the rest of the state). Starting the probe
+# service runs the installed canaryd.py probe for real, over the fake aws and a gh that answers its version ($FAKE_HOST/no-gh: gh is missing).
+mkdir -p "$T/bin"
+cat > "$T/bin/systemctl" << 'SH'
+#!/bin/bash
+echo "$*" >> "$FAKE_HOST/systemctl.log"
+S=$FAKE_HOST/systemd; mkdir -p "$S"
+case "$1" in
+  enable) shift; [ "$1" = --now ] && shift; for u; do echo active > "$S/$u"; done ;;
+  start) [ "$2" = superci-canary-probe.service ] && { PATH="$FAKE_HOST/probe-bin:$PATH" CANARY_STATE=$FAKE_HOST/var/lib/superci-canary CANARY_STATE_S3= \
+      python3 -B "$FAKE_HOST/opt/superci-canary/tools/gate/canaryd.py" probe > /dev/null || exit 1; }
+    [ "$2" = superci-canary-observe.service ] && python3 -I -c '
+import json, os, sys, time
+p = sys.argv[1]
+os.makedirs(os.path.dirname(p), exist_ok=True)
+s = json.load(open(p)) if os.path.exists(p) else {"v": 1, "keys": {}, "outbox": [], "recent": []}
+t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+s["jobs"], s["ticked"] = {"value": [], "updated_at": t, "at": t}, {"at": t, "done": t, "every": 900}
+json.dump(s, open(p, "w"))
+' "$FAKE_HOST/var/lib/superci-canary/state.json" ;;
+  is-active) cat "$S/$2" 2> /dev/null || echo inactive ;;
+esac
+exit 0
+SH
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/rpm"
+printf '#!/bin/sh\necho "dnf $*" >> "$FAKE_HOST/systemctl.log"\n' > "$T/bin/dnf"
+mkdir -p "$FAKE_HOST/probe-bin"
+printf '#!/bin/sh\n[ -e "$FAKE_HOST/no-gh" ] && { echo "gh: command not found" >&2; exit 127; }\necho "gh version 2.62.0 (fake)"\n' > "$FAKE_HOST/probe-bin/gh"
+chmod 755 "$T/bin/systemctl" "$T/bin/rpm" "$T/bin/dnf" "$FAKE_HOST/probe-bin/gh"
+export PATH=$T/bin:$PATH CANARY_ROOT=$FAKE_HOST CANARY_PYTHON=$(command -v python3)
 failed=0
 check() { if [ "$1" = 0 ]; then echo "ok    $2"; else echo "FAIL  $2"; failed=1; fi; }
 ok() { local name=$1; shift; out=$("$@" 2>&1); local rc=$?; check $rc "$name"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'; }
@@ -43,8 +75,12 @@ printf '#!/bin/sh\n# %s\ncase "$1" in -version) echo %s ;; -validate) cat > /dev
 for a in amd64 arm64; do printf '#!/bin/sh\necho %s\n' "$C" > "$R/cache/bin/pullcache-linux-$a"; done
 printf 'bootstrap %s\n' "$C" > "$T/bootstrap"; (cd "$T" && python3 -I -m zipfile -c "$R/cache/bin/pullcache-lambda-arm64.zip" bootstrap)
 chmod 755 "$R"/listener/bin/* "$R"/cache/bin/*
-for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf; do
+for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf \
+  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service canary-install.sh canary-aws-config; do
   cp "$W/pull/deploy/$f" "$R/listener/deploy/$f"
+done
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
+  mkdir -p "$(dirname "$R/listener/$f")"; cp "$W/pull/$f" "$R/listener/$f"
 done
 cp "$W/pull/deploy/override.json" "$R/listener/config/config.json"
 cp "$W/pull/cache/deploy/machine-up.sh" "$R/cache/bin/up.sh"
@@ -435,6 +471,55 @@ ok "release.sh releases the listener" env SSH="$here/testdata/ssh" "$D/release.s
 [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["parity"])' "$FAKE_AWS/s3/superci-pull-243891825325/bin/RELEASE.json")" = passed ]
 check $? "and its RELEASE.json records that the parity check passed"
 cmp -s "$R/listener/bin/superci-pull" "$FAKE_HOST/usr/local/bin/superci-pull"; check $? "the listener runs the released binary"
+# The canary: installed from the bucket by the release, its timers started and one observation run, and verify-release.sh checks it.
+CH=$FAKE_HOST/opt/superci-canary
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/timeline/timeline.py tools/timeline/apptoken.py; do cmp -s "$W/pull/$f" "$CH/$f" || echo "differs: $f"; done | grep -q . ; check $((1 - $?)) "release.sh installs the canary's tools on the listener, as the commit has them"
+units_ok() { for u in superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service; do cmp -s "$W/pull/deploy/$u" "$FAKE_HOST/etc/systemd/system/$u" || return 1; done; }
+cmp -s "$W/pull/deploy/canary-aws-config" "$CH/aws-config" && [ "$(readlink "$CH/bin/python3")" = "$CANARY_PYTHON" ] && units_ok
+check $? "and its units, its AWS profile and its python3"
+grep -qxF "enable --now superci-canary-observe.timer superci-canary.timer" "$FAKE_HOST/systemctl.log" && grep -qxF "start superci-canary-observe.service" "$FAKE_HOST/systemctl.log" &&
+  [ "$(grep -n 'daemon-reload' "$FAKE_HOST/systemctl.log" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'enable --now superci-canary' "$FAKE_HOST/systemctl.log" | tail -1 | cut -d: -f1)" ]
+check $? "and reloads systemd, then enables and starts both timers and runs one observation"
+out=$(env SSH="$here/testdata/ssh" "$D/verify-release.sh" listener 2>&1); grep -qE "^ok    canary: timers active, SUPERCI_JOBS observed [0-9]+ s ago" <<< "$out"
+check $? "verify-release.sh says the canary's timers are active and it ran within 180 s"; grep -q "^ok    canary" <<< "$out" || grep canary <<< "$out" | sed 's/^/      /'
+CV() { env CANARY_TRIES=1 SSH="$here/testdata/ssh" "$D/verify-release.sh" listener; }
+echo inactive > "$FAKE_HOST/systemd/superci-canary.timer"
+refuses "verify-release.sh fails a canary whose tick timer is not active" "canary: superci-canary.timer is inactive" CV
+echo active > "$FAKE_HOST/systemd/superci-canary.timer"
+python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["jobs"]["at"] = s["ticked"]["at"] = "2026-11-28T00:00:00Z"; json.dump(s, open(p, "w"))' "$FAKE_HOST/var/lib/superci-canary/state.json"
+refuses "verify-release.sh fails a canary that has not observed SUPERCI_JOBS or ticked for 3 minutes" "observe last read SUPERCI_JOBS" CV
+out=$(CV 2>&1); grep -qF "the last tick began" <<< "$out"; check $? "and names the stale tick too"
+"$here/testdata/ssh" "systemctl start superci-canary-observe.service"
+out=$(CV 2>&1); grep -qE "^ok    canary: .*probe: account 243891825325, describe-alarms, gh version 2.62.0" <<< "$out"
+check $? "verify-release.sh runs the canary's probe under its unit: the role is ci-runners, the alarms are read, gh runs"; grep -q "^ok    canary" <<< "$out" || grep canary <<< "$out" | sed 's/^/      /'
+touch "$FAKE_HOST/no-gh"
+refuses "verify-release.sh fails a canary whose probe cannot run gh, though its timers are active and fresh" "canary: the probe failed: gh --version: gh: command not found" CV
+rm -f "$FAKE_HOST/no-gh"
+# A release keeps the canary's state: the install writes nothing under /var/lib/superci-canary.
+python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["keys"]["test-go"] = {"since": "2026-11-28T03:45:12Z"}; json.dump(s, open(p, "w"))' "$FAKE_HOST/var/lib/superci-canary/state.json"
+rm -f "$R/listener/bin/RELEASE.json"
+# The install script is fetched into a file mktemp makes: a fixed /tmp/canary-install.sh that another user made (here a link to a file of
+# theirs) is neither written through nor run.
+echo "theirs" > "$T/victim"; ln -sfn "$T/victim" "$FAKE_HOST/tmp/canary-install.sh"
+ok "release.sh releases the listener again" env SSH="$here/testdata/ssh" "$D/release.sh" "$R" "$here/testdata/ssh"
+[ "$(cat "$T/victim")" = theirs ] && [ -L "$FAKE_HOST/tmp/canary-install.sh" ] && ! ls "$FAKE_HOST"/tmp/canary-install.???????? > /dev/null 2>&1
+check $? "and fetched canary-install.sh into a file of its own, not through a /tmp/canary-install.sh it did not make, and removed it"
+rm -f "$FAKE_HOST/tmp/canary-install.sh"
+[ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["keys"]["test-go"]["since"])' "$FAKE_HOST/var/lib/superci-canary/state.json")" = 2026-11-28T03:45:12Z ]
+check $? "and the canary's state, a key's SINCE in it, is as it was"
+# canary-install.sh takes no file whose sha256 is not RELEASE.json's.
+L0=$FAKE_AWS/s3/superci-pull-243891825325; cp "$L0/tools/gate/canaryd.py" "$T/canaryd.py"; echo '# edit' >> "$L0/tools/gate/canaryd.py"; cp "$CH/tools/gate/canaryd.py" "$T/installed.py"
+cp "$L0/deploy/canary-install.sh" "$FAKE_HOST/tmp/ci-install.sh"
+refuses "canary-install.sh refuses a tool whose sha256 is not RELEASE.json's" "tools/gate/canaryd.py has sha256" "$here/testdata/ssh" "bash /tmp/ci-install.sh superci-pull-243891825325"
+cmp -s "$T/installed.py" "$CH/tools/gate/canaryd.py"; check $? "and installs nothing"
+refuses "verify-release.sh finds the edited tool in the bucket" "tools/gate/canaryd.py: sha256" CV
+cp "$T/canaryd.py" "$L0/tools/gate/canaryd.py"
+# The canary reads CloudWatch and Logs Insights and writes its state with the listener's role: a role without its statements is refused before any upload.
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["Statement"]=[s for s in d["Statement"] if s["Sid"] != "CanaryReads"]; print(json.dumps(d))' "$here/listener-policy.json" > "$FAKE_AWS/role-policy.json"
+cp "$L0/bin/RELEASE.json" "$T/released.canary"; : > "$FAKE_AWS/calls.log"; rm -f "$R/listener/bin/RELEASE.json"
+refuses "release.sh refuses when the listener's role lacks a Canary statement" "the listener role lacks or differs in CanaryReads (listener-policy.json); run pull/deploy/canary-iam.sh --dry-run, then canary-iam.sh" "$D/release.sh" "$R" "$here/testdata/ssh"
+cmp -s "$L0/bin/RELEASE.json" "$T/released.canary" && ! grep -q 's3 cp .*s3://superci-pull-243891825325' "$FAKE_AWS/calls.log"; check $? "and uploaded nothing"
+rm "$FAKE_AWS/role-policy.json"
 ok "cache/deploy/release.sh releases the cache, through cache/deploy/up.sh" "$W/pull/cache/deploy/release.sh" "$R"
 [ "$(cat "$FAKE_AWS/lambda/us-east-2/superci-pull-cache-mirror")" = "$(python3 -I -c 'import base64,hashlib,sys; print(base64.b64encode(hashlib.sha256(open(sys.argv[1],"rb").read()).digest()).decode())' "$R/cache/bin/pullcache-lambda-arm64.zip")" ]
 check $? "the functions run the released zip"
@@ -453,15 +538,17 @@ chmod +x "$T/eicbin/ssh"
 VS() { env IC_BACKOFF=0 PATH="$T/eicbin:$PATH" SSH="$D/ssh.sh" "$D/verify-release.sh" listener; }
 : > "$FAKE_AWS/calls.log"
 ok "verify-release.sh passes the listener check over ssh.sh" VS
-[ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 1 ]; check $? "with one key push"
+# Two ssh calls (#111): the listener's binary, then the canary's health (canaryd.py health), one key push each.
+[ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 2 ]; check $? "with one key push for each of its two ssh calls"
 : > "$FAKE_AWS/calls.log"; printf 'ServiceException\n' > "$FAKE_AWS/eic-fail"
 out=$(VS 2>&1); rc=$?
-[ $rc = 0 ] && grep -qF "ok    listener runs $C" <<< "$out" && grep -qF 'attempt 1 of 4 failed (ServiceException)' <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 2 ]
+[ $rc = 0 ] && grep -qF "ok    listener runs $C" <<< "$out" && grep -qF 'attempt 1 of 4 failed (ServiceException)' <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 3 ]
 check $? "verify-release.sh passes it when the first key push fails with a ServiceException, the push made again"; [ $rc = 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 : > "$FAKE_AWS/calls.log"; printf 'AccessDeniedException\nServiceException\n' > "$FAKE_AWS/eic-fail"
 out=$(VS 2>&1); rc=$?
-[ $rc != 0 ] && grep -qF "FAIL  listener runs sha256 , -version none" <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 1 ]
-check $? "and still fails it when the push is refused, with one push"
+[ $rc != 0 ] && grep -qF "FAIL  listener runs sha256 , -version none" <<< "$out" && [ "$(grep -c send-ssh-public-key "$FAKE_AWS/calls.log")" = 3 ]
+# The refused push is not tried again (1); the canary's health check then pushes its own key, which the fake fails once more with a ServiceException (2).
+check $? "and still fails it when the push is refused, that push made once"
 rm -f "$FAKE_AWS/eic-fail"
 W 'hibs()'
 ok "verify-release.sh passes the release with the hibernated pool's templates present" env SSH="$here/testdata/ssh" "$D/verify-release.sh" all

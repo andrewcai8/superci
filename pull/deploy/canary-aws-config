@@ -1,0 +1,4 @@
+# The canary's AWS profile on the listener. canary.sh and gate.py call `aws --profile ci-runners`; this profile holds no keys,
+# so the CLI takes the listener's instance role (superci-pull: listener-policy.json, its Canary statements).
+[profile ci-runners]
+region = us-east-1

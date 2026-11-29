@@ -1,0 +1,11 @@
+[Unit]
+Description=superci-pull canary: a tick a minute after the last one ended (each job is checked at once, then every EVERY seconds)
+
+[Timer]
+OnBootSec=2min
+OnActiveSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

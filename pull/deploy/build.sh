@@ -6,6 +6,7 @@
 #   listener/bin/superci-pull    the listener, tested first
 #   listener/bin/superci-shim    the identity hosts' bin/Runner.Worker (linux amd64: they run the machines' image)
 #   listener/deploy/*            its units and scripts, listener/config/config.json its override (deploy/override.json)
+#   listener/tools/*             the canary the listener runs on its own timers (tools/gate/canaryd.py: canary.sh, gate.py, timeline)
 #   cache/bin/pullcache-linux-{amd64,arm64}, cache/bin/pullcache-lambda-arm64.zip, cache/bin/up.sh (cache/deploy/machine-up.sh)
 #   cache/bin/warm/<label>.list  each size's read set (readsets/<label>.list), the image files a machine reads while it waits
 # Each Go binary carries the commit (-X main.revision; -trimpath keeps it out of `go version -m`): `superci-pull
@@ -68,8 +69,12 @@ $S 'tar -C /tmp/out -cf - .' | tar -C "$tmp/out" -xf -
 install -m 755 "$tmp/out/superci-pull" "$OUT/listener/bin/superci-pull"
 install -m 755 "$tmp/out/superci-shim" "$OUT/listener/bin/superci-shim"
 for f in pullcache-linux-amd64 pullcache-linux-arm64 pullcache-lambda-arm64.zip; do install -m 755 "$tmp/out/$f" "$OUT/cache/bin/$f"; done
-for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf; do
+for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer superci-pull-health.service superci-pull-health.timer sync.sh health.sh cloudwatch-agent.json logrotate.conf \
+  superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service canary-install.sh canary-aws-config; do
   install -m 644 "$src/deploy/$f" "$OUT/listener/deploy/$f"
+done
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
+  install -D -m 644 "$src/$f" "$OUT/listener/$f"
 done
 install -m 644 "$src/deploy/override.json" "$OUT/listener/config/config.json"
 install -m 644 "$src/cache/deploy/machine-up.sh" "$OUT/cache/bin/up.sh"
