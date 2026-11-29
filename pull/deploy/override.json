@@ -3,7 +3,7 @@
     "superci-4cpu": {
       "cpu": 4,
       "split": 1,
-      "max": 400,
+      "max": 800,
       "disk_gb": 60,
       "disk_mbps": 1000,
       "disk_iops": 4000,
@@ -19,7 +19,7 @@
     "superci-8cpu": {
       "cpu": 8,
       "split": 1,
-      "max": 600,
+      "max": 900,
       "disk_gb": 80,
       "types": [
         "m8a.2xlarge"
@@ -34,5 +34,7 @@
     "by_size": {
       "superci-8cpu": {"quantile": 0.99, "window_minutes": 60}
     }
-  }
+  },
+  "on_demand_weights": true,
+  "regions": {"us-east-1": 0}
 }

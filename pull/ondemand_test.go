@@ -96,11 +96,18 @@ func TestTheOnDemandSizesFitTheAccountsOnDemandQuota(t *testing.T) {
 	}
 }
 
-// On demand, unit-tests' day costs more than its spot did; the caps leave it room (Blacksmith's unit-tests were about
-// 1,343 USD a day, which this replaces): a cap reached stops every superci job until the day turns.
-func TestTheCapsLeaveUnitTestsOnDemandRoom(t *testing.T) {
+// expectedDayUSD is the full 4cpu+8cpu move's expected AWS spend a day with no hibernated reserve: the replay of the real
+// Nov 15-28 legs under autopool with cold top-ups (about 3.3k USD for the 60-key list plus about 0.1k for the identity
+// hosts). A cap reached stops pool launches (soft) and at 110% fails every waiting job (hard), so the caps must clear a
+// normal day and month with margin; the canary's spend-capped rollback moves the jobs back to Blacksmith before the hard stop.
+const expectedDayUSD = 3400
+
+func TestTheCapsLeaveTheFullMoveRoom(t *testing.T) {
 	c := shippedConfig(t)
-	if c.DailyUSD != 3000 || c.MonthlyUSD != 45000 {
-		t.Fatalf("caps %v a day and %v a month, want 3000 and 45000", c.DailyUSD, c.MonthlyUSD)
+	if c.DailyUSD < 1.4*expectedDayUSD {
+		t.Fatalf("daily cap %v USD is under 1.4x the full move's expected day (%v USD): a normal weekday would trip it", c.DailyUSD, float64(expectedDayUSD))
+	}
+	if c.MonthlyUSD < 1.4*30*expectedDayUSD {
+		t.Fatalf("monthly cap %v USD is under 1.4x the full move's expected month (%v USD)", c.MonthlyUSD, 30.0*expectedDayUSD)
 	}
 }
