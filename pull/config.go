@@ -68,6 +68,9 @@ type Config struct {
 	// Auto sizes the running pool's floor and the hibernated reserve of the dispatch sizes it names by the hour, from
 	// the jobs each handed out over its last days (autoscale.go). A size it does not name runs on pools and hibernated.
 	Auto AutoRule `json:"autoscale"`
+	// AutoPool sizes the running pool of the dispatch sizes it names from their own recent jobs, with hysteresis, and
+	// gives them autoscale's draw rule (autopool.go). It leaves their hibernated reserve alone.
+	AutoPool AutoPoolRule `json:"autopool"`
 }
 
 // SizeConfig is one runner size: the label jobs ask for is its key (superci-<cpu>cpu).
@@ -360,7 +363,10 @@ func (c Config) validate() error {
 	if c.JobMinutes <= 0 || c.MaxAgeHours <= 0 {
 		return errors.New("config: job_minutes and max_age_hours must be positive")
 	}
-	return c.Auto.validate(c.Sizes)
+	if err := c.Auto.validate(c.Sizes); err != nil {
+		return err
+	}
+	return c.AutoPool.validate(c.Sizes)
 }
 
 // job is the longest a job may run: its timeout and a margin.

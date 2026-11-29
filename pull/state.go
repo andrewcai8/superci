@@ -753,21 +753,7 @@ func (s *State) Burst(now time.Time, r PoolRule) int {
 
 // burst is Burst for a set that started at started.
 func (s *meter) burst(now, started time.Time, r PoolRule) int {
-	s.arrivals = since(s.arrivals, now.Add(-r.window()))
-	launch := s.launchTime(r.ready())
-	counts := make([]int, len(s.arrivals))
-	lo := 0
-	for i, a := range s.arrivals {
-		for lo < i && !s.arrivals[lo].After(a.Add(-launch)) {
-			lo++
-		}
-		counts[i] = i - lo + 1
-	}
-	n := 0
-	if len(counts) > 0 {
-		slices.Sort(counts)
-		n = counts[min(len(counts)-1, int(r.Quantile*float64(len(counts))))]
-	}
+	n := s.burstAt(now, r.window(), r.Quantile, s.launchTime(r.ready()))
 	s.held = append(s.held, heldPool{now, n})
 	i := 0
 	for i < len(s.held) && now.Sub(s.held[i].at) > r.hold() {
@@ -778,6 +764,25 @@ func (s *meter) burst(now, started time.Time, r PoolRule) int {
 		n = max(n, h.n)
 	}
 	return max(n, s.carriedIn(now, started, r))
+}
+
+// burstAt is the burst of the arrivals of the last window, which it keeps (older ones are dropped): for each, the
+// arrivals within launch up to and including it, at quantile q of them. 0 with none.
+func (s *meter) burstAt(now time.Time, window time.Duration, q float64, launch time.Duration) int {
+	s.arrivals = since(s.arrivals, now.Add(-window))
+	counts := make([]int, len(s.arrivals))
+	lo := 0
+	for i, a := range s.arrivals {
+		for lo < i && !s.arrivals[lo].After(a.Add(-launch)) {
+			lo++
+		}
+		counts[i] = i - lo + 1
+	}
+	if len(counts) == 0 {
+		return 0
+	}
+	slices.Sort(counts)
+	return counts[min(len(counts)-1, int(q*float64(len(counts))))]
 }
 
 // carriedIn is the burst the last listener saw while this one is within its first window: after it, the jobs this
