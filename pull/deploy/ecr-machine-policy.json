@@ -4,10 +4,10 @@
     { "Sid": "EcrToken", "Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*" },
     { "Sid": "EcrRead", "Effect": "Allow", "Action": ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"],
       "Resource": [
-        "arn:aws:ecr:us-east-1:243891825325:repository/ecr-public/*", "arn:aws:ecr:us-east-2:243891825325:repository/ecr-public/*",
+        "arn:aws:ecr:us-east-1:243891825325:repository/ecr-public/docker/library/*", "arn:aws:ecr:us-east-2:243891825325:repository/ecr-public/docker/library/*",
         "arn:aws:ecr:us-east-1:243891825325:repository/dockerhub/*", "arn:aws:ecr:us-east-2:243891825325:repository/dockerhub/*"
       ] },
     { "Sid": "EcrPullThrough", "Effect": "Allow", "Action": ["ecr:BatchImportUpstreamImage", "ecr:CreateRepository"],
-      "Resource": ["arn:aws:ecr:us-east-1:243891825325:repository/ecr-public/*", "arn:aws:ecr:us-east-2:243891825325:repository/ecr-public/*"] }
+      "Resource": ["arn:aws:ecr:us-east-1:243891825325:repository/ecr-public/docker/library/*", "arn:aws:ecr:us-east-2:243891825325:repository/ecr-public/docker/library/*"] }
   ]
 }

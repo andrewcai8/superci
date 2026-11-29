@@ -122,6 +122,50 @@ func TestTokensFetchOnceRefreshBeforeExpiryAndBackOffAfterAFailure(t *testing.T)
 	}
 }
 
+// Review round 1 of #130: a fetch that hangs for its whole Timeout (ECR or IMDS not answering) must still leave the full
+// Backoff after it, or each queued pull waits out a hung fetch of its own before Docker falls back to Docker Hub.
+func TestTokensBackOffCountsFromTheEndOfAHungFetch(t *testing.T) {
+	c := &clock{now: time.Unix(1_800_000_000, 0)}
+	tk := &Tokens{Refresh: time.Hour, Backoff: 10 * time.Second, Timeout: 10 * time.Second, Now: c.Now, Source: func(ctx context.Context) (Token, error) {
+		c.now = c.now.Add(10 * time.Second) // hangs until its deadline
+		return Token{}, context.DeadlineExceeded
+	}}
+	for i := 0; i < 5; i++ {
+		if _, err := tk.Get(context.Background()); err == nil {
+			t.Fatal("Get with a hanging source answered no error")
+		}
+	}
+	if tk.Fetches() != 1 {
+		t.Fatalf("5 Gets after one hung fetch made %d fetches, want 1: the backoff began when the fetch began", tk.Fetches())
+	}
+	c.now = c.now.Add(9 * time.Second)
+	if tk.Get(context.Background()); tk.Fetches() != 1 {
+		t.Fatalf("9 s after the hung fetch ended, Get fetched again (%d fetches)", tk.Fetches())
+	}
+	c.now = c.now.Add(2 * time.Second)
+	if tk.Get(context.Background()); tk.Fetches() != 2 {
+		t.Fatalf("11 s after the hung fetch ended, Get did not fetch again (%d fetches)", tk.Fetches())
+	}
+}
+
+// Review round 1 of #130: a pull whose client went away must not be recorded as ECR failing.
+func TestTokensACancelledCallerDoesNotPoisonTheBackoff(t *testing.T) {
+	tk := &Tokens{Refresh: time.Hour, Backoff: 10 * time.Second, Timeout: time.Second, Now: time.Now, Source: func(ctx context.Context) (Token, error) {
+		if err := ctx.Err(); err != nil {
+			return Token{}, err
+		}
+		return Token{Auth: "tok", Endpoint: "https://ecr.example", Expires: time.Now().Add(12 * time.Hour)}, nil
+	}}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if tok, err := tk.Get(gone); err != nil || tok.Auth != "tok" {
+		t.Fatalf("Get for a client already gone = %v, %v: its cancellation reached the fetch", tok, err)
+	}
+	if tok, err := tk.Get(context.Background()); err != nil || tok.Auth != "tok" {
+		t.Fatalf("the next pull = %v, %v", tok, err)
+	}
+}
+
 func TestTokensRefuseAnEmptyToken(t *testing.T) {
 	tk := &Tokens{Refresh: time.Hour, Backoff: time.Second, Timeout: time.Second, Now: time.Now,
 		Source: func(context.Context) (Token, error) { return Token{Expires: time.Now().Add(time.Hour)}, nil }}

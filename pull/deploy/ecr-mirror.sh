@@ -11,8 +11,8 @@
 #     ecr-sync.sh copies by digest), with the same lifecycle; and the same lifecycle on every repository under ecr-public/
 #     and dockerhub/ that has another;
 #   - the inline policy ecr-mirror on the role superci-pull-cache-machine, which is ecr-machine-policy.json: the token,
-#     the three reads on ecr-public/* and dockerhub/*, and BatchImportUpstreamImage and CreateRepository (what a first
-#     pull through a rule needs) on ecr-public/* only. ecr:GetAuthorizationToken is on "*" because AWS has no resource-level
+#     the three reads on ecr-public/docker/library/* and dockerhub/*, and BatchImportUpstreamImage and CreateRepository
+#     (what a first pull through a rule needs) on ecr-public/docker/library/* only, the one path the mirror maps. ecr:GetAuthorizationToken is on "*" because AWS has no resource-level
 #     permission for it; the token opens only what the other statements grant. The role's other inline policy
 #     (superci-pull-cache-machine) is pull/cache/deploy/up.sh's, which every cache release puts again, so this one is a
 #     policy of its own and up.sh never overwrites it.

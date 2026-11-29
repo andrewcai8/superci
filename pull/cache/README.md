@@ -344,7 +344,7 @@ dockerd ◀── manifest; for a blob, ECR's 307 to S3, which dockerd follows i
 
 **Failure.** Docker tries a mirror first and takes Docker Hub after any error the mirror answers. Each failure here
 answers an error in seconds. An unmapped name gets 404 at once. An image not in ECR (a tag nobody copied) gets ECR's
-404. No token (the role lacks the right) gets 503 at once, and the token is not asked for again for 10 s. ECR refusing
+404. No token (the role lacks the right, or the fetch hangs to its 10 s limit) gets 503, and the token is not asked for again for 10 s after that fetch ended. ECR refusing
 the token gets 502 after one new token. ECR down gets 502 within 5 s to connect or 20 s for headers. A mirror that is not
 running refuses the connection. In each case the pull is the anonymous Docker Hub pull of today.
 
@@ -365,8 +365,9 @@ is imported again at its next pull. A pull-through tag follows its upstream, whi
 
 **AWS side.** `pull/deploy/ecr-mirror.sh` makes the rule, the template, the private repositories, their lifecycle,
 and the role's inline policy `ecr-mirror` (`pull/deploy/ecr-machine-policy.json`). That policy grants:
-`ecr:GetAuthorizationToken` on `*`, the only resource AWS accepts for it; the three reads on `ecr-public/*` and
-`dockerhub/*`; and `BatchImportUpstreamImage` and `CreateRepository` on `ecr-public/*` only. It is the role's second
+`ecr:GetAuthorizationToken` on `*`, the only resource AWS accepts for it; the three reads on `ecr-public/docker/library/*`
+and `dockerhub/*`; and `BatchImportUpstreamImage` and `CreateRepository` on `ecr-public/docker/library/*` only, the one
+path the mirror maps. It is the role's second
 inline policy. `deploy/up.sh` puts the first one at every cache release, which leaves this one in place. With no
 argument the script is a dry run that prints every difference and the exact calls. `--apply` makes those calls and reads
 everything back.

@@ -99,7 +99,7 @@ type Tokens struct {
 }
 
 // Get answers a token valid for at least Refresh more, fetching one when needed.
-func (t *Tokens) Get(ctx context.Context) (Token, error) {
+func (t *Tokens) Get(_ context.Context) (Token, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.Now()
@@ -109,7 +109,9 @@ func (t *Tokens) Get(ctx context.Context) (Token, error) {
 	if t.failed != nil && now.Sub(t.failedAt) < t.Backoff {
 		return Token{}, t.failed
 	}
-	ctx, cancel := context.WithTimeout(ctx, t.Timeout)
+	// The fetch is the mirror's, not the request's: a Docker client that goes away mid-fetch must not be recorded as
+	// ECR failing, which would answer every pull inside the backoff with that cancellation.
+	ctx, cancel := context.WithTimeout(context.Background(), t.Timeout)
 	defer cancel()
 	t.fetches++
 	tok, err := t.Source(ctx)
@@ -117,7 +119,9 @@ func (t *Tokens) Get(ctx context.Context) (Token, error) {
 		err = errors.New("ECR answered a token without a credential or an endpoint")
 	}
 	if err != nil {
-		t.failed, t.failedAt = fmt.Errorf("ECR token: %w", err), now
+		// The backoff counts from when the fetch ended. Counted from its start, a fetch that hung for Timeout (as long as
+		// Backoff) would leave no backoff at all, and every queued pull would wait out its own hung fetch in turn.
+		t.failed, t.failedAt = fmt.Errorf("ECR token: %w", err), t.Now()
 		return Token{}, t.failed
 	}
 	t.cur, t.failed = tok, nil
