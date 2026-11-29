@@ -22,6 +22,7 @@ import bisect
 import collections
 import concurrent.futures
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -284,23 +285,26 @@ class Cache:
         """The cached value of key, or fetch()'s. fresh skips the read and replaces the entry; worth(v), when given, decides whether a fetched value is stored at all."""
         f = os.path.join(self.path, hashlib.sha1(key.encode()).hexdigest() + ".json")
         if keep and not fresh and os.path.exists(f):
-            with open(f) as fh:
-                return json.load(fh)
+            with open(f, "rb") as fh:
+                data = fh.read()  # a hit leaves the mtime alone: an entry ages from its write, so a pruner by age (canaryd's day) fetches it again
+            return json.loads(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
         v = fetch()
         if keep and (worth is None or worth(v)):
-            with open(f + ".tmp", "w") as fh:
-                json.dump(v, fh)
+            with open(f + ".tmp", "wb") as fh:
+                fh.write(gzip.compress(json.dumps(v).encode(), 6))  # a run's jobs listing is about 1 MB of JSON and a tenth of that compressed
             os.replace(f + ".tmp", f)
         return v
 
 
 class GitHub:
     def __init__(self, repo, cache):
-        self.repo, self.cache, self.calls = repo, cache, 0
+        self.repo, self.cache, self.calls, self.guard = repo, cache, 0, None
 
     def api(self, path, keep=True, raw=False):
         def fetch():
             for attempt in range(4):
+                if self.guard is not None:
+                    self.guard()  # a read budget (gate.py's ReadBudget) refuses the call before it is made
                 self.calls += 1
                 p = AUTH.gh(["api", f"repos/{self.repo}/{path}"])
                 if not p.returncode:

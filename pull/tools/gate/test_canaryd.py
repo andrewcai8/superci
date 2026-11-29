@@ -37,7 +37,7 @@ case "$*" in
     esac ;;
   "variable set"*) for a; do last=$a; done; printf %s "$last" > "$JOBS"; date -u +%Y-%m-%dT%H:%M:%SZ > "$JOBS.updated"
     if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
-    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep 60
+    [ -n "${HANG_ON_WRITE-}" ] && /bin/sleep "${HANG_SECONDS:-60}"
     echo ok ;;
   "variable delete"*) rm -f "$JOBS"
     if [ -n "${CRASH_ON_WRITE-}" ] && [ ! -e "$CRASH_ON_WRITE" ]; then touch "$CRASH_ON_WRITE"; crash; fi
@@ -93,8 +93,9 @@ class Listener(unittest.TestCase):
             os.makedirs(d)
         for name, body in {"gh": GH, "crash": CRASH, "aws": AWS, "sleep": "#!/bin/sh\nexec /bin/sleep 0.1\n"}.items():
             self.write(os.path.join(self.bin, name), body, 0o755)
-        for f in ("canary.sh", "canaryd.py"):
-            shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
+        for f in ("canary.sh", "canaryd.py", "keymap.py", "readmodel.py", "keys.json"):
+            if os.path.exists(os.path.join(HERE, f)):  # (a tree from before the key map has the first two)
+                shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(self.root, "timeline", "apptoken.py"))
         shutil.copy(os.path.join(HERE, "..", "timeline", "timeline.py"), os.path.join(self.root, "timeline", "timeline.py"))
         self.gate(KEEP)
@@ -585,6 +586,23 @@ class Disk(Listener):
         self.assertIn(f"--cache {cache} job test-go", call, "gate.py caches where the prune bounds it")
         self.assertIn("SUPERCI_TIMELINE_LEGACY=0", call, "and never rebuilds a timeline from CloudTrail")
 
+    def test_a_cached_answer_read_again_still_ages_out_a_day_after_it_was_written(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
+        import timeline as T
+        self.route('["test-go"]')
+        self.canaryd("observe")
+        cache = os.path.join(self.env["CANARY_STATE"], "gate-cache")
+        c = T.Cache(cache)
+        c.get("actions/runs/1/attempts/1/jobs", lambda: {"jobs": ["first attempt"]})
+        [f] = [os.path.join(cache, n) for n in os.listdir(cache)]
+        t = time.time()
+        os.utime(f, (t - 23 * 3600, t - 23 * 3600))  # written 23 hours ago
+        self.assertEqual(c.get("actions/runs/1/attempts/1/jobs", lambda: self.fail("a hit fetches nothing")), {"jobs": ["first attempt"]})
+        m = os.stat(f).st_mtime
+        os.utime(f, (m - 2 * 3600, m - 2 * 3600))  # two hours go by
+        self.assertEqual(self.canaryd("tick").returncode, 0)
+        self.assertFalse(os.path.exists(f), "an answer read again is still dropped a day after its write, so a run re-run since is read anew")
+
     def test_a_tick_under_the_free_space_floor_runs_no_check_and_says_why(self):
         self.route('["test-go"]')
         self.canaryd("observe")
@@ -904,6 +922,270 @@ class Units(unittest.TestCase):
         c = configparser.ConfigParser()
         c.read(os.path.join(DEPLOY, "canary-aws-config"))
         self.assertEqual(dict(c["profile ci-runners"]), {"region": "us-east-1"})
+
+
+READY = "print('canary @JOB@: KEEP   [ramp: ready]')\n"
+ARGS = "import os, sys\nopen(os.environ['GATE_CALLS'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\nprint('canary: KEEP')\n"
+
+
+class OwnWorkflow(Listener):
+    """At about 120 keys from about 50 workflows, each key is judged against the runs of its own workflow and job (keys.json, keymap.py)."""
+
+    def calls(self):
+        with open(self.env["GATE_CALLS"]) as fh:
+            return fh.read().splitlines()
+
+    def test_two_keys_of_two_workflows_are_each_judged_against_their_own_workflow_and_job(self):
+        self.route('["unit-tests@50","aura-code-ci/gates@50"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), ARGS)
+        self.canaryd("tick")
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        ut = next(c for c in calls if "--split 50" in c and "unit-tests" in c)
+        ac = next(c for c in calls if c is not ut)
+        self.assertIn("job unit-tests --workflow lint-test-backend.yml --job-name unit-tests", ut)
+        self.assertIn("job gates --workflow aura-code-ci.yml --job-name types + lint + format + test + build", ac,
+                      "a qualified key is its workflow's job id, its legs named as GitHub names them")
+        self.assertIn("--min-remaining 1500", ac, "the gate stops reading at the floor too")
+        tick = self.state()["ticked"]["at"]
+        self.assertIn(f"--share-tick {int(D.epoch(tick))}", ac, "the checks of one tick share their GitHub reads")
+
+    def test_a_key_the_map_does_not_resolve_is_not_judged_and_says_why(self):
+        self.route('["acid-ci@50","no-such-job@50"]')
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls(), [], "neither key is checked against a workflow that is not its own")
+        k = self.state()["keys"]
+        self.assertEqual((k["acid-ci"]["last"]["outcome"], k["acid-ci"]["nocheck"]), ("nocheck", 1))
+        self.assertIn("acid-ci.yml runs on its own (pull_request) and when 1 jobs call it", k["acid-ci"]["last"]["text"])
+        self.assertIn("no-such-job is not in keys.json", k["no-such-job"]["last"]["text"])
+        self.assertEqual({d["Dimensions"][0]["Value"]: d["Value"] for d in self.metrics("CanaryNoCheckTicks")}, {"acid-ci": 1, "no-such-job": 1},
+                         "a key never judged pages as any key with no check does")
+        self.assertNotIn("promote", self.state(), "and nothing promotes it")
+
+    def test_the_checks_of_a_tick_go_workflow_by_workflow(self):
+        self.route('["unit-tests@50","aura-code-ci/gates@50","mind-snapshot@50","docker@50"]')
+        self.canaryd("observe")
+        self.write(os.path.join(self.root, "gate", "gate.py"), ARGS)
+        self.canaryd("tick")
+        wfs = [c.split("--workflow ")[1].split()[0] for c in self.calls()]
+        self.assertEqual(sorted(set(wfs)), ["aura-code-ci.yml", "lint-test-backend.yml"], wfs)
+        self.assertEqual(wfs, [wfs[0]] * 2 + [wfs[2]] * 2, "the two keys of each workflow one after the other")
+
+
+class Promote(Listener):
+    """A split whose check says KEEP with the gate's ramp rule met goes to the whole job, in one write per tick."""
+
+    def tick_alone(self, **extra):
+        """A tick in a process group of its own, as the timer starts it: a crash (kill -9 0 in a gh it runs) takes canaryd and nothing else."""
+        return subprocess.run([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), "tick"], env=dict(self.env, **extra),
+                              capture_output=True, text=True, timeout=120, start_new_session=True)
+
+    def jobs(self):
+        with open(self.env["JOBS"]) as fh:
+            return json.load(fh)
+
+    def test_a_ramp_ready_keep_at_50_promotes_the_key_once_and_it_is_still_checked(self):
+        self.route('["test-go","unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["test-go", "unit-tests@50"], []), "a KEEP short of the ramp rule keeps the split")
+        self.age("unit-tests", 600)
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go", "unit-tests"])
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        k = self.state()["keys"]["unit-tests"]
+        self.assertEqual([(p["entry"], p["after"]) for p in k["promotions"]], [("unit-tests@50", ["test-go", "unit-tests"])])
+        self.assertEqual([d["Dimensions"][0]["Value"] for d in self.metrics("CanaryPromote")], ["unit-tests"])
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls()[-1], "unit-tests", "the key at 100% is checked again at once")
+        self.assertEqual(len(self.writes()), 1, "and never promoted twice")
+        self.assertEqual(len(self.state()["keys"]["unit-tests"]["promotions"]), 1, "its promotion survives observe's new routing")
+        self.gate(HARM)
+        self.age("unit-tests", 600)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go"], "a promoted key still rolls back")
+
+    def test_a_crash_between_the_write_and_its_record_promotes_once(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        died = self.tick_alone(CRASH_ON_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.assertEqual(self.jobs(), ["unit-tests"], "the write landed")
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "and its record did not")
+        self.assertEqual(self.tick_alone().returncode, 0)
+        self.assertEqual(self.tick_alone().returncode, 0)
+        self.assertEqual(len(self.writes()), 1, "the next tick's fresh read finds the key plain and writes nothing")
+        self.assertEqual(len(self.state()["keys"]["unit-tests"]["promotions"]), 1)
+        self.assertEqual(len(self.metrics("CanaryPromote")), 1)
+        self.assertEqual(self.state().get("promote"), {})
+
+    def test_three_promotions_in_one_tick_are_one_write(self):
+        self.route('["test-go@50","unit-tests@50","mind-snapshot@50","verify-tools"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go", "unit-tests", "mind-snapshot", "verify-tools"])
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        self.assertEqual(sorted(d["Dimensions"][0]["Value"] for d in self.metrics("CanaryPromote")), ["mind-snapshot", "test-go", "unit-tests"])
+
+    def test_a_key_rolled_back_before_its_promotion_is_written_is_not_promoted(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        died = self.tick_alone(CRASH_BEFORE_WRITE=os.path.join(self.tmp, "crashed"))
+        self.assertEqual(died.returncode, -9, died.stderr)
+        self.route('["test-go"]', "2026-11-28T05:00:00Z")  # taken out by hand (or rolled back) before the next tick
+        self.tick_alone()
+        self.assertEqual(self.jobs(), ["test-go"], "a promotion never puts back a key that left")
+        self.assertEqual(self.metrics("CanaryPromote"), [])
+        self.assertIn("promote-dropped", [r["outcome"] for r in self.state()["recent"]])
+
+
+    def test_a_promotion_never_undoes_the_spend_caps_rollback(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        s = self.state()
+        s["cap_inflight"] = {"at": D.iso(D.now()), "reason": "the listener's /state: spend.capped", "keys": ["unit-tests"], "before": '["unit-tests@50"]'}
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))  # observe marked its rollback and has yet to write it
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "no promotion is written while the cap's rollback is in flight")
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "it stays due")
+
+    def wait_for(self, what, done, p, limit=60):
+        """Polls until done() is true; fails with the tick's output when the tick ends first or limit seconds pass."""
+        end = time.monotonic() + limit
+        while not done():
+            if p.poll() is not None or time.monotonic() > end:
+                self.fail(f"{what} never came (tick exit {p.poll()}): {p.stderr.read() if p.poll() is not None else ''}")
+            time.sleep(0.05)
+
+    def test_a_promotion_is_written_when_its_workflows_checks_end_even_if_a_later_check_hangs_and_the_tick_is_killed(self):
+        self.route('["unit-tests@50","aura-code-ci/gates@50"]')  # lint-test-backend.yml and aura-code-ci.yml: aura-code-ci's goes first
+        self.canaryd("observe")
+        pgid = os.path.join(self.tmp, "hung-check-pgid")
+        self.gate(f"import time\nif job == 'unit-tests':\n    open({pgid!r}, 'w').write(str(os.getpgid(0)))\n    time.sleep(600)\n"
+                  + READY)
+        p = subprocess.Popen([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), "tick"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, 9))
+        self.wait_for("the second workflow's check", lambda: os.path.exists(pgid) and os.path.getsize(pgid), p)
+        # systemd's TimeoutStartSec stops the unit: its whole cgroup, the tick and the hung check's group, is killed
+        os.killpg(p.pid, 9)
+        with open(pgid) as fh:
+            os.killpg(int(fh.read()), 9)
+        p.communicate()
+        self.assertEqual(self.jobs(), ["unit-tests@50", "aura-code-ci/gates"],
+                         "the promotion was written once aura-code-ci.yml's checks ended, before the hung check of the next workflow")
+        s = self.state()
+        self.assertEqual([pr["entry"] for pr in s["keys"]["aura-code-ci/gates"]["promotions"]], ["aura-code-ci/gates@50"], "and recorded")
+        self.assertEqual([d["Dimensions"][0]["Value"] for d in s["outbox"] if d["MetricName"] == "CanaryPromote"], ["aura-code-ci/gates"])
+        self.assertEqual(s.get("promote"), {})
+        self.assertIsNotNone(s["keys"]["unit-tests"]["inflight"], "the tick died inside the later check")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+
+    def test_observe_does_not_wait_on_a_slow_promotion(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        p = subprocess.Popen([sys.executable, "-B", os.path.join(self.root, "gate", "canaryd.py"), "tick"],
+                             env=dict(self.env, HANG_ON_WRITE="1", HANG_SECONDS="30"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, 9))
+        self.wait_for("the promotion's write", lambda: bool(self.writes()), p)
+        t = time.monotonic()
+        o = self.canaryd("observe")
+        took = time.monotonic() - t
+        self.assertEqual(o.returncode, 0, o.stderr)
+        self.assertIsNone(p.poll(), "the promotion's write is still in flight")
+        self.assertLess(took, 10, "observe (the spend cap's rollback runs in it) does not queue on the state's lock behind the write")
+        self.assertEqual(self.state()["keys"]["unit-tests"]["entry"], "unit-tests", "observe saw the promotion's write")
+        _, err = p.communicate(timeout=90)
+        self.assertEqual(p.returncode, 0, err)
+        s = self.state()
+        self.assertEqual([pr["entry"] for pr in s["keys"]["unit-tests"]["promotions"]], ["unit-tests@50"],
+                         "the promotion observe saw before its record is still recorded, once")
+        self.assertEqual(s.get("promote"), {})
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_a_due_promotion_is_dropped_when_the_key_is_routed_anew(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        state = os.path.join(self.env["CANARY_STATE"], "state.json")
+        s = self.state()
+        s["cap_inflight"] = {"at": D.iso(D.now()), "reason": "the listener's /state: spend.capped", "keys": ["unit-tests"], "before": '["unit-tests@50"]'}
+        self.write(state, json.dumps(s))
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "held back by the cap, the promotion is due")
+        s = self.state()
+        s["cap_inflight"] = None
+        self.write(state, json.dumps(s))
+        self.route('["unit-tests@10"]', "2026-11-28T05:00:00Z")  # re-routed by hand: down to 10%, then back to 50%
+        self.canaryd("observe")
+        self.route('["unit-tests@50"]', "2026-11-28T05:10:00Z")
+        self.canaryd("observe")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "the new routing is not promoted on the old one's KEEP")
+        self.assertEqual(self.state().get("promote"), {})
+        self.assertIn("promote-cancelled", [r["outcome"] for r in self.state()["recent"]])
+
+
+class Budget(Listener):
+    def test_a_tick_checks_nothing_once_the_budget_is_at_the_floor_and_a_check_may_take(self):
+        self.route('["test-go","unit-tests@50"]')
+        self.canaryd("observe")
+        open(self.env["GHLOG"], "w").close()
+        self.canaryd("tick", APP_REMAINING="1540")
+        self.assertEqual(self.gate_calls(), [], "1,540 left: a check may take 50 reads before gate.py asks again, so none starts")
+        k = self.state()["keys"]
+        self.assertEqual({key: k[key]["last"]["outcome"] for key in k}, {"test-go": "nocheck", "unit-tests": "nocheck"})
+        self.assertIn("1540 GitHub reads left", k["test-go"]["last"]["text"])
+        with open(self.env["GHLOG"]) as fh:
+            self.assertEqual([line.split("\t")[1] for line in fh if "actions/variables" in line], [], "and canary.sh's read of SUPERCI_JOBS is not spent either")
+
+    def test_the_model_keeps_120_keys_over_the_floor_at_peak(self):
+        p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "readmodel.py")], capture_output=True, text=True)
+        rows = {int(line.split()[0]): line.split() for line in p.stdout.splitlines() if line.split() and line.split()[0].isdigit()}
+        self.assertIn(120, rows, p.stdout + p.stderr)
+        keys, workflows, cadence, total = int(rows[120][0]), int(rows[120][1]), int(rows[120][2]), float(rows[120][-1])
+        self.assertGreaterEqual(workflows, 40, "the 120 keys span megpt-mono's workflows with a 4cpu or 8cpu key")
+        self.assertLess(total, 5000 - 1500, "120 keys at peak read under what the floor leaves")
+        self.assertEqual(cadence, 3600, "each of 120 keys is checked once an hour")
+        self.assertLess(float(rows[3][-1]), total)
+
+
+class KeyMap(unittest.TestCase):
+    """keymap.py build: megpt-mono's switched runs-on lines to each key's workflow, job id and leg name."""
+    WF = {
+        "ci.yml": "on:\n  pull_request:\njobs:\n  gates:\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"ci/gates\"') || contains(vars.SUPERCI_JOBS, '\"*\"')) && 'superci-4cpu' || 'b' }}\n"
+                  "  pages:\n    name: page ${{ matrix.page }}\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"pages\"')) && 'superci-8cpu' || 'b' }}\n"
+                  "  call:\n    name: build\n    uses: ./.github/workflows/lib.yml\n",
+        "other.yml": "on: [push]\njobs:\n  gates:\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"other/gates\"')) && 'superci-4cpu' || 'b' }}\n"
+                     "  echo:\n    name: ${{ inputs.x }}\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"echo\"')) && 'superci-4cpu' || 'b' }}\n",
+        "lib.yml": "on:\n  workflow_call:\njobs:\n  compile:\n    name: compile\n    runs-on: ${{ (contains(vars.SUPERCI_JOBS, '\"compile\"')) && 'superci-4cpu' || 'b' }}\n",
+    }
+
+    def test_each_key_resolves_to_its_workflow_and_the_name_its_legs_carry(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f, text in self.WF.items():
+                with open(os.path.join(d, f), "w") as fh:
+                    fh.write(text)
+            p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "keymap.py"), "build", d, "--sha", "abc"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        keys = json.loads(p.stdout)["keys"]
+        self.assertEqual(keys["ci/gates"], {"workflow": "ci.yml", "job": "gates", "name": "gates", "sizes": [4]})
+        self.assertEqual(keys["other/gates"]["workflow"], "other.yml")
+        self.assertEqual((keys["pages"]["name"], keys["pages"]["sizes"]), ("page *", [8]))
+        self.assertEqual((keys["compile"]["workflow"], keys["compile"]["name"]), ("ci.yml", "build / compile"), "a reusable workflow's job runs in its caller's runs")
+        self.assertIn("named by an expression alone", keys["echo"]["unresolved"])
 
 
 if __name__ == "__main__":

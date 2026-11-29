@@ -40,6 +40,22 @@ Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so eac
   CanaryRollbackFailed  1 for each rollback GitHub would not take (dimension Job)
   CanaryNoCheckTicks    each tick, each listed key's ticks running with no check (dimension Job); 3 is canary.sh's old notice
   CanaryCapStateUnreadable  1 for each observe that could not read the listener's /state (nothing is rolled back then)
+  CanaryPromote         1 for each key a KEEP moved from its split to the whole job (dimension Job)
+
+At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
+  - Each key is judged against its own workflow and job: keys.json (keymap.py, built from megpt-mono's workflows) gives canary.sh the workflow,
+    job id and leg name. A key the map does not resolve is not checked or promoted: each due tick is a tick with no check that says why.
+  - A tick checks its due keys workflow by workflow, and every check of a tick shares one listing of each workflow and each finished run's jobs
+    (gate.py --share-tick, through GATE_CACHE). A key is due every readmodel.cadence(N) seconds for N listed keys: EVERY, and 30 s more a key past 30.
+  - Before each check the tick asks GitHub's rate limit (no budget counts that ask) and checks nothing more under FLOOR + 50 core reads; gate.py
+    stops its own reads there too (--min-remaining).
+  - A key at a split whose check says KEEP and `[ramp: ready]` (the gate's rule that each size is judged and passes) is promoted: it is kept
+    in the state as due (`promote`), and once the tick has checked every due key of that workflow it writes SUPERCI_JOBS once for every key
+    due, from a fresh read: the split's entries of the key become its plain entry. So a promotion is written within minutes of its KEEP, and
+    a tick stopped later (a hung check, the unit's time limit) keeps it. The read and the write are made outside the state's lock, so observe
+    (and the spend cap's rollback in it) never waits on them. A write that landed and whose record did not (a crash) is found by the next
+    fresh read, which then needs no write, so a promotion is written and counted once. A promoted key is checked on as a plain one and can
+    still roll back. A due promotion whose key observe sees routed anew (another percent, or taken out) is dropped: it was earned by the old routing.
 """
 import argparse
 import contextlib
@@ -59,8 +75,11 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
 import apptoken  # noqa: E402
+import keymap  # noqa: E402  (this directory)
+import readmodel  # noqa: E402
 
 REPO = "Authentic-Intelligence/megpt-mono"
 NAMESPACE = "superci-pull"
@@ -78,6 +97,7 @@ CACHE_DAYS = 1  # gate.py's cached GitHub answers are kept this long (a later ch
 CACHE_MB = int(os.environ.get("CANARY_CACHE_MB", "2048"))  # and no more than this in all, the oldest dropped first
 MIN_FREE_MB = int(os.environ.get("CANARY_MIN_FREE_MB", "3072"))  # under this free on the state's volume, no tick runs a check
 ACCOUNT = "243891825325"
+WINDOW_HOURS = os.environ.get("CANARY_WINDOW_HOURS", "24")  # a check judges at most the last day of its key's routing (gate.py --window-hours)
 
 
 def every():
@@ -185,7 +205,7 @@ def transaction():
         state = load() or restore()
         yield state
         state["recent"] = state["recent"][-RECENT:]
-        rollbacks = [d for d in state["outbox"] if d["MetricName"].startswith("CanaryRollback")]
+        rollbacks = [d for d in state["outbox"] if d["MetricName"].startswith(("CanaryRollback", "CanaryPromote"))]
         state["outbox"] = rollbacks + [d for d in state["outbox"] if d not in rollbacks][-OUTBOX:]
         save(state)
         if STATE_S3:
@@ -273,6 +293,13 @@ def read_jobs():
     return [e for e in value if isinstance(e, str) and e != "*"], got.get("updated_at") or iso(now())
 
 
+def cancel_promotion(state, key, why):
+    """A due promotion was earned by the key's routing at its KEEP; once that routing is gone, it is dropped and said."""
+    p = (state.get("promote") or {}).pop(key, None)
+    if p is not None:
+        note(state, key=key, outcome="promote-cancelled", entry=p["entry"], text=why)
+
+
 def apply_jobs(state, entries, updated_at):
     by_key = {}
     for e in entries or []:
@@ -287,15 +314,19 @@ def apply_jobs(state, entries, updated_at):
             k["listed"], k["entry"] = True, entry  # SINCE set by hand before observe saw the key: the operator's SINCE stands
             note(state, key=key, outcome="routed", entry=entry, since=k["since"])
             continue
+        if entry != key:  # the plain entry is what the promotion writes (its record may follow this observation); any other is a new routing
+            cancel_promotion(state, key, f"routed anew as {entry} before its promotion was written")
         since_by = ("SUPERCI_JOBS updated_at at the first observation: later than the routing if SUPERCI_JOBS was written since; "
                     "set it with canaryd.py since") if first else "SUPERCI_JOBS updated_at: the write that listed it"
         state["keys"][key] = {"entry": entry, "since": updated_at, "since_by": since_by, "listed": True, "last": None, "last_check": None,
-                              "nocheck": 0, "inflight": (k or {}).get("inflight"), "rollbacks": (k or {}).get("rollbacks", [])}
+                              "nocheck": 0, "inflight": (k or {}).get("inflight"), "rollbacks": (k or {}).get("rollbacks", []),
+                              "promotions": (k or {}).get("promotions", [])}
         note(state, key=key, outcome="routed", entry=entry, since=updated_at)
     for key, k in state["keys"].items():
         if k["listed"] and key not in by_key:
             k["listed"] = False
             note(state, key=key, outcome="unrouted", entry=k["entry"])
+            cancel_promotion(state, key, f"{key} left SUPERCI_JOBS before its promotion was written")
     state["jobs"] = {"value": entries, "updated_at": updated_at, "at": iso(now())}
 
 
@@ -497,9 +528,14 @@ def observe(dry_run=False, listener=None):
 # tick: canary.sh once for each due key; its RESULT lines are the key's new state.
 # ---------------------------------------------------------------------------------------------------------------------------------
 
+def interval(state):
+    """Seconds between two checks of a key: readmodel.cadence of the keys listed (EVERY for a few; it grows with N, see readmodel.py)."""
+    return readmodel.cadence(sum(1 for k in state["keys"].values() if k["listed"]), every())
+
+
 def due(state, t):
-    """Listed keys whose check is due at t, the longest waiting first: never ticked, or EVERY after the last tick ended."""
-    e = every()
+    """Listed keys whose check is due at t, the longest waiting first: never ticked, or interval() after the last tick ended."""
+    e = interval(state)
     ready = [(k["last"]["at"] if k["last"] else "", key) for key, k in state["keys"].items()
              if k["listed"] and not k["inflight"] and (k["last"] is None or epoch(k["last"]["at"]) + e <= t)]
     return [key for _, key in sorted(ready)]
@@ -559,7 +595,120 @@ def keep(state, key, lines, fallback):
         k["listed"] = False
     elif outcome == "rollback-failed":
         metric(state, "CanaryRollbackFailed", 1, key)
+    elif outcome == "keep" and "@" in k["entry"] and promotable(primary["text"]):
+        state.setdefault("promote", {}).setdefault(key, {"entry": k["entry"], "at": primary["at"], "verdict": primary["text"][:300]})
     note(state, key=key, outcome=outcome, text=(after or primary)["text"], out=primary["out"])
+
+
+def promotable(verdict):
+    """Whether a split's KEEP moves it to the whole job: the gate judged each machine size of it and none failed (gate.py's ramp row, `[ramp: ready]`).
+    A KEEP short of runs (a window too young to judge) keeps the split."""
+    return "[ramp: ready]" in verdict
+
+
+def promoted(entries, keys):
+    """SUPERCI_JOBS with every entry of each of `keys` (a split at any percent) replaced by its plain entry, where the first of them stood."""
+    out = []
+    for e in entries:
+        key = e.split("@")[0]
+        if key in keys:
+            e = key
+        if e not in out:
+            out.append(e)
+    return out
+
+
+def write_jobs(entries):
+    """One write of SUPERCI_JOBS on the App's variables token. None when it landed, else why."""
+    try:
+        p = apptoken.AUTH.gh(["variable", "set", "SUPERCI_JOBS", "-R", REPO, "--body", json.dumps(entries)], scope="variables")
+    except apptoken.AppTokenRefused as e:
+        return str(e).splitlines()[0]
+    return apptoken._clean(p.stderr.strip()[:300]) if p.returncode else None
+
+
+def held(state):
+    """Why promotions wait, or None: the spend cap's rollback is in flight (cap_inflight) or the last observe saw the cap (cap_check)."""
+    cap = state.get("cap_check") or {}
+    if state.get("cap_inflight") or cap.get("capped") or cap.get("stopped"):
+        return "the listener's spend cap holds (observe rolls every key back)"
+    return None
+
+
+def promote():
+    """Writes the promotions due (state["promote"]) in one write of SUPERCI_JOBS, then records each. SUPERCI_JOBS is read and written outside
+    the state's lock, so observe, whose spend-cap rollback must not queue behind a slow token or write, never waits on a promotion; only tick
+    calls this, under its own lock, so two promotions never run at once.
+    - A cap holds them back: cap_inflight (the cap's rollback marked and not yet recorded) or the cap the last observe saw (cap_check), read
+      before the read and again just before the write. A rollback marked in the seconds the write is in flight may be overtaken by it; the
+      next observe, a minute later, sees the cap still holding and the keys listed and rolls them back again, as it would a hand write.
+    - Derived from a fresh read each time, so it converges wherever a run stopped: a key already plain needs no write and is recorded (a
+      crash between the write and its record writes once and records once); a key gone from SUPERCI_JOBS (rolled back, or taken out by hand)
+      is not promoted, and its due promotion is dropped and said; a read or write that fails leaves them due for the next call.
+    - The record is made under the lock against the state as it is then: a promotion observe dropped meanwhile (apply_jobs: the key was
+      routed anew) is not recorded."""
+    s = load() or empty()
+    due_now = dict(s.get("promote") or {})
+    if not due_now:
+        return
+    if held(s):
+        print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
+        return
+    try:
+        entries, _ = read_jobs()
+    except RuntimeError as e:
+        print(f"SUPERCI_JOBS unread, {len(due_now)} promotions wait: {e}", file=sys.stderr)
+        return
+    entries = entries or []
+    listed = keys_of(entries)
+    after = promoted(entries, set(due_now) & listed)
+    why = None
+    if after != entries:
+        s = load() or empty()  # observe may have marked the cap's rollback, or dropped a promotion, while SUPERCI_JOBS was read
+        if held(s):
+            print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
+            return
+        due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p}
+        after = promoted(entries, set(due_now) & listed)
+        why = write_jobs(after) if after != entries else None
+    with transaction() as state:
+        for key, p in due_now.items():
+            if (state.get("promote") or {}).get(key) != p:  # observe dropped it during the write: the key was routed anew
+                continue
+            if why is not None:
+                note(state, key=key, outcome="promote-failed", text=why)
+                continue
+            del state["promote"][key]
+            if key not in listed:
+                note(state, key=key, outcome="promote-dropped", text=f"{key} left SUPERCI_JOBS before its promotion was written", entry=p["entry"])
+                continue
+            state["keys"][key].setdefault("promotions", []).append({"at": iso(now()), "entry": p["entry"], "verdict": p["verdict"], "before": entries, "after": after})
+            metric(state, "CanaryPromote", 1, key)
+            note(state, key=key, outcome="promoted", entry=p["entry"], text=p["verdict"])
+
+
+def budget_left():
+    """The App's core reads left (GET /rate_limit, which no budget counts), or None when GitHub would not say."""
+    try:
+        p = apptoken.AUTH.gh(["api", "rate_limit", "--jq", ".resources.core.remaining"])
+    except apptoken.AppTokenRefused:
+        return None
+    return int(p.stdout.strip()) if not p.returncode and p.stdout.strip().isdigit() else None
+
+
+def targets(state, keys):
+    """The due keys a tick checks, workflow by workflow (the workflow of the longest-waiting key first), so the checks of a workflow follow
+    one another and share its listing; each key's keys.json target is kept in the state, and an unresolved key is a tick with no check."""
+    km, order = keymap.load(), {}
+    for key in keys:
+        target, why = keymap.resolve(key, km)
+        k = state["keys"][key]
+        k["target"] = target
+        if target is None:
+            keep(state, key, [], f"no check: {why}")
+            continue
+        order.setdefault(target["workflow"], []).append(key)
+    return [key for wf in order for key in order[wf]]
 
 
 def keys_of(entries):
@@ -618,12 +767,15 @@ def recover(state):
             settle(state, key, f"the tick that ran its check at {f['at']} ended before a verdict (a restart, a crash or a release); checked again at once")
 
 
-def run_check(key, k, result, log):
+def run_check(key, k, result, log, tick_at=0):
     """canary.sh, one tick of one key, in its own process group (a timeout kills the gate with it). (exit code, stderr tail)."""
     e = every()
     # GATE_CACHE: gate.py's GitHub answers go where prune() bounds them. SUPERCI_TIMELINE_LEGACY=0: the timeline never rebuilds launches from
     # CloudTrail, which this role may not read (and whose LookupEvents is rate-limited): the gate's verdict reads no timeline row.
     env = dict(os.environ, ONCE="1", RESULT=result, LOG=path("out"), EVERY=str(e), GATE_CACHE=gate_cache(), SUPERCI_TIMELINE_LEGACY="0")
+    t = k.get("target") or {}
+    if t:  # the key's own workflow and job (keymap.py), the tick it shares its reads in, the window it judges
+        env.update(WORKFLOW=t["workflow"], GATE_JOB=t["job"], GATE_JOB_NAME=t["name"], GATE_SHARE_TICK=str(int(tick_at)), GATE_WINDOW_HOURS=WINDOW_HOURS)
     env.pop("ON_ROLLBACK", None)
     env.pop("STOP_ON_ROLLBACK", None)
     argv = ["bash", CANARY_SH, k["since"], iso(now() + e), k["entry"]]
@@ -685,28 +837,41 @@ def tick():
         with transaction() as state:
             state["ticked"] = {"at": iso(start), "done": None, "every": every()}
             recover(state)
-            keys = due(state, start)
+            keys = targets(state, due(state, start))
             if free < MIN_FREE_MB:  # the listener needs the volume more than a check does
                 for key in keys:
                     keep(state, key, [], f"refusing: {free} MB free on {STATE_DIR}'s volume, under the canary's floor of {MIN_FREE_MB} MB "
                                          f"(CANARY_MIN_FREE_MB): no check, so the listener keeps its disk")
                 keys = []
-        for key in keys:
+            group = {key: (state["keys"][key].get("target") or {}).get("workflow") for key in keys}
+        promote()  # promotions an earlier tick left due (a cap that held them, a failed write, a tick stopped before it wrote them)
+        for i, key in enumerate(keys):
+            left = budget_left()
+            if left is not None and left < readmodel.FLOOR + 50:
+                with transaction() as state:
+                    for rest in keys[i:]:
+                        if rest in due(state, now()):
+                            keep(state, rest, [], f"skipped, {left} GitHub reads left: the canary keeps {readmodel.FLOOR} (and 50 a check may take before gate.py asks again)")
+                break
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now())) + f"-{time.time_ns() % 10**9:09d}"  # a file of its own per run
             safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
             result, log = path(f"out/result-{safe}-{stamp}.jsonl"), path(f"out/run-{safe}-{stamp}.log")
             with transaction() as state:
                 k = state["keys"][key]
-                if key not in due(state, now()):  # observe unlisted it, or an operator changed it, since the tick began
-                    continue
-                k["inflight"] = {"at": iso(now()), "result": result, "log": log}
-                entry = dict(k)
-            code, why = run_check(key, entry, result, log)
-            with transaction() as state:
-                if code is None:  # stopped at CHECK_TIMEOUT: whatever it wrote, or did to SUPERCI_JOBS, is settled as a dead tick's is
-                    settle(state, key, why, f"the check was stopped at {CHECK_TIMEOUT} s")
-                else:
-                    keep(state, key, results(result, entry["entry"]), why)
+                entry = None
+                if key in due(state, now()):  # else observe unlisted it, or an operator changed it, since the tick began
+                    k["inflight"] = {"at": iso(now()), "result": result, "log": log}
+                    entry = dict(k)
+            if entry is not None:
+                code, why = run_check(key, entry, result, log, start)
+                with transaction() as state:
+                    if code is None:  # stopped at CHECK_TIMEOUT: whatever it wrote, or did to SUPERCI_JOBS, is settled as a dead tick's is
+                        settle(state, key, why, f"the check was stopped at {CHECK_TIMEOUT} s")
+                    else:
+                        keep(state, key, results(result, entry["entry"]), why)
+            if i + 1 == len(keys) or group[keys[i + 1]] != group[key]:
+                promote()  # this workflow's checks are done: its promotions go in one write now, not after every other workflow's checks
+        promote()  # a tick the read floor cut short: what its last workflow marked
         with transaction() as state:
             state["ticked"]["done"] = iso(now())
             metric(state, "CanaryRun", 1)
@@ -747,7 +912,7 @@ def status(state, as_json=False):
         print(json.dumps(state, indent=1, sort_keys=True))
         return 0
     jobs, ticked = state.get("jobs") or {}, state.get("ticked") or {}
-    t, e = now(), ticked.get("every") or every()
+    t, e = now(), interval(state) if state.get("keys") is not None else every()
     print(f"SUPERCI_JOBS {jobs.get('value')} (updated {jobs.get('updated_at')}, observed {ago(jobs.get('at'), t)})")
     if state.get("observe_error"):
         print(f"  observe failing since {state['observe_error']['at']}: {state['observe_error']['why']}")
@@ -763,8 +928,14 @@ def status(state, as_json=False):
         print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
         print(f"  next check: {nxt}; ticks with no check: {k['nocheck']}{'; a check is running since ' + k['inflight']['at'] if k.get('inflight') else ''}")
+        if k.get("target"):
+            print(f"  judged as {k['target']['workflow']} job {k['target']['job']} (legs named {k['target']['name']})")
+        for pr in k.get("promotions", []):
+            print(f"  PROMOTED {pr['at']}: {pr['entry']} -> {pr['entry'].split('@')[0]} on {pr['verdict'][:200]}")
         for rb in k["rollbacks"]:
             print(f"  ROLLED BACK {rb['at']}: {rb['line'][:300]} (SUPERCI_JOBS was {rb['before']}, now {rb['after']})")
+    for key, pr in sorted((state.get("promote") or {}).items()):
+        print(f"promotion due: {pr['entry']} -> {key} (KEEP at {pr['at']}), written once the next tick has checked its workflow")
     print("recent:")
     for r in state["recent"][-20:]:
         print("  " + json.dumps(r, sort_keys=True)[:400])

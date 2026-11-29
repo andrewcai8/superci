@@ -1,0 +1,1509 @@
+{
+ "keys": {
+  "acid-ci": {
+   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "acid-ci/changes": {
+   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "acid-ci/checks": {
+   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "acid-runtime/maintain": {
+   "job": "maintain",
+   "name": "maintain",
+   "sizes": [
+    4
+   ],
+   "workflow": "acid-runtime.yml"
+  },
+  "admit": {
+   "job": "admit",
+   "name": "admit",
+   "sizes": [
+    4
+   ],
+   "workflow": "codex-production.yml"
+  },
+  "alarm": {
+   "job": "alarm",
+   "name": "Alarm when a roll fails twice in a row",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-train.yml"
+  },
+  "anchors": {
+   "job": "anchors",
+   "name": "anchors",
+   "sizes": [
+    2
+   ],
+   "workflow": "android.yml"
+  },
+  "android/gates": {
+   "job": "gates",
+   "name": "gates",
+   "sizes": [
+    2
+   ],
+   "workflow": "android.yml"
+  },
+  "appstore": {
+   "job": "appstore",
+   "name": "App Store * *",
+   "sizes": [
+    4
+   ],
+   "workflow": "appstore-release.yml"
+  },
+  "aura-code-ci": {
+   "job": "aura-code-ci",
+   "name": "aura-code-ci",
+   "sizes": [
+    2
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "aura-code-ci/changes": {
+   "job": "changes",
+   "name": "changes",
+   "sizes": [
+    2
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "aura-code-ci/gates": {
+   "job": "gates",
+   "name": "types + lint + format + test + build",
+   "sizes": [
+    4
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "aura-sync": {
+   "job": "aura-sync",
+   "name": "aura_sync migrations applied",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "aura-sync-ahead": {
+   "job": "aura-sync-ahead",
+   "name": "aura_sync migrations applied",
+   "sizes": [
+    8
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "aura-sync-apply": {
+   "job": "aura-sync-apply",
+   "name": "aura-sync-apply",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "aurarn-ci": {
+   "job": "aurarn-ci",
+   "name": "aurarn-ci",
+   "sizes": [
+    2
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "aurarn-ci/gates": {
+   "job": "gates",
+   "name": "gates",
+   "sizes": [
+    4
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "aurarn-ci/test": {
+   "job": "test",
+   "name": "test",
+   "sizes": [
+    8
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "aurarn-patch-preview/gates": {
+   "job": "gates",
+   "name": "Select Patch preview work",
+   "sizes": [
+    4
+   ],
+   "workflow": "aurarn-patch-preview.yml"
+  },
+  "aurarn-patch-preview/result": {
+   "unresolved": "aurarn-patch-preview.yml:result is named by an expression alone (${{ needs.compile.result == 'success' && needs.compile.outputs.label || needs.inspect.result == 'success' && needs.inspect.outputs.label || needs.gates.result == 'success' && needs.gates.outputs.label || 'Patch preview unavailable' }}): its legs cannot be told from the workflow's other jobs"
+  },
+  "bake": {
+   "unresolved": "plain-world-bake.yml:bake's name `Plain world bake *` also matches job key: its legs cannot be told apart"
+  },
+  "bake-gel-ci-dump/bake": {
+   "job": "bake",
+   "name": "bake",
+   "sizes": [
+    4
+   ],
+   "workflow": "bake-gel-ci-dump.yml"
+  },
+  "bedrock-activation-preview/test": {
+   "job": "test",
+   "name": "test",
+   "sizes": [
+    4
+   ],
+   "workflow": "bedrock-activation-preview.yml"
+  },
+  "bot-review-triage/publish": {
+   "job": "publish",
+   "name": "publish",
+   "sizes": [
+    2
+   ],
+   "workflow": "bot-review-triage.yml"
+  },
+  "browser-image": {
+   "job": "browser-image",
+   "name": "Build and smoke-test browser image",
+   "sizes": [
+    4
+   ],
+   "workflow": "browser-image-ci.yml"
+  },
+  "build_bundle": {
+   "job": "build_bundle",
+   "name": "desktop / Build JS bundle",
+   "sizes": [
+    4
+   ],
+   "via": "acid-release.yml, called by acid-runtime.yml:desktop",
+   "workflow": "acid-runtime.yml"
+  },
+  "bundle-tests": {
+   "job": "bundle-tests",
+   "name": "Plain world bundle tests",
+   "sizes": [
+    4
+   ],
+   "workflow": "plain-world-bake.yml"
+  },
+  "canonical-incident-contract": {
+   "job": "canonical-incident-contract",
+   "name": "canonical incident contract",
+   "sizes": [
+    4
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "canonical-verification-maintenance/maintain": {
+   "job": "maintain",
+   "name": "maintain",
+   "sizes": [
+    4
+   ],
+   "workflow": "canonical-verification-maintenance.yml"
+  },
+  "changes": {
+   "job": "changes",
+   "name": "changes",
+   "sizes": [
+    2
+   ],
+   "workflow": "ci-cache-warm.yml"
+  },
+  "claimed": {
+   "job": "claimed",
+   "name": "claimed",
+   "sizes": [
+    2
+   ],
+   "workflow": "red-before.yml"
+  },
+  "cleanup": {
+   "job": "cleanup",
+   "name": "cleanup",
+   "sizes": [
+    4
+   ],
+   "workflow": "codex-production.yml"
+  },
+  "clone-load-login/login": {
+   "job": "login",
+   "name": "login",
+   "sizes": [
+    4
+   ],
+   "workflow": "clone-load-login.yml"
+  },
+  "clone-load-reader-login/login": {
+   "job": "login",
+   "name": "login",
+   "sizes": [
+    4
+   ],
+   "workflow": "clone-load-reader-login.yml"
+  },
+  "comment": {
+   "job": "comment",
+   "name": "Comment MeGPT delivery on the PR",
+   "sizes": [
+    4
+   ],
+   "workflow": "testflight.yml"
+  },
+  "compile-connector-executor/compile": {
+   "job": "compile",
+   "name": "swift build + test (release, strict concurrency)",
+   "sizes": [
+    8
+   ],
+   "workflow": "compile-connector-executor.yml"
+  },
+  "connector-wake-model/check": {
+   "job": "check",
+   "name": "check",
+   "sizes": [
+    2
+   ],
+   "workflow": "connector-wake-model.yml"
+  },
+  "council-runner-ci": {
+   "job": "council-runner-ci",
+   "name": "council-runner-ci",
+   "sizes": [
+    2
+   ],
+   "workflow": "council-runner-ci.yml"
+  },
+  "council-runner-ci/gates": {
+   "job": "gates",
+   "name": "gates",
+   "sizes": [
+    2
+   ],
+   "workflow": "council-runner-ci.yml"
+  },
+  "cutover-image": {
+   "job": "cutover-image",
+   "name": "cutover-image",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "dead-code": {
+   "job": "dead-code",
+   "name": "dead-code",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "deploy-infra/build": {
+   "job": "build",
+   "name": "Build *",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-infra/deploy": {
+   "job": "deploy",
+   "name": "Deploy to AWS",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-infra/gates": {
+   "job": "gates",
+   "name": "Deploy gates",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-infra/pgdirect-bundle": {
+   "job": "pgdirect-bundle",
+   "name": "pgdirect-bundle",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-infra/plan": {
+   "job": "plan",
+   "name": "Plan image builds",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-infra/window": {
+   "job": "window",
+   "name": "Deploy window",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "deploy-landing/build": {
+   "job": "build",
+   "name": "build",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-landing.yml"
+  },
+  "deploy-landing/publish": {
+   "job": "publish",
+   "name": "publish",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-landing.yml"
+  },
+  "deploy-mind-worker/check": {
+   "job": "check",
+   "name": "check",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-mind-worker.yml"
+  },
+  "deploy-mind-worker/deploy": {
+   "job": "deploy",
+   "name": "deploy",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-mind-worker.yml"
+  },
+  "deploy-mind-worker/window": {
+   "job": "window",
+   "name": "Deploy window",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-mind-worker.yml"
+  },
+  "deploy-referral/build": {
+   "job": "build",
+   "name": "build",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-referral.yml"
+  },
+  "deploy-referral/publish": {
+   "job": "publish",
+   "name": "publish",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-referral.yml"
+  },
+  "deploy-t3-host/deploy": {
+   "job": "deploy",
+   "name": "Deploy T3 host (aura)",
+   "sizes": [
+    4
+   ],
+   "workflow": "deploy-t3-host.yml"
+  },
+  "docker": {
+   "job": "docker",
+   "name": "docker build *",
+   "sizes": [
+    4
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "doctor": {
+   "job": "doctor",
+   "name": "doctor",
+   "sizes": [
+    2
+   ],
+   "workflow": "main-doctor.yml"
+  },
+  "dry-run": {
+   "job": "dry-run",
+   "name": "dry-run",
+   "sizes": [
+    2
+   ],
+   "workflow": "ci-time.yml"
+  },
+  "environment-contract": {
+   "job": "environment-contract",
+   "name": "repository environment contract",
+   "sizes": [
+    2
+   ],
+   "workflow": "aura-code-ci.yml"
+  },
+  "evals-catalog/select": {
+   "job": "select",
+   "name": "select",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-catalog.yml"
+  },
+  "evals-live/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-live.yml"
+  },
+  "evals-live/report": {
+   "job": "report",
+   "name": "report",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-live.yml"
+  },
+  "evals-live/run": {
+   "job": "run",
+   "name": "run",
+   "sizes": [
+    4
+   ],
+   "workflow": "evals-live.yml"
+  },
+  "evals-prove/prove": {
+   "job": "prove",
+   "name": "prove / prove (*)",
+   "sizes": [
+    4
+   ],
+   "via": "evals-prove.yml, called by evals-catalog.yml:prove",
+   "workflow": "evals-catalog.yml"
+  },
+  "evals-qualify/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-qualify.yml"
+  },
+  "evals-result": {
+   "job": "evals-result",
+   "name": "evals-result",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-catalog.yml"
+  },
+  "execute": {
+   "job": "execute",
+   "name": "execute",
+   "sizes": [
+    4
+   ],
+   "workflow": "codex-production.yml"
+  },
+  "expected-red": {
+   "job": "expected-red",
+   "name": "expected-red",
+   "sizes": [
+    2
+   ],
+   "workflow": "integration-tests.yml"
+  },
+  "external_sync_release": {
+   "job": "external_sync_release",
+   "name": "Finalize external sync and activate app-native owner queues",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "flightcontrol-shadow-build/build": {
+   "job": "build",
+   "name": "build",
+   "sizes": [
+    8
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "flightcontrol-shadow-build/pgdirect-bundle": {
+   "job": "pgdirect-bundle",
+   "name": "pgdirect-bundle",
+   "sizes": [
+    8
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "flightcontrol-shadow-build/window": {
+   "job": "window",
+   "name": "Deploy window",
+   "sizes": [
+    2
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "forbid-merge-commits": {
+   "job": "forbid-merge-commits",
+   "name": "forbid-merge-commits",
+   "sizes": [
+    2
+   ],
+   "workflow": "pull-request.yml"
+  },
+  "guard-replay": {
+   "job": "guard-replay",
+   "name": "guard-replay",
+   "sizes": [
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "hermetic": {
+   "job": "hermetic",
+   "name": "hermetic",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "hermetic-contracts": {
+   "job": "hermetic-contracts",
+   "name": "hermetic-contracts",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "hermetic-infra": {
+   "job": "hermetic-infra",
+   "name": "hermetic-infra",
+   "sizes": [
+    16
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "hold": {
+   "job": "hold",
+   "name": "hold",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-hold.yml"
+  },
+  "host": {
+   "job": "host",
+   "name": "host",
+   "sizes": [
+    4
+   ],
+   "workflow": "acid-runtime.yml"
+  },
+  "images": {
+   "job": "images",
+   "name": "Build, smoke and push the * image",
+   "sizes": [
+    4
+   ],
+   "workflow": "staging-stack.yml"
+  },
+  "inspect": {
+   "job": "inspect",
+   "name": "Assess My GPT delivery",
+   "sizes": [
+    4
+   ],
+   "workflow": "aurarn-patch-preview.yml"
+  },
+  "integration": {
+   "job": "integration",
+   "name": "integration",
+   "sizes": [
+    4
+   ],
+   "workflow": "integration-tests.yml"
+  },
+  "integration-census": {
+   "job": "integration-census",
+   "name": "Plain world integration census *",
+   "sizes": [
+    4
+   ],
+   "workflow": "plain-world-bake.yml"
+  },
+  "judge": {
+   "job": "judge",
+   "name": "judge",
+   "sizes": [
+    2
+   ],
+   "workflow": "unit-file-times.yml"
+  },
+  "key": {
+   "job": "key",
+   "name": "Plain world bake key",
+   "sizes": [
+    2
+   ],
+   "workflow": "plain-world-bake.yml"
+  },
+  "lifecycle": {
+   "job": "lifecycle",
+   "name": "Expire derived Mind trace objects",
+   "sizes": [
+    4
+   ],
+   "workflow": "trace-lifecycle.yml"
+  },
+  "lint": {
+   "job": "lint",
+   "name": "lint",
+   "sizes": [
+    4
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "lint-backend": {
+   "job": "lint-backend",
+   "name": "lint-backend",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "lint-test-backend": {
+   "job": "lint-test-backend",
+   "name": "lint-test-backend",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "lint-test-backend/gates": {
+   "job": "gates",
+   "name": "gates",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "main-health": {
+   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "main-only": {
+   "job": "main-only",
+   "name": "Refuse any ref but main",
+   "sizes": [
+    2
+   ],
+   "workflow": "pulumi-state-check.yml"
+  },
+  "main-unit-file-times": {
+   "job": "main-unit-file-times",
+   "name": "main-unit-file-times",
+   "sizes": [
+    2
+   ],
+   "workflow": "unit-timings.yml"
+  },
+  "measure": {
+   "job": "measure",
+   "name": "measure",
+   "sizes": [
+    8
+   ],
+   "workflow": "mind-latency.yml"
+  },
+  "merge": {
+   "job": "merge",
+   "name": "merge",
+   "sizes": [
+    2
+   ],
+   "workflow": "evals-qualify.yml"
+  },
+  "mind-deploy-check": {
+   "job": "mind-deploy-check",
+   "name": "mind-deploy-check (*)",
+   "sizes": [
+    32
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "mind-parity": {
+   "job": "mind-parity",
+   "name": "mind-parity",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "mind-snapshot": {
+   "job": "mind-snapshot",
+   "name": "mind-snapshot",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "mind-system-prompt/report": {
+   "unresolved": "mind-system-prompt.yml:report is named by an expression alone (${{ github.event.action == 'edited' && !github.event.changes.base.ref && 'Mind prompt metadata edit' || 'Mind system prompt diff' }}): its legs cannot be told from the workflow's other jobs"
+  },
+  "no-gel-gate": {
+   "unresolved": "no-gel-gate.yml runs on its own (workflow_dispatch) and when 2 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "no-gel-verdict": {
+   "job": "no-gel-verdict",
+   "name": "no-gel-verdict",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "owed-input": {
+   "job": "owed-input",
+   "name": "owed-input (*)",
+   "sizes": [
+    16,
+    32
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "owed-input-nightly/owed-input": {
+   "job": "owed-input",
+   "name": "owed-input (*)",
+   "sizes": [
+    16,
+    32
+   ],
+   "workflow": "owed-input-nightly.yml"
+  },
+  "owner-policy-census": {
+   "job": "owner-policy-census",
+   "name": "owner-policy-census",
+   "sizes": [
+    4
+   ],
+   "workflow": "integration-tests.yml"
+  },
+  "pg-direct-login/login": {
+   "job": "login",
+   "name": "login",
+   "sizes": [
+    4
+   ],
+   "workflow": "pg-direct-login.yml"
+  },
+  "plain-world": {
+   "job": "plain-world",
+   "name": "Plain world kept transport tests",
+   "sizes": [
+    4
+   ],
+   "workflow": "plain-world.yml"
+  },
+  "plan": {
+   "job": "plan",
+   "name": "Which formal legs are not fresh",
+   "sizes": [
+    2
+   ],
+   "workflow": "formal-nightly.yml"
+  },
+  "prepare_maintenance": {
+   "job": "prepare_maintenance",
+   "name": "prepare_maintenance",
+   "sizes": [
+    4
+   ],
+   "workflow": "acid-runtime.yml"
+  },
+  "preview": {
+   "job": "preview",
+   "name": "preview",
+   "sizes": [
+    4
+   ],
+   "workflow": "bedrock-activation-preview.yml"
+  },
+  "proof-clock-report/report": {
+   "job": "report",
+   "name": "report",
+   "sizes": [
+    2
+   ],
+   "workflow": "proof-clock-report.yml"
+  },
+  "publish-artifacts": {
+   "job": "publish-artifacts",
+   "name": "publish-artifacts",
+   "sizes": [
+    2
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "pulumi-state-check/check": {
+   "job": "check",
+   "name": "Read the stack's recorded state",
+   "sizes": [
+    2
+   ],
+   "workflow": "pulumi-state-check.yml"
+  },
+  "qualify": {
+   "job": "qualify",
+   "name": "qualify */*",
+   "sizes": [
+    4
+   ],
+   "workflow": "evals-qualify.yml"
+  },
+  "queue-head/queue": {
+   "unresolved": "queue-head.yml runs only when another workflow calls it, and 2 jobs do (main-doctor.yml:queue, trunk-impacted-targets.yml:queue): its legs are in more than one workflow's runs"
+  },
+  "queue-mirrors": {
+   "job": "queue-mirrors",
+   "name": "queue-mirrors",
+   "sizes": [
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "ratchets": {
+   "job": "ratchets",
+   "name": "ratchets",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "rate": {
+   "job": "rate",
+   "name": "rate",
+   "sizes": [
+    2
+   ],
+   "workflow": "queue-first-copy.yml"
+  },
+  "reach": {
+   "job": "reach",
+   "name": "reach",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "reconcile": {
+   "job": "reconcile",
+   "name": "reconcile",
+   "sizes": [
+    4
+   ],
+   "workflow": "codex-production.yml"
+  },
+  "red-on-base": {
+   "job": "red-on-base",
+   "name": "red-on-base",
+   "sizes": [
+    4
+   ],
+   "workflow": "red-before.yml"
+  },
+  "release": {
+   "job": "release",
+   "name": "release",
+   "sizes": [
+    8
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
+  "report-scheduled-failure": {
+   "job": "report-scheduled-failure",
+   "name": "Track scheduled browser image failures",
+   "sizes": [
+    4
+   ],
+   "workflow": "browser-image-ci.yml"
+  },
+  "rerun": {
+   "job": "rerun",
+   "name": "rerun",
+   "sizes": [
+    2
+   ],
+   "workflow": "ratchets-label-rerun.yml"
+  },
+  "result": {
+   "unresolved": "selected-backend-tests.yml:result is named by an expression alone (${{ inputs.page && 'selected backend page result' || 'selected backend diagnostic result' }}): its legs cannot be told from the workflow's other jobs"
+  },
+  "revert": {
+   "job": "revert",
+   "name": "revert",
+   "sizes": [
+    2
+   ],
+   "workflow": "main-doctor.yml"
+  },
+  "run": {
+   "job": "run",
+   "name": "Leg / Run * *",
+   "sizes": [
+    16
+   ],
+   "via": "formal-leg.yml, called by formal-nightly.yml:legs",
+   "workflow": "formal-nightly.yml"
+  },
+  "runner": {
+   "job": "runner",
+   "name": "test + typecheck + lint + format",
+   "sizes": [
+    4
+   ],
+   "workflow": "council-runner-ci.yml"
+  },
+  "seal": {
+   "unresolved": "world-receipt.yml runs only when another workflow calls it, and 9 jobs do (verify-archive-return.yml:receipt, verify-backend.yml:receipt, verify-extsync-v4.yml:receipt, verify-extsync-v4.yml:receipt-all, verify-no-instant.yml:receipt, verify-one-database.yml:receipt, verify-one-database.yml:receipt-all, verify-owner-fence.yml:receipt, verify-snapchat.yml:receipt): its legs are in more than one workflow's runs"
+  },
+  "secret-scan": {
+   "job": "secret-scan",
+   "name": "secret-scan",
+   "sizes": [
+    2
+   ],
+   "workflow": "secret-scan.yml"
+  },
+  "selected-backend-tests/select": {
+   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "selected-backend-tests/test": {
+   "unresolved": "selected-backend-tests.yml runs on its own (schedule, workflow_dispatch) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "selected-integrations": {
+   "job": "selected-integrations",
+   "name": "selected-integrations",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "source": {
+   "job": "source",
+   "name": "Select verified MeGPT delivery",
+   "sizes": [
+    2
+   ],
+   "workflow": "aurarn-mac-release.yml"
+  },
+  "stack": {
+   "job": "stack",
+   "name": "Redeploy staging",
+   "sizes": [
+    4
+   ],
+   "workflow": "staging-stack.yml"
+  },
+  "stage": {
+   "job": "stage",
+   "name": "stage",
+   "sizes": [
+    4
+   ],
+   "workflow": "staging-mind.yml"
+  },
+  "staging-stack/promote": {
+   "job": "promote",
+   "name": "Move current to the images that passed",
+   "sizes": [
+    4
+   ],
+   "workflow": "staging-stack.yml"
+  },
+  "status": {
+   "job": "status",
+   "name": "status",
+   "sizes": [
+    2
+   ],
+   "workflow": "verifier-status.yml"
+  },
+  "summary": {
+   "job": "summary",
+   "name": "summary",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-no-gel.yml"
+  },
+  "swift-batch-parity": {
+   "job": "swift-batch-parity",
+   "name": "swift-batch-parity",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "swiftlint": {
+   "job": "swiftlint",
+   "name": "swiftlint",
+   "sizes": [
+    4
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "sync-upload-proofs": {
+   "job": "sync-upload-proofs",
+   "name": "sync-upload-proofs",
+   "sizes": [
+    2
+   ],
+   "workflow": "sync-upload-proofs.yml"
+  },
+  "t3-environment-ci": {
+   "job": "t3-environment-ci",
+   "name": "t3-environment-ci",
+   "sizes": [
+    4
+   ],
+   "workflow": "t3-environment-ci.yml"
+  },
+  "t3-readiness-acid": {
+   "job": "t3-readiness-acid",
+   "name": "t3-readiness-acid",
+   "sizes": [
+    2
+   ],
+   "workflow": "t3-environment-ci.yml"
+  },
+  "targets": {
+   "job": "targets",
+   "name": "targets",
+   "sizes": [
+    2
+   ],
+   "workflow": "bot-review-triage.yml"
+  },
+  "test-go": {
+   "job": "test-go",
+   "name": "test-go",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "test-swift": {
+   "job": "test-swift",
+   "name": "test-swift",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "testflight/changes": {
+   "job": "changes",
+   "name": "Detect changed apps",
+   "sizes": [
+    2
+   ],
+   "workflow": "testflight.yml"
+  },
+  "tests": {
+   "unresolved": "acid-ci.yml runs on its own (pull_request) and when 1 jobs call it: its legs are in more than one workflow's runs"
+  },
+  "tool-e2e": {
+   "job": "tool-e2e",
+   "name": "tool-e2e",
+   "sizes": [
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "tool-frontend": {
+   "job": "tool-frontend",
+   "name": "tool-frontend",
+   "sizes": [
+    16
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "train": {
+   "job": "train",
+   "name": "Coalesce main's tip into a roll",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-train.yml"
+  },
+  "turn": {
+   "job": "turn",
+   "name": "Wait for deploy turn",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-infra.yml"
+  },
+  "typecheck": {
+   "job": "typecheck",
+   "name": "typecheck",
+   "sizes": [
+    8
+   ],
+   "workflow": "aurarn-ci.yml"
+  },
+  "types": {
+   "job": "types",
+   "name": "types",
+   "sizes": [
+    16
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit": {
+   "job": "unit",
+   "name": "unit",
+   "sizes": [
+    2
+   ],
+   "workflow": "main-doctor.yml"
+  },
+  "unit-browser": {
+   "job": "unit-browser",
+   "name": "unit-browser",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-commit-gate": {
+   "job": "unit-commit-gate",
+   "name": "unit-commit-gate",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-extras": {
+   "job": "unit-extras",
+   "name": "unit-extras",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-file-times": {
+   "job": "unit-file-times",
+   "name": "unit-file-times",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-plan": {
+   "job": "unit-plan",
+   "name": "unit-plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "unit-tests": {
+   "job": "unit-tests",
+   "name": "unit-tests",
+   "sizes": [
+    4,
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "update": {
+   "job": "update",
+   "name": "update",
+   "sizes": [
+    2
+   ],
+   "workflow": "acid-provider-pins.yml"
+  },
+  "upload": {
+   "job": "upload",
+   "name": "upload",
+   "sizes": [
+    2
+   ],
+   "workflow": "trunk-impacted-targets.yml"
+  },
+  "verify-android-owner/journey": {
+   "job": "journey",
+   "name": "Journey on an emulator",
+   "sizes": [
+    8
+   ],
+   "workflow": "verify-android-owner.yml"
+  },
+  "verify-android-owner/plan": {
+   "job": "plan",
+   "name": "Plan the test build",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-android-owner.yml"
+  },
+  "verify-archive-return/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-archive-return.yml"
+  },
+  "verify-archive-return/run": {
+   "job": "run",
+   "name": "run",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-archive-return.yml"
+  },
+  "verify-archive-return/verdict": {
+   "job": "verdict",
+   "name": "Verdict",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-archive-return.yml"
+  },
+  "verify-backend/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-backend.yml"
+  },
+  "verify-backend/verify": {
+   "job": "verify",
+   "name": "verify",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-backend.yml"
+  },
+  "verify-extsync-v4/all-result": {
+   "job": "all-result",
+   "name": "All result",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-extsync-v4.yml"
+  },
+  "verify-extsync-v4/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-extsync-v4.yml"
+  },
+  "verify-extsync-v4/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-extsync-v4.yml"
+  },
+  "verify-extsync-v4/verify": {
+   "job": "verify",
+   "name": "verify",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-extsync-v4.yml"
+  },
+  "verify-no-gel/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-no-gel.yml"
+  },
+  "verify-no-gel/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-no-gel.yml"
+  },
+  "verify-no-instant/journey": {
+   "job": "journey",
+   "name": "journey",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-no-instant.yml"
+  },
+  "verify-no-instant/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-no-instant.yml"
+  },
+  "verify-no-instant/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-no-instant.yml"
+  },
+  "verify-no-instant/verdict": {
+   "job": "verdict",
+   "name": "verdict",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-no-instant.yml"
+  },
+  "verify-one-database/all-result": {
+   "job": "all-result",
+   "name": "All result",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-one-database.yml"
+  },
+  "verify-one-database/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-one-database.yml"
+  },
+  "verify-one-database/plan": {
+   "job": "plan",
+   "name": "plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-one-database.yml"
+  },
+  "verify-one-database/verify": {
+   "job": "verify",
+   "name": "verify",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-one-database.yml"
+  },
+  "verify-orchestration": {
+   "job": "verify-orchestration",
+   "name": "verify-orchestration",
+   "sizes": [
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "verify-owner-fence/plan": {
+   "job": "plan",
+   "name": "Plan",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-owner-fence.yml"
+  },
+  "verify-owner-fence/run": {
+   "job": "run",
+   "name": "Run ownerFence.integration.ts",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-owner-fence.yml"
+  },
+  "verify-owner-fence/verdict": {
+   "job": "verdict",
+   "name": "Verdict",
+   "sizes": [
+    2
+   ],
+   "workflow": "verify-owner-fence.yml"
+  },
+  "verify-selector": {
+   "job": "verify-selector",
+   "name": "verify-selector",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify.yml"
+  },
+  "verify-snapchat/pin": {
+   "job": "pin",
+   "name": "pin",
+   "sizes": [
+    4
+   ],
+   "workflow": "verify-snapchat.yml"
+  },
+  "verify-snapchat/verify": {
+   "job": "verify",
+   "name": "verify",
+   "sizes": [
+    8
+   ],
+   "workflow": "verify-snapchat.yml"
+  },
+  "verify-tools": {
+   "job": "verify-tools",
+   "name": "verify-tools",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "version": {
+   "job": "version",
+   "name": "version",
+   "sizes": [
+    4
+   ],
+   "workflow": "whatsmeow-upstream.yml"
+  },
+  "watch": {
+   "job": "watch",
+   "name": "watch",
+   "sizes": [
+    2
+   ],
+   "workflow": "ci-time.yml"
+  },
+  "worker-boundaries": {
+   "job": "worker-boundaries",
+   "name": "worker-boundaries",
+   "sizes": [
+    8
+   ],
+   "workflow": "lint-test-backend.yml"
+  },
+  "workers": {
+   "job": "workers",
+   "name": "workers",
+   "sizes": [
+    4
+   ],
+   "workflow": "lint-test-backend.yml"
+  }
+ },
+ "megpt": "8d0b3f124ce4ba42ae170f57962194ebab285456"
+}
