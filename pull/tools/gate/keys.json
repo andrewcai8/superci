@@ -366,6 +366,30 @@
    ],
    "workflow": "deploy-download.yml"
   },
+  "deploy-hdbscan/build": {
+   "job": "build",
+   "name": "Build the image",
+   "sizes": [
+    8
+   ],
+   "workflow": "deploy-hdbscan.yml"
+  },
+  "deploy-hdbscan/release": {
+   "job": "release",
+   "name": "Roll the service",
+   "sizes": [
+    2
+   ],
+   "workflow": "deploy-hdbscan.yml"
+  },
+  "deploy-hdbscan/window": {
+   "job": "window",
+   "name": "Deploy window",
+   "sizes": [
+    2
+   ],
+   "workflow": "deploy-hdbscan.yml"
+  },
   "deploy-infra/build": {
    "job": "build",
    "name": "Build *",
@@ -615,6 +639,14 @@
    ],
    "workflow": "deploy-infra.yml"
   },
+  "flightcontrol-shadow-build/anchor": {
+   "job": "anchor",
+   "name": "Tag the build commit",
+   "sizes": [
+    2
+   ],
+   "workflow": "flightcontrol-shadow-build.yml"
+  },
   "flightcontrol-shadow-build/build": {
    "job": "build",
    "name": "build",
@@ -646,6 +678,14 @@
     2
    ],
    "workflow": "pull-request.yml"
+  },
+  "guard": {
+   "job": "guard",
+   "name": "guard",
+   "sizes": [
+    2
+   ],
+   "workflow": "cost-guard.yml"
   },
   "guard-replay": {
    "job": "guard-replay",
@@ -881,7 +921,7 @@
    ],
    "name": "Plain world no-Gel gate *",
    "sizes": [
-    4
+    8
    ],
    "via": "no-gel-gate.yml, on its own (workflow_dispatch) and called by lint-test-backend.yml:no-gel-gate, plain-world-bake.yml:no-gel-gate",
    "workflow": "no-gel-gate.yml"
@@ -1707,5 +1747,5 @@
    "workflow": "lint-test-backend.yml"
   }
  },
- "megpt": "c3c880167aa127cf1d68b03d94089723c6590021"
+ "megpt": "ad91f01d7824"
 }
