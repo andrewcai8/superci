@@ -66,6 +66,35 @@ find /home/runner/bin -type f -print0 2> /dev/null | xargs -0 -r -P 64 -n 16 cat
 L='@LISTENER@'
 PIN='@PIN@'
 T=$(curl -s -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600' http://169.254.169.254/latest/api/token)
+# RunsOn's ro_syn re-rolls a SYN lost early in boot, but only to its github_aws set. The runner's first Actions hosts answer from
+# Azure Front Door (13.107.42.16), outside it, so one lost SYN stalled a cold boot up to 100 s (Nov 29 lab: 1 of 20; 0 of 20 with
+# this). Add Front Door's ranges (the second /24 assumed) and every address those hosts resolve to, before anything reaches GitHub.
+# nft refuses an address already covered (skipped); one it takes from a lookup is outside the ranges and logged. Every call is timed.
+rosynext() {
+  local e h added=0 skipped=0 found ranges=(13.107.42.0/24 13.107.43.0/24) hosts=(
+    broker.actions.githubusercontent.com pipelines.actions.githubusercontent.com vstoken.actions.githubusercontent.com
+    results-receiver.actions.githubusercontent.com launch.actions.githubusercontent.com pkg.actions.githubusercontent.com
+    api.github.com codeload.github.com github.com objects.githubusercontent.com)
+  timeout 5 nft list table ip ro_syn &> /dev/null || { echo "superci-pull: rosynext: no ro_syn table"; return 0; }
+  found=$(for h in "${hosts[@]}"; do
+    (
+      out=$(timeout 3 getent ahostsv4 "$h" < /dev/null) || { echo "superci-pull: rosynext: lookup of $h failed (rc=$?), skipped" >&2; exit 0; }
+      awk -v h="$h" '{print $1, h}' <<< "$out"
+    ) &
+  done; wait)
+  while read -r e h; do
+    [ -n "$e" ] || continue
+    if timeout 3 nft add element ip ro_syn github_aws "{ $e }" < /dev/null 2> /dev/null; then
+      added=$((added + 1))
+      [ "$h" = - ] || echo "superci-pull: rosynext: $h $e outside static ranges, added"
+    else
+      skipped=$((skipped + 1))
+    fi
+  done <<< "$(printf '%s -\n' "${ranges[@]}"; sort -u -k1,1 <<< "$found")"
+  echo "superci-pull: rosynext added=$added skipped=$skipped"
+  return 0
+}
+rosynext || :
 # The actions cache (pull/cache): starts its daemon from the region's cache bucket and wraps the runner's Node; a machine without the role runs on GitHub's own cache.
 mark cache.start
 CR=$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/placement/region); PB=superci-pull-cache-243891825325-$CR; aws s3 cp --only-show-errors --region "$CR" "s3://$PB/bin/up.sh" - 2> /dev/null | PULLCACHE_BUCKET=$PB bash || :
