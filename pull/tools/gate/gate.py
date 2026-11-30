@@ -42,7 +42,6 @@ PASS, FAIL, NOISE = "PASS", "FAIL", "NOISE"
 
 # Gate 1 (move-gate.md).
 MIN_RUNS = 5
-P90_FACTOR = 1.1
 QUEUE_P90_SLACK_S = 3.0
 # The failures row counts runs, not legs (one broken PR fails many legs of one run together), and rolls back when the failed runs exceed what
 # Blacksmith's own per-run failure rate would produce by chance in n runs, with FALSE_ROLLBACK_RATE the chance that a healthy superci rolls
@@ -110,7 +109,9 @@ E2E_MARGIN = 0.10
 # A plain key (no split: its Blacksmith side is the 24 h before the window) takes the same 10% on its two p50 rows, `wall p50` and `queue wait p50` (plain_median_row): the pooled p50 at
 # most Blacksmith's x 1 + E2E_MARGIN, and a median over that is a FAIL only when margin_p, a one-sided run-permutation test (a rank sum) of the runs' medians at FALSE_ROLLBACK_RATE against the margin,
 # says it is beyond chance (NOISE short of MIN_RUNS runs a half). Nov 29 14:28:05Z unit-tests, the largest 8cpu key, rolled back on `wall p50: 61.0 s vs <= B p50 60.0 s`: 1.7% slower.
-# `wall p90`, `wall p90 (ceiling)` (megpt's own time limit for a required check) and `failures (superci)` are unchanged. The split's per-shard, per-size test reads shards paired inside one window, which a plain key's two
+# `wall p90` takes the same 10% (TAIL_MARGIN; plain_tail_row): the pooled p90 at most Blacksmith's x 1 + TAIL_MARGIN, and a p90 over it is a FAIL only when tail_margin_p, a one-sided test of the mean of the slowest TAIL_SHARE of the pooled legs with
+# whole runs exchanged between the halves, says it is beyond chance at FALSE_ROLLBACK_RATE (NOISE short of CANARY_P90_RUNS runs a half). Its ceiling stays strict: a p90 over the job's ceiling
+# (megpt's own time limit for a required check) FAILs whatever chance says, as `wall p90 (ceiling)` does in a split. `failures (superci)` is unchanged. The split's per-shard, per-size test reads shards paired inside one window, which a plain key's two
 # samples (today's superci, yesterday's Blacksmith) are not, and the pooled p50 is what the row always was; so the test is the split's (whole runs exchanged, a seeded draw, DrawnP) on run medians, ranked (margin_p).
 # A split is ready to go from its share to the whole job (the ramp rule) when each machine size on superci's half has been judged, by E2E_ROW and by E2E_TAIL_ROW,
 # over MIN_PAIRED_SHARDS shards and MIN_SHARD_RUNS runs a half that carry legs of that size, and neither row FAILs it (the report-only wall rows do not gate it). RAMP_ROW says so, and is report-only (in no ROLLBACK_ROWS): the
@@ -146,15 +147,16 @@ POWER, POWER_SLOWDOWN = 0.95, 0.15
 POWER_DRAWS = 400
 POWER_CONFIDENCE = 0.95
 # A split's tail is judged per shard too, because a per-shard median does not see one: 15% of superci's legs on cold machines at 1.5x leave every shard's median
-# where it was, and the non-split rows had `wall p90 <= min(B p90 x P90_FACTOR, ceiling)` for exactly that. For each shard with MIN_TAIL_LEGS legs on both halves
+# where it was, and the non-split rows had `wall p90 <= min(B p90 x 1 + TAIL_MARGIN, ceiling)` for exactly that. For each shard with MIN_TAIL_LEGS legs on both halves
 # the ratio is superci's p90 wall over Blacksmith's, and TAIL_ROW FAILs, size by size and at SHARD_ROW's alpha, when the mean of the logs of those ratios is
 # beyond chance above log(1 + TAIL_MARGIN): the same run-permutation test, over the same MIN_PAIRED_SHARDS and MIN_SHARD_RUNS as SHARD_ROW.
-# MIN_TAIL_LEGS is 10: a p90 of fewer legs is its one or two largest, and one cold machine would be a tail. TAIL_MARGIN is P90_FACTOR's 10%, not WALL_MARGIN's 5%,
+# MIN_TAIL_LEGS is 10: a p90 of fewer legs is its one or two largest, and one cold machine would be a tail. TAIL_MARGIN is the 10% the pooled wall p90 had, not WALL_MARGIN's 5%,
 # because a shard's p90 of 10 to 20 legs is the mean of its two largest and moves more than its median does: on equal halves at the 09:24Z window's spreads
 # (run 6%, leg 11%) a margin of 0.05 rolled back 1.7% of 300 seeds at 10 runs a half, and 0.10 none of 1800 (10, 12 and 24 runs, clean and noisy).
 TAIL_ROW = "wall tail (per shard)"
 TAIL_MARGIN = 0.10
 MIN_TAIL_LEGS = 10
+TAIL_SHARE = 0.20  # a plain key's wall p90 is tested on the mean of its slowest 20% of legs (tail_margin_p): twice the 10% above its p90
 # The run-permutation test draws PERMUTATIONS assignments of the window's runs to the two halves: its least p-value is 1 / (1 + PERMUTATIONS), a fifth of
 # the alpha (FALSE_ROLLBACK_RATE / sizes judged) of a window with three sizes in it, and a verdict is the same as at any larger number of draws within the
 # draws' own sampling error, which the seed makes the same on every read of a window.
@@ -905,6 +907,76 @@ def plain_median_row(name, S, B, ceiling, sample, noise, sv, bv, min_runs=MIN_RU
     return dataclasses.replace(row, note=f"{row.note}; beyond chance over the {margin:.0%} margin ({p_text(p, alpha)}, {ns} and {nb} runs)")
 
 
+def run_legs(obs, ceiling, sample):
+    """{run id: the sample's values over the run's legs, in leg order}: the units tail_margin_p exchanges. A run with no value in the sample is left out."""
+    by = collections.defaultdict(list)
+    for o in obs:
+        by[o.run_id] += sample([o], ceiling)
+    return {run: v for run, v in by.items() if v}
+
+
+def upper_mean(values, share):
+    """The mean of the slowest `share` of the values (at least one): the tail a p90 sits in."""
+    v = sorted(values)
+    k = max(1, math.ceil(len(v) * share))
+    return sum(v[-k:]) / k
+
+
+def tail_margin_p(S, B, ceiling, sample, margin, alpha, row, share=TAIL_SHARE, permutations=PERMUTATIONS):
+    """The one-sided run-permutation p-value that the tail of superci's legs is slower than Blacksmith's by more than `margin`, for the legs S and B of a plain key (a
+    superci window and an earlier Blacksmith baseline). The statistic is the mean of the slowest `share` of superci's pooled legs, each divided by 1 + margin so that the
+    null is "superci's tail is exactly at the margin", over the same mean of Blacksmith's legs.
+
+    Not the p90 itself: a quantile is one order statistic and it saturates. Once a tenth of superci's runs are slow, how many more are hardly moves it, so 8 slow runs of 28
+    (3x Blacksmith's slowest) had p = 0.033 on the p90 and 0.0005 on this mean, and 4 slow runs of 20 at 1.9x had 0.067 against 0.010. The mean counts every slow leg and has the
+    p90's power for a slowdown of every leg (PROOF.md). Not a rank sum of each run's own p90 either: with one leg a run that is a test of the middle, blind to a tail.
+
+    Whole runs are exchanged between the halves, each half keeping its run count and all of a run's legs: the legs of one run share its weight (a big PR is slow in every
+    shard), so they are not independent draws and the runs are what chance exchanges, as in permutation_p. The p-value is (1 + the draws whose statistic is at least the
+    observed) / (1 + draws); the draws stop once p > alpha is certain (a DrawnP says so); the generator is seeded from the window's run ids and `row`, so a window read
+    again has the same p. 1.0 when a half has no run."""
+    sv, bv = run_legs(S, ceiling, sample), run_legs(B, ceiling, sample)
+    if not sv or not bv:
+        return DrawnP(1.0)
+    legs = [[w / (1 + margin) for w in v] for _, v in sorted(sv.items())] + [v for _, v in sorted(bv.items())]
+    n, k = len(legs), len(sv)
+
+    def stat(in_s):
+        s = [w for u in in_s for w in legs[u]]
+        b = [w for u in range(n) if u not in in_s for w in legs[u]]
+        return upper_mean(s, share) / upper_mean(b, share)
+
+    t_obs = stat(set(range(k)))
+    rng = random.Random(int.from_bytes(hashlib.sha256(json.dumps([row, sorted(sv), sorted(bv)]).encode()).digest()[:8], "big"))
+    over = done = 0
+    for done in range(1, permutations + 1):
+        if stat(set(rng.sample(range(n), k))) >= t_obs - 1e-9:
+            over += 1
+            if 1 + over > alpha * (1 + permutations):
+                break
+    return DrawnP((1 + over) / (1 + done), done, permutations)
+
+
+def plain_tail_row(S, B, ceiling, sw, bw, noise, min_runs=CANARY_P90_RUNS, margin=TAIL_MARGIN, alpha=FALSE_ROLLBACK_RATE):
+    """A plain key's `wall p90` row: superci's pooled p90 `sw` at most Blacksmith's p90 `bw` x (1 + margin), the margin of the split's tail row, and never over the job's
+    `ceiling` (megpt's own limit, strict). A pass whose margin is inside the run-to-run spread `noise` is NOISE (at_most). A p90 over the margin and within the ceiling FAILs only when both
+    halves have min_runs runs (a p90 of fewer is one job) and tail_margin_p says it is beyond chance at `alpha`: short of runs, or within chance, it is NOISE, which the canary never
+    rolls back on. A p90 over the ceiling FAILs whatever chance says."""
+    sp, bp = T.q(sw, 90), T.q(bw, 90)
+    cap = None if bp is None else bp * (1 + margin)
+    th = f"min(B p90 {bp:.1f} x {1 + margin:g} = {cap:.1f}, ceiling {'none' if ceiling is None else f'{ceiling:g}'})" if bp is not None else f"min(B p90 x {1 + margin:g}, ceiling)"
+    row = at_most("wall p90", sp, cap if ceiling is None or cap is None else min(cap, ceiling), f"<= {th}", noise)
+    if row.status != FAIL or cap is None or sp is None or (ceiling is not None and sp > ceiling):
+        return row
+    ns, nb = len(run_legs(S, ceiling, wall_sample)), len(run_legs(B, ceiling, wall_sample))
+    if min(ns, nb) < min_runs:
+        return dataclasses.replace(row, status=NOISE, note=f"{row.note}, but {ns} superci and {nb} Blacksmith runs are under {min_runs} each: too few to tell a p90 from chance")
+    p = tail_margin_p(S, B, ceiling, wall_sample, margin, alpha, row.name)
+    if p > alpha:
+        return dataclasses.replace(row, status=NOISE, note=f"{row.note}, but not beyond chance over the {margin:.0%} margin ({p_text(p, alpha)}, {ns} and {nb} runs)")
+    return dataclasses.replace(row, note=f"{row.note}; beyond chance over the {margin:.0%} margin ({p_text(p, alpha)}, {ns} and {nb} runs)")
+
+
 def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, split=False):
     """Gate 1's rows from the superci runs S and Blacksmith's B of one job, the job's ceiling in seconds (None when it has no
     row in ci-limits.tsv), the unexplained seconds of each superci job and `tests` (Tests, or None for a job with no test-name
@@ -919,13 +991,10 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
     if not sw or not bw:
         why = "no successful, timed-out or cancelled-after-start superci jobs" if not sw else "no Blacksmith runs in the baseline window"
         walls = ((SHARD_ROW, "per-shard superci / Blacksmith median wall"), (TAIL_ROW, "per-shard superci / Blacksmith p90 wall"),
-                 (E2E_ROW, "per-shard superci / Blacksmith median queue + wall"), (E2E_TAIL_ROW, "per-shard superci / Blacksmith p90 queue + wall")) if split else (("wall p50", "<= Blacksmith p50"), ("wall p90", f"<= min(Blacksmith p90 x {P90_FACTOR}, ceiling)"))
+                 (E2E_ROW, "per-shard superci / Blacksmith median queue + wall"), (E2E_TAIL_ROW, "per-shard superci / Blacksmith p90 queue + wall")) if split else (("wall p50", "<= Blacksmith p50"), ("wall p90", f"<= min(Blacksmith p90 x {1 + TAIL_MARGIN:g}, ceiling)"))
         for name, th in walls + (("queue wait p50", "<= Blacksmith p50"), ("queue wait p90", f"<= Blacksmith p90 + {QUEUE_P90_SLACK_S:g} s")):
             rows.append(Row(name, "-", th, FAIL, why))
     else:
-        p90_cap = P90_FACTOR * T.q(bw, 90)
-        th90 = f"min(B p90 {T.q(bw, 90):.1f} x {P90_FACTOR} = {p90_cap:.1f}, ceiling {'none' if ceiling is None else f'{ceiling:g}'})"
-        bound90 = p90_cap if ceiling is None else min(p90_cap, ceiling)
         wall_noise = run_spread([o for o in S if o.ok], lambda o: o.wall)
         queue_noise = run_spread([o for o in S if o.queue is not None and not o.cancelled], lambda o: o.queue)
         if split:
@@ -938,7 +1007,7 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
                 rows.append(at_most(CEILING_ROW, T.q(sw, 90), ceiling, f"<= ceiling {ceiling:g} s", wall_noise))
         else:
             rows.append(plain_median_row("wall p50", S, B, ceiling, wall_sample, wall_noise, sw, bw))
-            rows.append(at_most("wall p90", T.q(sw, 90), bound90, f"<= {th90}", wall_noise))
+            rows.append(plain_tail_row(S, B, ceiling, sw, bw, wall_noise))
         rows.append(plain_median_row("queue wait p50", S, B, ceiling, lambda obs, _ceiling: queue_sample(obs), queue_noise, sq, bq))
         rows.append(at_most("queue wait p90", T.q(sq, 90), T.q(bq, 90) + QUEUE_P90_SLACK_S, f"<= B p90 {T.q(bq, 90):.1f} + {QUEUE_P90_SLACK_S:g} s", queue_noise))
         if split:
