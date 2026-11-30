@@ -332,40 +332,49 @@ func (g *REST) RunCompleted(ctx context.Context, owner, repo string, run int64) 
 	return body.Status == "completed", err
 }
 
-// JobOf finds the job of a run that a runner took, by the runner's name and, when name is not "", the job's name, in
-// the run's latest attempt. An identity takes many jobs, so its name alone may match more than one of a run.
-func (g *REST) JobOf(ctx context.Context, owner, repo string, run int64, runner, name string) (id int64, conclusion string, err error) {
+// RunJob is one job of a run's latest attempt.
+type RunJob struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	RunnerName string `json:"runner_name"`
+	Conclusion string `json:"conclusion"`
+}
+
+// RunJobs lists the jobs of a run's latest attempt.
+func (g *REST) RunJobs(ctx context.Context, owner, repo string, run int64) ([]RunJob, error) {
+	var out []RunJob
 	for page := 1; page <= 20; page++ {
 		var body struct {
-			Jobs []struct {
-				ID         int64  `json:"id"`
-				Name       string `json:"name"`
-				RunnerName string `json:"runner_name"`
-				Conclusion string `json:"conclusion"`
-			} `json:"jobs"`
+			Jobs []RunJob `json:"jobs"`
 		}
 		if err := g.get(ctx, fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d", owner, repo, run, page), &body); err != nil {
-			return 0, "", err
+			return nil, err
 		}
-		for _, j := range body.Jobs {
-			if j.RunnerName == runner && (name == "" || j.Name == name) {
-				return j.ID, j.Conclusion, nil
-			}
-		}
+		out = append(out, body.Jobs...)
 		if len(body.Jobs) < 100 {
 			break
 		}
 	}
-	return 0, "", nil
+	return out, nil
 }
 
 // RerunJob asks GitHub to run a job again (with the jobs that need it), as its "Re-run job" button does.
 func (g *REST) RerunJob(ctx context.Context, owner, repo string, job int64) error {
+	return g.rerun(ctx, fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/jobs/%d/rerun", owner, repo, job), fmt.Sprintf("rerun job %d", job))
+}
+
+// RerunFailedJobs asks GitHub to run every failed job of a run again (with the jobs that need them), as its "Re-run
+// failed jobs" button does: one request for several jobs, since a run that is re-running takes no other re-run (403).
+func (g *REST) RerunFailedJobs(ctx context.Context, owner, repo string, run int64) error {
+	return g.rerun(ctx, fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs/%d/rerun-failed-jobs", owner, repo, run), fmt.Sprintf("rerun failed jobs of run %d", run))
+}
+
+func (g *REST) rerun(ctx context.Context, url, what string) error {
 	token, err := g.tokenFor(ctx)
 	if err != nil {
 		return err
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/jobs/%d/rerun", owner, repo, job), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := g.http.Do(req)
@@ -374,7 +383,7 @@ func (g *REST) RerunJob(ctx context.Context, owner, repo string, job int64) erro
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("rerun job %d: %s", job, resp.Status)
+		return fmt.Errorf("%s: %s", what, resp.Status)
 	}
 	return nil
 }

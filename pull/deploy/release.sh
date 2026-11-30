@@ -9,7 +9,7 @@
 # that left its size; TEMPLATES_SKIP skips it), and ends with verify-release.sh listener, failing if that fails. The instance fetches the
 # same files at boot, so a replacement runs the same. After the restart it installs the canary (deploy/canary-install.sh: canaryd.py and its
 # timers) on the listener, and refuses before any upload when the listener's role lacks listener-policy.json's Canary statements (canary-iam.sh
-# puts them). A rollback is a release of an older commit of main: build.sh <dir> <commit>, then this.
+# puts them) or, by IAM's simulator, may not write a lost job's tags (canary-iam.sh --also TagAMachineIssuedOrNoticed puts them). A rollback is a release of an older commit of main: build.sh <dir> <commit>, then this.
 #
 #   pull/deploy/release.sh <release directory> pull/deploy/ssh.sh
 set -euo pipefail
@@ -39,6 +39,17 @@ have = {s.get("Sid"): s for s in json.load(open(sys.argv[2])).get("Statement", [
 bad = sorted(sid for sid, s in want.items() if have.get(sid) != s)
 sys.exit("refusing: the listener role lacks or differs in " + ", ".join(bad) + " (listener-policy.json); run pull/deploy/canary-iam.sh --dry-run, then canary-iam.sh" if bad else 0)
 ' "$here/listener-policy.json" "$role"
+# A dispatch job a spot reclaim takes is kept on its machine's tags (rerun.go's TagLost: superci-pull-noticed-runner and
+# superci-pull-noticed-job), so a restart re-runs it; a role that may not write them loses that with only a log line. IAM's
+# simulator answers for the role's policy as it stands, before any upload.
+lost_tags='[{"ContextKeyName":"aws:TagKeys","ContextKeyValues":["superci-pull-noticed","superci-pull-noticed-runner","superci-pull-noticed-job"],"ContextKeyType":"stringList"},{"ContextKeyName":"aws:ResourceTag/purpose","ContextKeyValues":["superci-pull"],"ContextKeyType":"string"}]'
+tagging=$($A iam simulate-principal-policy --policy-source-arn "arn:aws:iam::$CI_RUNNERS_ACCOUNT:role/superci-pull" --action-names ec2:CreateTags \
+  --resource-arns "arn:aws:ec2:us-east-1:$CI_RUNNERS_ACCOUNT:instance/i-00000000000000000" --context-entries "$lost_tags" \
+  --query 'EvaluationResults[0].EvalDecision' --output text) || { echo "refusing: IAM's simulator could not answer for the listener role's ec2:CreateTags" >&2; exit 1; }
+[ "$tagging" = allowed ] || {
+  echo "refusing: the listener role may not tag a machine with a lost job's superci-pull-noticed-runner and superci-pull-noticed-job (ec2:CreateTags: $tagging), so a restart would forget the dispatch jobs a spot reclaim took; run pull/deploy/canary-iam.sh --dry-run --also TagAMachineIssuedOrNoticed, then canary-iam.sh --also TagAMachineIssuedOrNoticed" >&2
+  exit 1
+}
 without_aws_env "$here/manifest.sh" "$DIR" listener > "$DIR/listener.RELEASE.json"
 # The listener carries boot.sh and agent.py and picks the image at its start: a release whose machines would give a job
 # another environment than Blacksmith's stops here, before anything is uploaded (parity.sh). PARITY_SKIP=<reason>

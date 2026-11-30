@@ -34,7 +34,11 @@ superci-pull: one process on one c7g.large, an Auto Scaling group of one in us-e
               then m8a and r8a; the others: c8a and m8a, then c8i, m8i, c7a and m7a, then older families) x every zone of us-east-1 that
               offers them (5 of 6: use1-az3 offers none) at weight 2 and of us-east-2 (3 of 3) at weight 1; a
               region's spot shortfall goes to the other, then on-demand, at most 10% of the last half hour's
-              launches. A size with `on_demand` (superci-4cpu and superci-8cpu since Nov 28) asks each of its types on demand in
+              launches. A size with `spot` (superci-4cpu and superci-8cpu since Nov 29) asks one spot fleet over its whole list
+              (4 vCPU: m8azn, m8a, r8a, m7a and r7a .xlarge; 8 vCPU: m8a, r8a, m7a, r7a, m8i and r8i .2xlarge; spot placement
+              scores 8 to 9 of 10 in both regions, where one type alone scored 1 to 3, Nov 29), then each type on demand in its
+              order, whatever that share, for what spot could not start; its hibernated reserve stays on demand. `spot` false puts
+              the size back on `on_demand`, which it keeps beside it. A size with `on_demand` (superci-4cpu and superci-8cpu from Nov 28) asks each of its types on demand in
               its order, us-east-1 before us-east-2 (or, with `on_demand_weights`, split by the region weights), whatever that share, and spot only for what on demand could not start:
               in F2 (Nov 27, unit-tests' volume) AWS took back 27 of 28 us-east-1 m8azn.xlarge spot machines in 18 minutes
               and 31 jobs with them, and the 146 on demand lost none. A size's `on_demand_first` leading types go first, spot then
@@ -296,8 +300,8 @@ A push's jobs arrive together, so it is warm more often than independent jobs wo
 | Label | Types | Max machines | Disk |
 | --- | --- | --- | --- |
 | superci-2cpu | m8a.large (2 vCPU, 8 GiB), then r8a.large, on demand | 600 | 40 GB |
-| superci-4cpu | m8azn.xlarge (5 GHz), m8a.xlarge, r8a.xlarge | 1,200 | 60 GB |
-| superci-8cpu | m8a.2xlarge (8 vCPU, 32 GiB) alone, on demand: the 8 vCPU instance-type trial (it was m8azn.3xlarge, then m8a.2xlarge) | 600 | 80 GB |
+| superci-4cpu | spot over m8azn.xlarge (5 GHz), m8a.xlarge, r8a.xlarge, m7a.xlarge, r7a.xlarge, then each on demand; the reserve m8azn.xlarge on demand | 1,200 | 60 GB |
+| superci-8cpu | spot over m8a.2xlarge (8 vCPU, 32 GiB), r8a.2xlarge, m7a.2xlarge, r7a.2xlarge, m8i.2xlarge, r8i.2xlarge, then each on demand; the reserve m8a.2xlarge on demand (the 8 vCPU instance-type trial's type) | 600 | 80 GB |
 | superci-16cpu | `.4xlarge` | 100 | 120 GB |
 | superci-32cpu | 17 `.8xlarge` (no c5) | 50 | 150 GB |
 
@@ -333,8 +337,17 @@ once it holds no machine it is deleted at GitHub, so no job fails.
   - a dispatched job the dispatcher lost to a reclaim it learnt of (Identity plane, Reclaim): that is its proof.
 
   It is re-run once its run has completed (GitHub re-runs a job only in a completed run), and only if GitHub
-  concluded the job `failure`; a job that succeeded, or that a person cancelled, is left alone. A start rebuilds the
-  list from the notice tags of the machines EC2 still lists, about an hour after a reclaim.
+  concluded the job `failure`; a job that succeeded, or that a person cancelled, is left alone. A run's lost jobs go in
+  one "re-run failed jobs" request when they are its only failures, else one at a time, each after the attempt the last
+  one started has completed: GitHub takes no re-run while a run re-runs, and reads the run completed for a while after
+  one (Nov 28 00:04Z: a sibling asked 3 s later was refused 403 and never re-run), so a run asked to re-run is held until
+  GitHub shows it running, at most 10 minutes. A job is re-run once, ever: before the request the listener takes a
+  create-only claim, `issued/rerun-<owner>.<repo>.<run>-<sha256 of the job's name>`, holding the GitHub job id, and a job
+  whose claim holds another id (its re-run lost again) is left red. A start rebuilds the list from the notice tags of
+  the machines EC2 still lists, about an hour after a reclaim: a scale set's machine's `superci-pull-noticed`, and a
+  dispatch machine's `superci-pull-noticed` with `superci-pull-noticed-runner` (the identity) and
+  `superci-pull-noticed-job` (the job's name), written when its job is lost. `LostJobs`, `LostJobsReRun`,
+  `LostJobsReRunRefused` (re-run once already) and `LostJobsReRunErrors` count what it did each minute.
 
 ### Cache seam
 
@@ -1430,8 +1443,9 @@ instance was launched with `HibernationOptions.Configured` and exits at once whe
 makes no swap file, takes no disk and adds only that call (about 70 ms of CPU, off the boot's critical chain). Launched with it, the agent
 makes `/swap-hibinit` (the size of RAM) and writes `resume=` into GRUB within seconds of boot; no reboot and no fstab line is needed, and
 EC2 accepts the hibernate once the instance has run about two minutes (before that it answers `UnsupportedOperation ... not ready to
-hibernate yet`: retry). Hibernation also needs an **encrypted** root of at least RAM plus the set's `disk_gb` (superci-8cpu on
-`m8a.2xlarge`: 32 GiB + 80 GB = 112 GB, the largest root of the sets; it was `m8azn.3xlarge`'s 48 + 80 = 128 GB; superci-4cpu's largest type, `r8a.xlarge`, needs 32 + 60 = 92 GB) and a launch with
+hibernate yet`: retry). Hibernation also needs an **encrypted** root of at least RAM plus the set's `disk_gb` (superci-8cpu's reserve on
+`m8a.2xlarge`: 32 GiB + 80 GB = 112 GB, the largest root of the reserves, which `image.sh` proves: it reads each size's `hibernated_types`
+in `override.routed.json`, so superci-8cpu's 64 GiB spot types, which no reserve uses, are not proved) and a launch with
 `HibernationOptions.Configured=true`; the image carries neither, so a machine of the fleet's launch template is not affected.
 
 The build id is the pin's RunsOn build plus the first 8 hex of the sha256 of the setup (`<build>-hib-<8 hex>`, over `image-setup.sh`,

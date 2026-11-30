@@ -15,9 +15,10 @@ import (
 // against GitHub at a sixth of us-east-1's rate). on_demand_weights makes them follow the weights, and is off by default.
 
 // odSet is launchSet's two regions weighted w1 (us-east-1) and w2 (us-east-2), with room for east and west, and the switch on or off.
+// The size's spot is off (spotOff): these are the on_demand path's asks.
 func odSet(t *testing.T, label string, w1, w2 int, on bool, east, west map[string]int) *SetFleet {
 	t.Helper()
-	sf := launchSet(t, label, east, west)
+	sf := launchMix(t, label, spotOff, east, west)
 	sf.fleet.regions[0].Weight, sf.fleet.regions[1].Weight = w1, w2
 	sf.fleet.SetOnDemandWeights(on)
 	return sf

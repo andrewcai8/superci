@@ -29,16 +29,18 @@
       "disk_gb": 60,
       "disk_mbps": 1000,
       "disk_iops": 4000,
-      "types": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge"],
-      "on_demand": true
+      "types": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge", "m7a.xlarge", "r7a.xlarge"],
+      "on_demand": true,
+      "spot": true
     },
     "superci-8cpu": {
       "cpu": 8,
       "split": 1,
       "max": 900,
       "disk_gb": 80,
-      "types": ["m8a.2xlarge"],
-      "on_demand": true
+      "types": ["m8a.2xlarge", "r8a.2xlarge", "m7a.2xlarge", "r7a.2xlarge", "m8i.2xlarge", "r8i.2xlarge"],
+      "on_demand": true,
+      "spot": true
     },
     "superci-16cpu": {
       "cpu": 16,

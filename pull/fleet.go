@@ -69,6 +69,13 @@ const (
 	tagHib        = "superci-pull-hib"     // the root's GiB on a machine launched for a hibernated pool (hib.go)
 )
 
+// On a dispatch machine whose job a spot reclaim took, beside tagNoticed (TagLost): the identity's runner and the job's
+// name (clipTag), which find the job in its run, since an identity takes many jobs.
+const (
+	tagNoticedRunner = "superci-pull-noticed-runner"
+	tagNoticedJob    = "superci-pull-noticed-job"
+)
+
 // imageAPI is the call findImage makes, so a test can stand in for EC2's images.
 type imageAPI interface {
 	DescribeImages(ctx context.Context, in *ec2.DescribeImagesInput, opts ...func(*ec2.Options)) (*ec2.DescribeImagesOutput, error)
@@ -431,12 +438,27 @@ func (sr *setRegion) poolsOf(types []string) []ec2types.FleetLaunchTemplateOverr
 // chunk is the most capacity one CreateFleet asks for; a burst is a handful of these per region.
 const chunk = 250
 
-// Launch starts n machines. An OnDemand size asks each of its types on demand in turn, in its order and across the
+// Launch starts n machines. A Spot size asks every type's spot at once, across the regions by weight (each region's
+// shortfall asked again of the others), and then each type on demand in turn, in its order, for what spot did not start,
+// whatever the on-demand share. An OnDemand size asks each of its types on demand in turn, in its order and across the
 // regions in theirs, whatever the on-demand share, and then every type's spot for what is left. Otherwise the size's
 // leading OnDemandFirst or SpotFirst types go first: spot across every region, then, for OnDemandFirst only, on demand
 // whatever the on-demand share. Then the other types' spot across every region, and only then their on-demand, at most
 // odRoom of them. A region's spot shortfall is asked again of the others. It returns what started.
 func (sf *SetFleet) Launch(ctx context.Context, round string, n, odRoom int) []*Machine {
+	if sf.spec.Spot {
+		// One spot ask over every type: capacity-optimized-prioritized takes the deepest pools of the list, in its order as
+		// far as capacity allows. The on-demand fallback is the on_demand path's, one type an ask, so its order holds; the
+		// steps are fast-*, which on_demand_share does not bound.
+		got := sf.spot(ctx, round, "fast-", n, sf.spec.Types)
+		for _, t := range sf.spec.Types {
+			got = append(got, sf.onDemand(ctx, round, "fast-"+t+"-", n-len(got), n-len(got), []string{t})...)
+		}
+		if left := n - len(got); left > 0 {
+			slog.Warn("launch short", "set", sf.spec.Name, "round", round, "asked", n, "short", left)
+		}
+		return got
+	}
 	if sf.spec.OnDemand {
 		// One type an ask: an on-demand fleet over several types would weigh price, not the order. Each type's step names
 		// it, so each ask has its own ClientToken: one token sent again with other overrides is IdempotentParameterMismatch
@@ -848,6 +870,39 @@ func (f *Fleet) TagNoticed(ctx context.Context, m *Machine, j JobRef) error {
 	return err
 }
 
+// TagLost records on a dispatch machine the job a spot reclaim took from it, so a restart within the hour EC2 still lists
+// the machine re-runs the job (NoticedJobs). The job names its machine, not its region: each region is asked in turn.
+func (f *Fleet) TagLost(ctx context.Context, j JobRef) error {
+	err := fmt.Errorf("no region has %s", j.Instance)
+	for _, r := range f.regions {
+		if _, err = r.ec2.CreateTags(ctx, &ec2.CreateTagsInput{Resources: []string{j.Instance}, Tags: lostTags(j)}); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// lostTags are TagLost's tags of a job.
+func lostTags(j JobRef) []ec2types.Tag {
+	return []ec2types.Tag{
+		{Key: aws.String(tagNoticed), Value: aws.String(fmt.Sprintf("%s/%s/%d", j.Owner, j.Repo, j.RunID))},
+		{Key: aws.String(tagNoticedRunner), Value: aws.String(clipTag(j.Runner))},
+		{Key: aws.String(tagNoticedJob), Value: aws.String(clipTag(j.Name))},
+	}
+}
+
+// tagValueMax is the most characters EC2 keeps in a tag's value.
+const tagValueMax = 256
+
+// clipTag is s within tagValueMax characters: a longer one keeps its first 255 and ends in "…", which sameJobName
+// reads as a prefix.
+func clipTag(s string) string {
+	if r := []rune(s); len(r) > tagValueMax {
+		return string(r[:tagValueMax-1]) + "…"
+	}
+	return s
+}
+
 // NoticedJobs is the job of every machine of this deployment EC2 lists with a notice tag, running or ended (EC2
 // lists an ended machine for about an hour).
 func (f *Fleet) NoticedJobs(ctx context.Context) ([]JobRef, error) {
@@ -865,16 +920,11 @@ func (f *Fleet) NoticedJobs(ctx context.Context) ([]JobRef, error) {
 			}
 			for _, res := range page.Reservations {
 				for _, in := range res.Instances {
-					var set, noticed string
+					tags := map[string]string{}
 					for _, t := range in.Tags {
-						switch aws.ToString(t.Key) {
-						case "superci-pull-set":
-							set = aws.ToString(t.Value)
-						case tagNoticed:
-							noticed = aws.ToString(t.Value)
-						}
+						tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 					}
-					if j, ok := noticedJob(set, aws.ToString(in.InstanceId), noticed); ok {
+					if j, ok := noticedTags(aws.ToString(in.InstanceId), tags); ok {
 						out = append(out, j)
 					}
 				}
@@ -882,6 +932,16 @@ func (f *Fleet) NoticedJobs(ctx context.Context) ([]JobRef, error) {
 		}
 	}
 	return out, nil
+}
+
+// noticedTags reads a machine's notice tags as its lost job: a dispatch machine's (TagLost) names the identity's runner
+// and the job, and the job carries its reclaim as proof; a scale set's machine's runner is the machine's own.
+func noticedTags(id string, tags map[string]string) (JobRef, bool) {
+	j, ok := noticedJob(tags["superci-pull-set"], id, tags[tagNoticed])
+	if ok && tags[tagNoticedRunner] != "" {
+		j.Runner, j.Instance, j.Name, j.Reclaimed = tags[tagNoticedRunner], id, tags[tagNoticedJob], true
+	}
+	return j, ok
 }
 
 // noticedJob reads a notice tag (<owner>/<repo>/<run id>) as the job of the machine's runner.

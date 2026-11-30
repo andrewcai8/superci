@@ -115,6 +115,23 @@ elif svc == "iam" and cmd == "get-role-policy":
     # The listener role's policy as up.sh put it: $FAKE_AWS/role-policy.json, or by default the checked-in listener-policy.json.
     f = os.path.join(root, "role-policy.json")
     print(open(f if os.path.isfile(f) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "listener-policy.json")).read())
+elif svc == "iam" and cmd == "simulate-principal-policy":
+    # IAM's policy simulator over the listener role's policy (get-role-policy's world): the action is allowed when an Allow
+    # statement names it, every tag key asked is one of its ForAllValues:StringEquals aws:TagKeys, and each of its
+    # StringEquals strings is the context's (TagAMachineIssuedOrNoticed's shape); else implicitDeny.
+    f = os.path.join(root, "role-policy.json")
+    pol = json.load(open(f if os.path.isfile(f) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "listener-policy.json")))
+    ctx = {e["ContextKeyName"]: e["ContextKeyValues"] for e in json.loads(opt("--context-entries", "[]"))}
+    action, allowed = opt("--action-names"), False
+    for st in pol["Statement"]:
+        acts = st.get("Action", [])
+        acts = [acts] if isinstance(acts, str) else acts
+        cond = st.get("Condition", {})
+        keys = cond.get("ForAllValues:StringEquals", {}).get("aws:TagKeys")
+        same = all(ctx.get(k, [None])[0] == v for k, v in cond.get("StringEquals", {}).items() if isinstance(v, str))
+        if st.get("Effect") == "Allow" and action in acts and keys is not None and same and all(k in keys for k in ctx.get("aws:TagKeys", [])):
+            allowed = True
+    print("allowed" if allowed else "implicitDeny")
 elif svc == "iam" and cmd == "put-role-policy" and opt("--role-name") == "superci-pull" and opt("--policy-document", "").startswith("file://"):
     # The listener role's policy becomes the document put, so the next get-role-policy reads it (another role's is only logged).
     shutil.copyfile(opt("--policy-document")[len("file://"):], os.path.join(root, "role-policy.json"))
