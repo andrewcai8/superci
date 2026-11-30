@@ -7,14 +7,26 @@ import (
 	"time"
 )
 
-// Each size follows its own tuning over the rule: superci-8cpu's quantile and window, superci-4cpu the rule's own.
+// Each size follows its own tuning over the rule, in both shipped overrides (the one that deploys and the routed one that
+// routing runs): superci-4cpu quantile 0.90 over 30 minutes, superci-8cpu quantile 0.95 over 30 minutes, and both step down
+// after 300 s (v4/idlecost/REPORT.md, step 1).
 func TestAutopoolTunesEachSizeOverTheRule(t *testing.T) {
-	r := shippedConfig(t).AutoPool
-	if got := r.For("superci-8cpu"); got.Quantile != 0.99 || got.WindowMinutes != 60 || got.DownAfterSeconds != 900 {
-		t.Fatalf("superci-8cpu follows %+v, want quantile 0.99 over 60 minutes, down after 900 s", got)
+	want := map[string]struct {
+		quantile float64
+		window   int
+	}{"superci-4cpu": {0.90, 30}, "superci-8cpu": {0.95, 30}}
+	configs := map[string]Config{"deploy/override.json": shippedConfig(t)}
+	routed, err := LoadConfig("deploy/override.routed.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := r.For("superci-4cpu"); got.Quantile != 0.95 || got.WindowMinutes != 30 || got.DownAfterSeconds != 900 {
-		t.Fatalf("superci-4cpu follows %+v, want the rule's quantile 0.95 over 30 minutes, down after 900 s", got)
+	configs["deploy/override.routed.json"] = routed
+	for name, c := range configs {
+		for label, w := range want {
+			if got := c.AutoPool.For(label); got.Quantile != w.quantile || got.WindowMinutes != w.window || got.DownAfterSeconds != 300 {
+				t.Errorf("%s: %s follows %+v, want quantile %v over %d minutes, down after 300 s", name, label, got, w.quantile, w.window)
+			}
+		}
 	}
 	for _, body := range []string{
 		`{"autopool": {"sizes": ["superci-8cpu"], "by_size": {"superci-4cpu": {"quantile": 0.9}}}}`,
@@ -46,8 +58,8 @@ func TestAFollowedPoolLaunchesNothingPastTheSoftCapAndHoldsNoneAtTheHardStop(t *
 	d.SetCapped(false)
 	l.setPools(now.Add(15 * time.Second))
 	round, cold := d.Deficit(now.Add(15 * time.Second))
-	if cold != 11 {
-		t.Fatalf("cap lifted: launched %d more, want the pool's 11 (the job's arrival counts too; 12 asked, 1 already launching)", cold)
+	if cold != 10 {
+		t.Fatalf("cap lifted: launched %d more, want the pool's 10 (the job's arrival counts too; 11 asked at quantile 0.90, 1 already launching)", cold)
 	}
 	var got []*Machine
 	for i := range cold {

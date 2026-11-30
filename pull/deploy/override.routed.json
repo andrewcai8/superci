@@ -51,8 +51,10 @@
   },
   "autopool": {
     "sizes": ["superci-4cpu", "superci-8cpu"],
+    "down_after_seconds": 300,
     "by_size": {
-      "superci-8cpu": {"quantile": 0.99, "window_minutes": 60}
+      "superci-4cpu": {"quantile": 0.90, "window_minutes": 30},
+      "superci-8cpu": {"quantile": 0.95, "window_minutes": 30}
     }
   },
   "on_demand_weights": true,
