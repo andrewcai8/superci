@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from statistics import NormalDist
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -127,7 +128,7 @@ class Gate1(unittest.TestCase):
         self.assertEqual(judge(fleet(spread_around(99, 0.5, 10)))["wall p50"].status, G.PASS)
 
     def test_wall_p90_is_held_to_the_smaller_of_ten_percent_over_and_the_ceiling(self):
-        slow_tail = fleet([80] * 8 + [150, 150])  # p90 150: over 1.1 x B p90 (~130)
+        slow_tail = fleet(spread_around(150, 2, 20))  # p90 ~150: over 1.1 x B p90 (~130), from 20 runs (a p90 of fewer is NOISE, and 4 slow runs of 20 are chance: PlainTailMargin)
         self.assertEqual(judge(slow_tail, ceiling=None)["wall p90"].status, G.FAIL)
         tail_120 = fleet([80] * 8 + [115, 115])  # p90 115 < 1.1 x B p90 (118.8)
         self.assertEqual(judge(tail_120, ceiling=None)["wall p90"].status, G.PASS)
@@ -328,8 +329,12 @@ class RecordedCanary(unittest.TestCase):
 
     def test_the_recorded_canary_fails_on_wall_and_queue_wait_as_measured(self):
         rows = rows_by_name(G.evaluate_job(self.S, self.B, 625.0, [22.0] * len(self.S)))
-        for name in ("wall p50", "wall p90", "queue wait p50", "queue wait p90", "unexplained p50 (timeline)"):
+        for name in ("wall p50", "queue wait p50", "queue wait p90", "unexplained p50 (timeline)"):
             self.assertEqual(rows[name].status, G.FAIL, name)
+        # the window has 10 superci runs: wall p90 is over 1.1 x Blacksmith's (107 s vs 56 s) but NOISE, a p90 of under CANARY_P90_RUNS runs being no tail (the canary never acted on it)
+        self.assertEqual(rows["wall p90"].status, G.NOISE, rows["wall p90"])
+        self.assertIn("under 20 each", rows["wall p90"].note)
+        self.assertEqual(G.canary_verdict(list(rows.values()), {}), [f"{r.name}: {r.value} vs {r.threshold}" for r in (rows["wall p50"], rows["queue wait p50"])], "the verdict is what it was")
         self.assertEqual(rows["n (superci runs)"].status, G.PASS)
         self.assertGreater(T.q([o.wall for o in self.S], 50), 2 * T.q([o.wall for o in self.B], 50))
 
@@ -373,7 +378,7 @@ class Canary(unittest.TestCase):
 
     def test_one_slow_job_among_few_sends_nothing_back(self):
         rows = list(judge(fleet([80.0] * 5 + [200.0], [1.0] * 6)).values())
-        self.assertEqual(rows_by_name(rows)["wall p90"].status, G.FAIL)
+        self.assertEqual(rows_by_name(rows)["wall p90"].status, G.NOISE, "6 runs: no tail to test")
         self.assertEqual(G.canary_verdict(rows, self.QUIET), [])
 
     def test_no_blacksmith_runs_to_compare_sends_nothing_back(self):
@@ -754,7 +759,8 @@ class Attempts(unittest.TestCase):
         S = self.good() + [obs(500, None, attempt=2) for _ in range(3)]
         rows = judge(S, ceiling=None)
         self.assertEqual(rows["queue wait p50"].status, G.PASS)
-        self.assertEqual(rows["wall p90"].status, G.FAIL, "the 500 s rerun is in the wall sample")
+        self.assertGreater(float(rows["wall p90"].value.split()[0]), 400.0, "the 500 s rerun is in the wall sample")
+        self.assertNotEqual(rows["wall p90"].status, G.PASS)
 
     def good(self):
         return fleet(spread_around(80, 2, 10), spread_around(1, 0.2, 10))
@@ -880,7 +886,7 @@ class TimedOutAndCancelled(unittest.TestCase):
         self.assertTrue(all(timed))
         S = fleet(spread_around(80, 2, 10), spread_around(1, 0.2, 10)) + timed
         by = judge(S, ceiling=200.0)
-        self.assertEqual(by["wall p90"].status, G.FAIL)
+        self.assertNotEqual(by["wall p90"].status, G.PASS, "12 runs: the over-the-margin p90 is NOISE, not a PASS")
         self.assertGreater(float(by["wall p90"].value.split()[0]), 150.0, "a 50 s timed-out leg counts at the 200 s ceiling, not at 50 s")
         self.assertEqual(by["failures (superci)"].value, "2 of 12 (2 legs)")
         self.assertEqual(by["failures (superci)"].status, G.FAIL)
@@ -889,7 +895,8 @@ class TimedOutAndCancelled(unittest.TestCase):
         timed = [G.is_obs(gh_job(i, 1, 1, "timed_out", self.T0, self.T0 + 2, self.T0 + 150), {}) for i in (1, 2)]
         self.assertTrue(all(timed))
         S = fleet(spread_around(80, 2, 10), spread_around(1, 0.2, 10))
-        self.assertEqual(judge(S + timed, ceiling=None)["wall p90"].status, G.FAIL)
+        self.assertGreater(float(judge(S + timed, ceiling=None)["wall p90"].value.split()[0]), 140.0, "the 148 s it ran, not the ceiling")
+        self.assertNotEqual(judge(S + timed, ceiling=None)["wall p90"].status, G.PASS)
         self.assertEqual(judge(S, ceiling=None)["wall p90"].status, G.PASS)
 
     def test_cancelled_jobs_are_counted_per_fleet(self):
@@ -958,7 +965,7 @@ class CancelledJobsAreLowerBounds(unittest.TestCase):
 
     def test_the_same_cancels_on_blacksmith_move_its_bar_the_same_way(self):
         slow = lambda f: [obs(300.0, 1.0, cancelled=True, fleet=f) for _ in range(8)]
-        S = self.good()
+        S = fleet(spread_around(80, 2, 20), spread_around(1, 0.2, 20))  # 20 runs: a p90 of fewer is NOISE
         self.assertEqual(judge(S + slow("superci"), ceiling=None)["wall p90"].status, G.FAIL)
         self.assertEqual(judge(S + slow("superci"), ceiling=None, base=B + slow("blacksmith"))["wall p90"].status, G.PASS,
                          "Blacksmith's own slow cancels raise its p90 bar, so the fleets are measured alike")
@@ -1177,7 +1184,7 @@ class GateJobFromRecords(unittest.TestCase):
     def test_a_failure_that_ran_to_the_ceiling_is_a_timeout_and_pushes_wall_p90_over_it(self):
         recs = [record(f"g{i}", 1, 81, run=100 + i) for i in range(16)] + [record(f"t{i}", 1, 200, "failure", run=300 + i) for i in range(4)]  # ceiling 200
         code, out, _, _ = self.run_gate(recs, self.blacksmith(8))
-        self.assertRegex(out, r"FAIL\s+wall p90", out)
+        self.assertRegex(out, r"wall p90\s+200\.0 s\s+<= min\(B p90 [\d.]+ x 1\.1 = [\d.]+, ceiling 200\)", out)  # NOISE here: 8 Blacksmith runs are no baseline p90
 
     def test_a_non_default_runner_group_still_finds_the_records(self):
         recs = [record(f"g{i}", 1, 81, run=100 + i) for i in range(5)]
@@ -5224,9 +5231,127 @@ class PlainKeyMargin(unittest.TestCase):
         self.assertTrue(G.canary_line("unit-tests", 50, [], [], [], rows).startswith("canary unit-tests@50: KEEP"))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# A plain key's wall p90 takes the same 10% (TAIL_MARGIN): at most Blacksmith's p90 x 1.1, and a p90 over that is a rollback only when a run-permutation test of the mean
+# of the slowest 20% of pooled legs (superci's divided by 1.1, whole runs exchanged) says it is beyond chance at FALSE_ROLLBACK_RATE. The job's ceiling stays strict. On 12d2dcf the row was `at_most(p90, min(B p90 x 1.1, ceiling))`: a key 5-10% slower in
+# its p90 rolled back at 14-45% of evaluations (CV 5-28%), and canaryd judges every tick.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def stripe_runs(runs, legs, cv=0.10, run_cv=0.05, slow=1.0, tail=1.0, centre=60.0):
+    """[[wall of each leg] for each run]: `runs` runs of `legs` legs, no sampling noise. A leg is at the quantile u of a lognormal(cv) around `centre`, the quantiles dealt out so every
+    run holds a spread of them, and each run carries a weight at its own quantile of a lognormal(run_cv) (a big PR is slow in every shard). `slow` scales every wall; `tail` only the legs above the
+    85th percentile, so the p50 stays and the pooled p90 moves by `tail`."""
+    z = NormalDist().inv_cdf
+    out = []
+    for r in range(runs):
+        walls = []
+        for l in range(legs):
+            u = (l * runs + (r * 3) % runs + 0.5) / (runs * legs)
+            walls.append(centre * math.exp(run_cv * z((r + 0.5) / runs) + cv * z(u)) * slow * (tail if u > 0.85 else 1.0))
+        out.append(walls)
+    return out
+
+
+def tail_obs(runs_walls, fleet_name, base):
+    return [obs(w, 2.0, run=base + r, fleet=fleet_name) for r, walls in enumerate(runs_walls) for w in walls]
+
+
+def tail_halves(s_runs=20, b_runs=40, legs=10, **kw):
+    """(S, B) of a plain key: superci's `s_runs` runs, Blacksmith's `b_runs`, `legs` legs a run (unit-tests has ten shards)."""
+    return tail_obs(stripe_runs(s_runs, legs, **kw), "superci", 10 ** 4), tail_obs(stripe_runs(b_runs, legs, run_cv=kw.get("run_cv", 0.05)), "blacksmith", 10 ** 5)
+
+
+class PlainTailMargin(unittest.TestCase):
+    def test_a_p90_12_percent_over_at_the_same_p50_is_inside_what_chance_makes_of_20_runs_and_keeps(self):
+        # one leg a run, 20 runs against 40: the p90 of 20 legs is its 2nd and 3rd largest, and it moves by more than 10% on equal halves (it rolled back 14-45% of evaluations on 12d2dcf)
+        S, B = tail_halves(legs=1, tail=1.12, run_cv=0.0)
+        rows, reasons, rows_list = plain_verdict(S, B)
+        r = rows["wall p90"]
+        self.assertGreater(float(r.value.split()[0]), 1.1 * G.T.q(G.wall_sample(B, 200.0), 90), "the p90 is over Blacksmith's x 1.1, the old row's FAIL")
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("not beyond chance over the 10% margin", r.note)
+        self.assertEqual(reasons, [])
+        self.assertTrue(G.canary_line("unit-tests", None, reasons, [], [], rows_list).startswith("canary unit-tests: KEEP"))
+
+    def test_a_key_whose_p90_is_exactly_at_the_margin_rolls_back_at_about_the_false_rollback_rate(self):
+        # 150 seeded windows of one leg a run, 20 runs against 40 at CV 10%, superci's legs above the 85th percentile 10% slower (its p90 is exactly 1.1x, its p50 the same):
+        # the null of the test, which rolls back at FALSE_ROLLBACK_RATE (1%; PROOF.md has the 1000-seed rate and the power table). The old row rolled back about half of them.
+        z85, rolled = NormalDist().inv_cdf(0.85), 0
+        for seed in range(150):
+            rnd = random.Random(seed)
+            wall = lambda f: 60.0 * math.exp(0.10 * (zz := rnd.gauss(0, 1))) * (f if zz > z85 else 1.0)
+            B = [obs(wall(1.0), 2.0, fleet="blacksmith") for _ in range(40)]
+            S = [obs(wall(1.1), 2.0) for _ in range(20)]
+            rolled += "wall p90" in reasons_of(plain_verdict(S, B)[1])
+        self.assertLessEqual(rolled, 3, f"{rolled} of 150 windows at the margin rolled back: over 2%")
+
+    def test_a_key_20_percent_slower_is_caught_by_20_runs_a_half(self):
+        S, B = tail_halves(slow=1.2)
+        rows, reasons, _ = plain_verdict(S, B)
+        r = rows["wall p90"]
+        self.assertEqual(r.status, G.FAIL, r)
+        self.assertIn("beyond chance over the 10% margin", r.note)
+        self.assertIn("wall p90", reasons_of(reasons))
+        self.assertIn(" x 1.1 = ", r.threshold)
+
+    def test_a_heavy_tail_with_the_same_p50_is_caught(self):
+        S, B = tail_halves(tail=1.3)  # the top 15% of legs 30% slower: the p90 is 1.3x, the p50 Blacksmith's
+        rows, reasons, _ = plain_verdict(S, B)
+        self.assertEqual(rows["wall p90"].status, G.FAIL, rows["wall p90"])
+        self.assertIn("beyond chance over the 10% margin", rows["wall p90"].note)
+        self.assertEqual(reasons_of(reasons), ["wall p90"], rows["wall p50"])
+
+    def test_a_third_of_the_runs_slow_is_caught_though_the_p90_alone_cannot_tell_it_from_chance(self):
+        # 6 of 20 one-leg runs at 150 s against Blacksmith's 90-110 s: the p90 is 150 whenever 3 of the 6 land on superci's half, which chance does about a third of the time
+        # (a test of the p90 had p = 0.036); the mean of the slowest 20% of legs counts all six
+        S = fleet(spread_around(80, 2, 14) + [150.0] * 6)
+        r = plain_verdict(S, B)[0]["wall p90"]
+        self.assertEqual(r.status, G.FAIL, r)
+        self.assertIn("beyond chance over the 10% margin", r.note)
+
+    def test_a_p90_inside_the_margin_passes_and_one_over_it_from_too_few_runs_is_noise(self):
+        S, B = tail_halves(slow=1.0)
+        self.assertEqual(plain_verdict(S, B)[0]["wall p90"].status, G.PASS)
+        S, B = tail_halves(s_runs=12, slow=1.5)  # a p90 of 12 runs is the second-largest of them: CANARY_P90_RUNS a half or it is no tail
+        r = plain_verdict(S, B)[0]["wall p90"]
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("under 20 each", r.note)
+        S, B = tail_halves(b_runs=12, slow=1.5)
+        self.assertEqual(plain_verdict(S, B)[0]["wall p90"].status, G.NOISE)
+
+    def test_a_p90_over_the_ceiling_is_a_rollback_whatever_chance_says_and_one_over_the_margin_under_it_is_not(self):
+        S, B = tail_halves(legs=1, tail=1.12, run_cv=0.0)
+        p90 = G.T.q(G.wall_sample(S, None), 90)
+        rows, reasons, _ = plain_verdict(S, B, ceiling=p90 + 50.0)
+        self.assertEqual((rows["wall p90"].status, reasons), (G.NOISE, []), "over 1.1 x Blacksmith's p90 but inside the ceiling and inside chance")
+        rows, reasons, _ = plain_verdict(S, B, ceiling=p90 - 0.5)
+        self.assertEqual(rows["wall p90"].status, G.FAIL, rows["wall p90"])
+        self.assertNotIn("beyond chance", rows["wall p90"].note, "the ceiling is megpt's own limit: no test stands between it and a rollback")
+        self.assertEqual(reasons_of(reasons), ["wall p90"])
+        self.assertIn(f"ceiling {p90 - 0.5:g}", rows["wall p90"].threshold)
+
+    def test_whole_runs_are_the_exchanged_unit(self):
+        # 3 of superci's 20 runs slow in every one of their 10 legs (x 1.5) against none of Blacksmith's 40: exchanging legs one by one, 30 slow legs of 200 against none of 400
+        # is p = 0.0005 and a FAIL, but a run is slow in all its legs, and the 3 slow runs of the 60 all landing on a 20-run half is p = 0.04: not beyond chance at 1%
+        flat = lambda slow_runs, n: [[60.0 * (1.5 if r < slow_runs else 1.0)] * 10 for r in range(n)]
+        S, B = tail_obs(flat(3, 20), "superci", 10 ** 4), tail_obs(flat(0, 40), "blacksmith", 10 ** 5)
+        r = plain_verdict(S, B)[0]["wall p90"]
+        self.assertEqual(r.status, G.NOISE, r)
+        self.assertIn("not beyond chance over the 10% margin", r.note)
+        p = G.tail_margin_p(S, B, 200.0, G.wall_sample, 0.1, 1.0, "wall p90")  # alpha 1: every draw is made
+        self.assertGreater(p, 0.02)
+        self.assertLess(p, 0.08)
+
+    def test_a_window_read_again_has_the_same_p_value(self):
+        S, B = tail_halves(slow=1.2)
+        note = lambda: plain_verdict(S, B)[0]["wall p90"].note
+        self.assertRegex(note(), r"p = 0\.00\d,")
+        self.assertEqual(note(), note(), "the draws are seeded from the window's run ids")
+
+
 class NonSplitIsByteIdentical(unittest.TestCase):
     """Rows, verdicts and the printed table of a job that is not split, over a fixed set of windows, hashed on 3730a3c: the split's new row and its report-only queue rows
-    touch nothing else. The pin moved on the plain p50 rows' margin (PlainKeyMargin): only those two rows' thresholds and statuses differ, no verdict here changed."""
+    touch nothing else. The pin moved on the plain p50 rows' margin (PlainKeyMargin): only those two rows' thresholds and statuses differ, no verdict here changed. It moved again on wall p90's chance test (PlainTailMargin): the note of its two FAILs."""
 
     def test_the_rows_the_verdicts_and_the_printed_table_are_what_they_were(self):
         import hashlib
@@ -5245,7 +5370,7 @@ class NonSplitIsByteIdentical(unittest.TestCase):
                 with contextlib.redirect_stdout(buf):
                     G.print_rows("t", rows, "v")
                 blob += buf.getvalue()
-        self.assertEqual((hashlib.sha256(blob.encode()).hexdigest(), len(blob)), ("02542f46b97b61f40b35d90e94c5a58deabe1a3e19e7ea8932694a2d0fdab989", 19582))  # moved once, when the p50 rows took the 10% margin: the verdicts of these windows are as they were, the two p50 rows read `x 1.1` and the NOISE of a p50 inside its margin is a PASS
+        self.assertEqual((hashlib.sha256(blob.encode()).hexdigest(), len(blob)), ("5e27106b051e12ccd17941470f3060fb585b09cc19cf03c73f6900d76355428f", 19838))  # moved twice: when the p50 rows took the 10% margin (the two p50 rows read `x 1.1`, the NOISE of a p50 inside it is a PASS) and when wall p90 took its chance test (the note of its two FAILs, the 1.3x windows, adds "beyond chance over the 10% margin (p = 0.0005, 30 and 60 runs)"): no status or verdict of these windows changed
 
     def test_a_job_that_is_not_split_has_no_new_row_and_its_queue_rows_carry_no_report_only_note(self):
         S, B = e2e_halves(20, s_queue=14.0, s_wall_factor=0.9)
