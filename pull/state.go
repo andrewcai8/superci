@@ -30,6 +30,7 @@ type Machine struct {
 	Asked     time.Time // last asked for a runner (or adopted)
 	FirstAsk  time.Time // first asked for a runner, by this process
 	Asks      int       // asks for a runner, by this process
+	Jobs      int       // jobs it completed, by this process, counted as each one's record is made (one today: a machine runs one job)
 	// Issued says a runner was issued to it. A machine gets one runner, ever. The fence is its claim (Claims), made
 	// before its runner is registered; EC2's tag superci-pull-issued, written before the config leaves, is a hint a
 	// restart reads back.

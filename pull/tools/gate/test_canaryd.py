@@ -4,6 +4,7 @@ import configparser
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -105,8 +107,10 @@ class Listener(unittest.TestCase):
                         GHLOG=f"{t}/gh.log", AWSLOG=f"{t}/aws.log", METRICS=f"{t}/metrics", FAIL_METRICS=f"{t}/fail-metrics", S3=f"{t}/s3",
                         JOBS=f"{t}/jobs.json", CANARY_STATE=f"{t}/state", CANARY_STATE_S3="s3://bucket/canary-state/state.json",
                         EVERY="600", GATE_CALLS=f"{t}/gate-calls", FAIL_S3_READ=f"{t}/fail-s3-read", FAIL_S3_WRITE=f"{t}/fail-s3-write", FAIL_ALARMS=f"{t}/fail-alarms", CANARY_MIN_FREE_MB="0",
-                        CANARY_LISTENER_STATE=f"{t}/listener-state.json")  # the listener's /state, as a file: not capped, unless a test says so
+                        CANARY_LISTENER_STATE=f"{t}/listener-state.json",  # the listener's /state, as a file: not capped, unless a test says so
+                        CANARY_LISTENER_LOG=f"{t}/listener.jsonl")  # its log, empty: no job.record, so the fast rule has nothing to judge, unless a test says so
         open(self.env["GHLOG"], "w").close()
+        open(self.env["CANARY_LISTENER_LOG"], "w").close()
         self.listener()
 
     def write(self, path, body, mode=0o644):
@@ -936,6 +940,453 @@ class SpendCap(Listener):
         self.assertIn("is not a JSON array", p.stderr)
         p = self.canaryd("observe", "--dry-run", "--listener-state", capped, "--jobs-file", self.jobs_file("test-go@50"))
         self.assertIn("cannot read the jobs file", p.stderr)
+
+
+class FailFast(Listener):
+    """observe's fast rule, per key, per runner size and per run (a run failed when any of its legs in the window failed), over the last 15 minutes of
+    the listener's own log: >=3 failed runs, >=25% of that size's completed runs, from >=3 sources (a PR, else a run), on >=3 machines, make the key's
+    check due at once (the trigger); >=5 failed runs, >=80%, from >=3 sources, on >=3 machines, roll it back in that run (the emergency path)."""
+
+    WF = "Authentic-Intelligence/megpt-mono/.github/workflows/lint-test-backend.yml@"
+
+    def setUp(self):
+        super().setUp()
+        self.n = 0
+        self.route('["test-go","unit-tests@50"]')
+
+    def line(self, conclusion, ref, run, ago=60, name=None, workflow=None, ev="job.record", size="superci-4cpu", inst=None):
+        self.n += 1
+        t = time.time() - ago
+        e = {"time": D.iso(t).replace("Z", ".000000001Z"), "level": "INFO", "msg": "tl", "v": 1, "ev": ev, "t": D.iso(t), "t_ms": int(t * 1000), "set": size,
+             "run": run, "job": f"job-{self.n}", "name": name or f"unit-tests ({self.n % 8 + 1}/8)", "repo": "Authentic-Intelligence/megpt-mono",
+             "workflow_ref": (workflow or self.WF) + ref, "event_name": "pull_request", "inst": inst or f"i-{self.n:04x}",  # a machine runs one job
+             "result": {"success": "Succeeded", "failure": "Failed"}.get(conclusion, "Canceled"), "conclusion": conclusion, "partial": False}
+        return json.dumps(e, separators=(",", ":"))  # as the listener writes it
+
+    def run_of(self, ref, run, failed=1, ok=0, **kw):
+        """The legs of one run: `failed` failed, `ok` succeeded."""
+        return [self.line("failure", ref, run, **kw) for _ in range(failed)] + [self.line("success", ref, run, **kw) for _ in range(ok)]
+
+    def log(self, *lines, mode="w"):
+        with open(self.env["CANARY_LISTENER_LOG"], mode) as fh:
+            fh.write("".join(line + "\n" for line in lines))
+
+    def pr(self, n):
+        return f"refs/pull/{n}/merge"
+
+    def jobs(self):
+        try:
+            with open(self.env["JOBS"]) as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    def triggered(self):
+        return (self.state()["keys"]["unit-tests"].get("failfast") or {})
+
+    def trigger_notes(self):
+        return [e for e in self.state()["recent"] if e["outcome"] == "failfast-trigger"]
+
+    def broken(self):
+        """5 of 6 runs failed, from 3 PRs: each failed run has one failed leg of 4, so only 5 of 24 legs failed (a rule of legs would see 21%)."""
+        return [x for i in range(5) for x in self.run_of(self.pr(100 + i % 3), 5000 + i, 1, 3)] + self.run_of(self.pr(200), 6000, 0, 4)
+
+    def test_five_of_six_runs_failing_from_three_sources_roll_the_key_back_by_the_ticks_own_writer(self):
+        self.canaryd("observe")  # the keys are routed, the log is empty (and an old promotion of the key is due)
+        s = self.state()
+        s["promote"] = {"unit-tests": {"entry": "unit-tests@50", "at": "2026-11-28T04:00:00Z", "verdict": "KEEP [ramp: ready]"}}
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.assertEqual(self.jobs(), '["test-go","unit-tests@50"]')
+        self.log(*self.broken())
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.jobs(), '["test-go"]', "only that key leaves SUPERCI_JOBS, as the tick's rollback takes it")
+        self.assertEqual(len(self.writes()), 1)
+        self.assertIn("variable set SUPERCI_JOBS", self.writes()[0])
+        self.assertEqual(self.gate_calls(), [], "no gate ran: the rule reads the listener's log and nothing else")
+        s = self.state()
+        k = s["keys"]["unit-tests"]
+        self.assertEqual((k["listed"], k["last"]["outcome"], len(k["rollbacks"])), (False, "rollback", 1))
+        line = k["rollbacks"][0]["line"]
+        self.assertIn("failfast: 5 of 6 completed superci runs on superci-4cpu failed (83%)", line)
+        self.assertIn("3 sources (PR #100, PR #101, PR #102) on 5 machines", line)
+        self.assertEqual((k["rollbacks"][0]["before"], k["rollbacks"][0]["after"]), ('["test-go","unit-tests@50"]', '["test-go"]'))
+        self.assertTrue(s["keys"]["test-go"]["listed"], "another key is left alone")
+        self.assertEqual([(d["Value"], d["Dimensions"]) for d in self.metrics("CanaryRollback")], [(1, [{"Name": "Job", "Value": "unit-tests"}])])
+        self.assertNotIn("unit-tests", s.get("promote") or {}, "a promotion the key earned is dropped with its routing")
+        outcomes = [(e.get("key"), e["outcome"]) for e in s["recent"]]
+        self.assertIn(("unit-tests", "failfast"), outcomes)
+        self.assertIn(("unit-tests", "rollback"), outcomes)
+        self.assertIn(("unit-tests", "promote-cancelled"), outcomes)
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertEqual(len(self.writes()), 1, "a second run finds it gone and writes nothing")
+
+    def test_three_failed_runs_of_one_pr_trigger_nothing_and_three_sources_trigger_the_check_not_a_rollback(self):
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(300), 7000 + i, 1, 1)], *[x for i in range(4) for x in self.run_of(self.pr(310 + i), 7200 + i, 0, 1)])
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes(), self.triggered(), self.trigger_notes()), ('["test-go","unit-tests@50"]', [], {}, []),
+                         "3 failed runs of one PR, however often pushed: its own breakage, not superci's")
+        self.log(*self.run_of(self.pr(301), 7100), *self.run_of(self.pr(302), 7101), mode="a")
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []), "5 of 9 runs is a trigger, not a rollback")
+        ff = self.triggered()
+        self.assertEqual((ff.get("set"), ff.get("failed"), ff.get("runs"), ff.get("sources"), ff.get("checked")),
+                         ("superci-4cpu", 5, 9, ["PR #300", "PR #301", "PR #302"], None))
+        notes = self.trigger_notes()
+        self.assertEqual(len(notes), 1)
+        self.assertIn("failfast-trigger: 5 of 9 completed superci runs on superci-4cpu failed (56%)", notes[0]["text"])
+        self.assertEqual(self.gate_calls(), [], "observe runs no gate: the tick does")
+
+    def test_a_size_that_breaks_alone_triggers_though_the_other_size_is_clean(self):
+        main = "refs/heads/main"
+        self.log(*[x for i in range(3) for x in self.run_of(main, 9600 + i, 1, 3, size="superci-4cpu")],  # every 4cpu run (of main) fails
+                 *[x for i in range(10) for x in self.run_of(self.pr(620 + i), 9700 + i, 0, 2, size="superci-8cpu")])  # 8cpu clean: 3 of 13 runs overall
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ff = self.triggered()
+        self.assertEqual((ff.get("set"), ff.get("failed"), ff.get("runs"), ff.get("machines")), ("superci-4cpu", 3, 3, 3), "3 of 3 runs on 4cpu, judged apart from 8cpu")
+        self.assertEqual(ff.get("sources"), ["main run 9600", "main run 9601", "main run 9602"])
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []), "3 runs are under the rollback's 5")
+
+    def test_a_broken_main_across_many_prs_triggers_and_is_left_to_the_gate_under_80_percent(self):
+        self.log(*[x for i in range(8) for x in self.run_of(self.pr(700 + i), 9800 + i, 1, 1)], *[x for i in range(4) for x in self.run_of(self.pr(720 + i), 9900 + i, 0, 2)])
+        f = os.path.join(self.tmp, "jobs.json")
+        self.write(f, '["test-go","unit-tests@50"]')
+        p = self.canaryd("observe", "--dry-run", "--jobs-file", f)
+        self.assertIn("would make the check of unit-tests (unit-tests@50) due at once: failfast-trigger: 8 of 12", p.stdout)
+        self.assertIn("0 would be rolled back, 1 checked at once, nothing written", p.stdout)
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []), "8 of 12 runs (67%): the gate tells a broken main from superci's")
+        self.assertEqual((self.triggered().get("failed"), self.triggered().get("runs"), len(self.triggered().get("sources"))), (8, 12, 8))
+        self.log(*[x for i in range(8) for x in self.run_of(self.pr(730 + i), 9950 + i, 1, 0)], mode="a")
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "16 of 20 runs (80%) is the emergency path")
+
+    def test_a_trigger_makes_the_key_due_first_on_the_next_tick_and_once_until_a_run_fails_after_its_check(self):
+        self.canaryd("observe")
+        self.canaryd("tick")  # both keys checked now (KEEP): neither is due for EVERY
+        calls = len(self.gate_calls())
+        self.assertEqual(sorted(self.gate_calls()), ["test-go", "unit-tests"])
+        s = self.state()
+        s["keys"]["test-go"]["last"]["at"] = "2026-11-28T04:00:00Z"  # test-go is due by its schedule, and has waited longest
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(1000 + i), 13000 + i, 1, 1)], *self.run_of(self.pr(1100), 13100, 0, 2))
+        self.canaryd("observe")
+        self.canaryd("observe")
+        self.assertEqual(len(self.trigger_notes()), 1, "a key triggered is not triggered again before its check")
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls()[calls:], ["unit-tests", "test-go"], "the triggered key's gate runs before any other key's")
+        self.assertIsNotNone(self.triggered()["checked"])
+        self.assertEqual(self.state()["keys"]["unit-tests"]["last"]["outcome"], "keep")
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.assertEqual((len(self.trigger_notes()), self.gate_calls()[calls + 2:]), (1, []), "the same failures, seen by that check, trigger nothing more")
+        s = self.state()
+        s["keys"]["unit-tests"]["failfast"]["checked"] = D.iso(time.time() - 10)  # the check began 10 s ago, after the failures (60 s ago)
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*self.run_of(self.pr(1003), 13003, ago=0), mode="a")  # a run that failed after the check began
+        self.canaryd("observe")
+        self.assertEqual(len(self.trigger_notes()), 2, "a run failed since the check triggers it again")
+        self.canaryd("tick")
+        self.assertEqual(self.gate_calls()[calls + 2:], ["unit-tests"])
+
+    def trigger_unit_tests(self):
+        """unit-tests checked once, then three failed runs of three PRs trigger it (its check is due first); test-go waited longer, by its schedule."""
+        self.canaryd("observe")
+        self.canaryd("tick")
+        s = self.state()
+        s["keys"]["test-go"]["last"]["at"] = "2026-11-28T04:00:00Z"
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(1000 + i), 13000 + i, 1, 1)], *self.run_of(self.pr(1100), 13100, 0, 2))
+        self.canaryd("observe")
+        self.assertIsNone(self.triggered()["checked"])
+        self.assertEqual(D.due(self.state(), time.time())[:2], ["unit-tests", "test-go"])
+
+    def checked_with_no_result(self, **env):
+        """The tick checks the triggered key and its check ends with no result (`env` makes it so); the trigger is unspent and the key still due first, and
+        the next check that ends in a verdict spends it."""
+        self.trigger_unit_tests()
+        self.canaryd("tick", **env)
+        k = self.state()["keys"]["unit-tests"]
+        self.assertEqual((k["last"]["outcome"], k["inflight"], k["failfast"]["checked"]), ("nocheck", None, None), "the trigger is not spent")
+        self.assertEqual(D.due(self.state(), time.time())[0], "unit-tests", "still due first")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        k = self.state()["keys"]["unit-tests"]
+        self.assertEqual(k["last"]["outcome"], "keep")
+        self.assertIsNotNone(k["failfast"]["checked"], "a verdict spends the trigger")
+        self.assertNotIn("unit-tests", D.due(self.state(), time.time()))
+
+    def test_a_check_that_ends_with_no_result_line_leaves_the_trigger_unspent_and_a_keep_spends_it(self):
+        self.checked_with_no_result(SUPERCI_APP_TOKEN_CMD=TG.TOKEN_DOWN)  # canary.sh refuses and writes no result line
+
+    def test_a_check_that_ends_with_a_nocheck_line_leaves_the_trigger_unspent_and_a_keep_spends_it(self):
+        self.gate("raise SystemExit(2)\n")  # the gate refuses: canary.sh writes a nocheck line
+        self.checked_with_no_result()
+
+    def test_a_trigger_keeps_its_checks_start_to_the_millisecond_as_a_runs_end_is(self):
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(1000 + i), 13000 + i, 1, 1)], *[x for i in range(5) for x in self.run_of(self.pr(1100 + i), 13100 + i, 0, 2)])
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.assertRegex(self.triggered()["checked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def test_a_run_that_ended_before_the_check_began_in_the_same_second_does_not_trigger_again_and_an_older_state_is_read(self):
+        self.canaryd("observe")
+        self.canaryd("tick")
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(1000 + i), 13000 + i, 1, 1)], *[x for i in range(5) for x in self.run_of(self.pr(1100 + i), 13100 + i, 0, 2)])
+        self.canaryd("observe")
+        self.canaryd("tick")
+        t0 = int(time.time()) - 10  # the check began at t0 + .91, and a failed run ended at t0 + .51, 0.4 s before it, in the same second
+        s = self.state()
+        s["keys"]["unit-tests"]["failfast"]["checked"] = getattr(D, "iso_ms", D.iso)(t0 + 0.91)  # as the tick keeps it
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*self.run_of(self.pr(1003), 13003, ago=time.time() - (t0 + 0.51)), mode="a")
+        self.canaryd("observe")
+        self.assertEqual(len(self.trigger_notes()), 1, "a run that ended before the check began is not one that failed after it")
+        s = self.state()
+        s["keys"]["unit-tests"]["failfast"]["checked"] = D.iso(t0 + 0.91)  # a state from before the millisecond: its second is read as it was
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*self.run_of(self.pr(1004), 13004, ago=0), mode="a")
+        self.canaryd("observe")
+        self.assertEqual(len(self.trigger_notes()), 2, "and a run that failed after it triggers again")
+
+    def test_the_trigger_holds_at_a_quarter_of_the_runs_and_not_under(self):
+        def runs(failed, ok):
+            return [x for i in range(failed) for x in self.run_of(self.pr(1400 + i), 16000 + i, 1, 1)] + \
+                   [x for i in range(ok) for x in self.run_of(self.pr(1500 + i), 16100 + i, 0, 2)]
+        self.log(*runs(3, 10))
+        self.canaryd("observe")
+        self.assertEqual((self.triggered(), self.trigger_notes()), ({}, []), "3 of 13 runs is under 25%")
+        self.log(*runs(3, 9))
+        self.canaryd("observe")
+        self.assertEqual((self.triggered().get("failed"), self.triggered().get("runs")), (3, 12), "3 of 12 runs is 25%")
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []))
+
+    def test_a_hold_of_promotions_does_not_stop_a_fast_rollback_and_the_spend_cap_does(self):
+        self.canaryd("observe")
+        self.write(os.path.join(self.env["CANARY_STATE"], "hold-promotions"), "unit-tests broke 3 of 3 main runs\n")
+        s = self.state()
+        s["cap_inflight"] = {"at": D.iso(D.now()), "reason": "the listener's /state: spend.capped", "keys": ["unit-tests"], "before": '["unit-tests@50"]'}
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))  # the cap's rollback is marked and not yet written
+        call = ("import sys; sys.path.insert(0, sys.argv[1]); import canaryd as D; "
+                "print(D._fast_rollback('unit-tests', {'entry': 'unit-tests@50', 'fire': 'superci-4cpu', 'text': 't', 'sets': {'superci-4cpu': {'sources': {}}}}))")
+        p = subprocess.run([sys.executable, "-B", "-c", call, os.path.join(self.root, "gate")], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual((p.stdout.strip(), p.returncode, self.writes()), ("False", 0, []), p.stderr)
+        self.assertEqual(self.jobs(), '["test-go","unit-tests@50"]', "the spend cap's hold stops the rule's own write")
+        s["cap_inflight"] = None
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.log(*self.broken())
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.jobs(), '["test-go"]', "with the hold of promotions alone, the key is rolled back")
+        self.assertEqual(self.state()["keys"]["unit-tests"]["last"]["outcome"], "rollback")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_failed_runs_on_fewer_than_three_machines_trigger_nothing(self):
+        self.log(*[x for i in range(6) for x in self.run_of(self.pr(1200 + i), 14000 + i, 1, 0, inst=f"i-bad{i % 2}")])  # two machines that each ran 3 jobs
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.triggered(), self.trigger_notes()), ('["test-go","unit-tests@50"]', {}, []), "6 of 6 runs, but on 2 machines")
+        self.log(*self.run_of(self.pr(1210), 14010, inst="i-bad2"), mode="a")
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "a third machine")
+
+    def test_four_failed_runs_trigger_and_the_fifth_rolls_back(self):
+        self.log(*[x for i in range(4) for x in self.run_of(self.pr(400 + i), 8000 + i)])
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes(), self.triggered().get("failed")), ('["test-go","unit-tests@50"]', [], 4))
+        self.log(*self.run_of(self.pr(404), 8004), mode="a")
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]')
+
+    def test_under_80_percent_of_the_runs_failing_rolls_nothing_back(self):
+        self.log(*[x for i in range(5) for x in self.run_of(self.pr(500 + i), 9000 + i)] + [x for i in range(2) for x in self.run_of(self.pr(600 + i), 9100 + i, 0, 1)])
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []), "5 of 7")
+        self.log(*[x for i in range(3) for x in self.run_of(self.pr(505 + i), 9005 + i)], mode="a")
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "8 of 10 is 80%")
+
+    def test_a_break_on_main_is_a_source_for_each_run_and_one_run_is_one_failed_run(self):
+        self.log(*[self.line("failure", "refs/heads/main", 9500, name=f"unit-tests ({i}/8)") for i in range(1, 7)])  # six shards of ONE run of main
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes(), self.triggered()), ('["test-go","unit-tests@50"]', [], {}), "one run, however many legs")
+        self.log(*[self.line("failure", "refs/heads/main", 9501 + i) for i in range(4)], mode="a")
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "5 failed runs of refs/heads/main")
+        self.assertIn("main run 9500", self.state()["keys"]["unit-tests"]["rollbacks"][0]["line"])
+
+    def test_a_merge_queues_branch_is_the_pr_it_names_and_a_pr_is_one_source_by_any_ref(self):
+        q = "refs/heads/gh-readonly-queue/main/pr-710-0123456789abcdef0123456789abcdef01234567"
+        self.log(*[self.line("failure", q, 12000 + i) for i in range(3)] + [self.line("failure", "refs/heads/trunk-merge/pr-711/4f1e", 12100 + i) for i in range(2)])
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.triggered()), ('["test-go","unit-tests@50"]', {}), "5 failed runs: PR 710 three times, PR 711 twice")
+        self.log(self.line("failure", self.pr(710), 12200), mode="a")  # the same PR's own ref
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go","unit-tests@50"]', "still two sources")
+        self.log(self.line("failure", "refs/heads/trunk-merge/pr-712-713/ab12", 12300), mode="a")  # a branch that names two PRs is one source
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "three sources")
+        self.assertIn("3 sources (PR #710, PR #711, PR #712+713)", self.state()["keys"]["unit-tests"]["rollbacks"][0]["line"])
+
+    def test_cancelled_and_skipped_legs_are_left_out_and_so_are_other_keys_and_old_records(self):
+        self.log(*[self.line("failure", self.pr(800 + i), 10000 + i) for i in range(5)]
+                 + [self.line("cancelled", self.pr(850), 10100 + i) for i in range(5)] + [self.line("skipped", self.pr(851), 10200)]
+                 + [self.line("success", self.pr(852), 10300, workflow=self.WF.replace("lint-test-backend", "other"))]  # another workflow's job of the same name
+                 + [self.line("success", self.pr(853), 10400, name="not-a-key")])
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]', "5 failures of the 5 completed runs of the key")
+        self.log(*[self.line("failure", self.pr(900 + i), 11000 + i, ago=20 * 60) for i in range(8)])  # the failures are 20 minutes old
+        self.route('["test-go","unit-tests@50"]', "2026-11-28T03:45:12Z")  # routed again
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go","unit-tests@50"]', "outside the last 15 minutes")
+
+    def test_failures_before_the_keys_routing_are_not_its_failures(self):
+        self.log(*[self.line("failure", self.pr(900 + i), 11000 + i, ago=600) for i in range(8)])
+        self.route('["test-go","unit-tests@50"]', D.iso(time.time() - 120))  # listed two minutes ago: the failures are older than the write that routed it
+        self.canaryd("observe")
+        self.assertEqual((self.jobs(), self.writes(), self.triggered()), ('["test-go","unit-tests@50"]', [], {}))
+
+    def test_the_whole_window_is_found_in_a_log_far_larger_than_one_read(self):
+        old = [self.line("success", self.pr(1), 1, ago=3 * 3600, name=f"unit-tests ({i % 8 + 1}/8)") for i in range(9000)]  # about 3 MiB an hour old
+        noise = [self.line("x", self.pr(1), 1, ev="hibernate") for _ in range(6000)]  # lines of other events, in the window
+        legs = self.broken()
+        self.log(*old, *legs[:12], *noise, *legs[12:])
+        self.assertGreater(os.path.getsize(self.env["CANARY_LISTENER_LOG"]), 2 * 2**20)
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go"]')
+        self.assertIn("5 of 6", self.state()["keys"]["unit-tests"]["rollbacks"][0]["line"])
+        self.assertIs(self.state()["failfast_check"]["reached"], True)
+
+    def test_a_read_the_size_cap_stops_short_of_the_window_is_kept_as_not_reached(self):
+        self.log(*[self.line("x", self.pr(1), 1, ev="hibernate", ago=600) for _ in range(9000)], *self.broken())  # 3 MiB of the window, a cap of 1 MiB
+        p = self.canaryd("observe", CANARY_FAILFAST_MAX_MB="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIs(self.state()["failfast_check"].get("reached"), False, "the read stopped at the cap, inside the window")
+        self.log(*self.broken())
+        self.canaryd("observe", CANARY_FAILFAST_MAX_MB="1")
+        self.assertIs(self.state()["failfast_check"].get("reached"), True, "the whole log read")
+
+    def test_the_fast_rollbacks_of_a_run_end_inside_the_units_time_limit(self):
+        with open(os.path.join(HERE, "..", "..", "deploy", "superci-canary-observe.service")) as fh:
+            limit = re.search(r"^TimeoutStartSec=(\d+)min$", fh.read(), re.M)
+        self.assertIsNotNone(limit)
+        self.assertLessEqual(D.FAST_BUDGET, 150)
+        self.assertLess(D.FAST_BUDGET + D.FAST_WRITE_TIMEOUT, int(limit.group(1)) * 60 - 20, "the last rollback a run starts ends before systemd stops the run")
+
+    def test_a_fast_rollback_that_raises_is_said_and_noted_and_observe_ends_well(self):
+        self.canaryd("observe")
+        self.write(os.path.join(self.env["CANARY_STATE"], "out"), "a file where the rollback's directory goes\n")
+        self.log(*[self.line("failure", self.pr(1300 + i % 3), 15000 + i) for i in range(5)], self.line("success", self.pr(1310), 15100))
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("the fast rollback of unit-tests failed: FileExistsError", p.stderr)
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []))
+        k = self.state()["keys"]["unit-tests"]
+        self.assertEqual((k["listed"], k["inflight"]), (True, None))
+        self.assertIn(("unit-tests", "failfast-error"), [(e.get("key"), e["outcome"]) for e in self.state()["recent"]])
+
+    def test_a_listed_key_keys_json_does_not_resolve_is_skipped_and_counted(self):
+        self.route('["test-go","unit-tests@50","no-such-key"]')
+        self.log(*self.broken())
+        self.canaryd("observe")
+        self.assertEqual(self.jobs(), '["test-go","no-such-key"]')
+        c = self.state().get("failfast_check") or {}
+        self.assertEqual((c.get("error"), c.get("judged"), c.get("skipped")), (None, 2, ["no-such-key"]))
+
+    def dry_files(self):
+        return {f: os.stat(os.path.join(self.env["CANARY_STATE"], f)).st_mtime_ns for f in os.listdir(self.env["CANARY_STATE"])} if os.path.exists(self.env["CANARY_STATE"]) else None
+
+    def test_the_dry_mode_prints_the_rollback_and_writes_nothing(self):
+        self.log(*self.broken())
+        f = os.path.join(self.tmp, "jobs.json")
+        self.write(f, '["test-go","unit-tests@50"]')
+        p = self.canaryd("observe", "--dry-run", "--jobs-file", f)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("would roll back unit-tests (unit-tests@50): failfast: 5 of 6", p.stdout)
+        self.assertNotIn("would roll back test-go", p.stdout)
+        self.assertIn("judged 2 routed keys", p.stdout)
+        self.assertIn("nothing written", p.stdout)
+        self.assertFalse(os.path.exists(self.env["CANARY_STATE"]), "no state, no lock, no copy in S3")
+        self.assertFalse(os.path.exists(self.env["AWSLOG"]), "no aws call: no S3 copy, no metric")
+        self.assertEqual((self.writes(), self.metrics(), self.gate_calls(), os.path.getsize(self.env["GHLOG"])), ([], [], [], 0), "no gh call at all")
+        self.assertEqual(self.jobs(), '["test-go","unit-tests@50"]')
+        self.canaryd("observe")  # a real run, on the same log, rolls it back: the dry run left the state to it
+        self.assertEqual(self.jobs(), '["test-go"]')
+        before = self.dry_files()
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            body = fh.read()
+        self.route('["test-go","unit-tests@50"]')
+        p = self.canaryd("observe", "--dry-run", "--listener-log", self.env["CANARY_LISTENER_LOG"])
+        self.assertIn("would roll back unit-tests", p.stdout, "the dry run reads SUPERCI_JOBS itself when it has no file")
+        self.assertEqual(self.dry_files(), before)
+        with open(os.path.join(self.env["CANARY_STATE"], "state.json")) as fh:
+            self.assertEqual(fh.read(), body)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_an_unreadable_or_rotated_log_rolls_nothing_back_says_so_and_observe_does_the_rest(self):
+        log = self.env["CANARY_LISTENER_LOG"]
+        self.log(*self.broken())
+        os.rename(log, log + ".1")  # rotated away: no file
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.jobs(), self.writes()), ('["test-go","unit-tests@50"]', []))
+        s = self.state()
+        self.assertTrue(s["keys"]["unit-tests"]["listed"], "the sync of SUPERCI_JOBS was done")
+        self.assertIn("FileNotFoundError", (s.get("failfast_check") or {}).get("error") or "")
+        self.assertIn(("failfast-unreadable", None), [(e["outcome"], e.get("key")) for e in s["recent"]])
+        self.assertIn("log unread", p.stderr)
+        self.assertEqual(len(self.metrics("CanaryFailfastUnreadable")), 0, "the metric is sent with the outbox")
+        self.canaryd("tick")
+        self.assertEqual(len(self.metrics("CanaryFailfastUnreadable")), 1, "counted once the outbox is flushed (no second note for the same error)")
+        os.mkdir(log)  # a path that cannot be read as a file
+        self.route('["test-go","unit-tests@50","verify-tools"]')
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        s = self.state()
+        self.assertTrue(s["keys"]["verify-tools"]["listed"], "a key routed meanwhile is synced")
+        self.assertIn("IsADirectoryError", (s.get("failfast_check") or {}).get("error") or "")
+        self.assertEqual(self.writes(), [])
+        os.rmdir(log)
+        self.log(self.line("failure", self.pr(1), 1))
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertEqual(self.state()["failfast_check"]["error"], None, "readable again")
+        self.assertEqual(self.writes(), [])
+
+    def test_the_log_shrinking_under_the_read_is_an_error_not_a_verdict(self):
+        log = self.env["CANARY_LISTENER_LOG"]
+        self.log(*self.broken())
+
+        class Shrinking:  # a copytruncate between the seek to the end and the read
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self.fh.__exit__(*a)
+
+            def seek(self, *a):
+                return self.fh.seek(*a)
+
+            def read(self, n):
+                self.fh.read(n)
+                return b""
+
+        with mock.patch.object(D, "open", lambda f, mode="r", *a, **k: Shrinking(open(f, mode)), create=True):
+            with self.assertRaises(OSError):
+                D.tail_records(log, time.time() - 900)
+        self.assertEqual(len(D.tail_records(log, time.time() - 900)[0]), 24)
+
+    def test_the_spend_cap_still_rolls_every_key_back_when_the_log_is_unreadable(self):
+        os.remove(self.env["CANARY_LISTENER_LOG"])
+        self.listener(capped=True)
+        self.assertEqual(self.canaryd("observe").returncode, 0)
+        self.assertIsNone(self.jobs(), "SUPERCI_JOBS deleted by the cap's rollback")
+        self.assertEqual([k for k, v in self.state()["keys"].items() if not v["listed"]], ["test-go", "unit-tests"])
+        self.assertEqual(len(self.metrics("CanaryRollback")), 2)
 
 
 # ready.py as canaryd runs it: logs its argv, writes its --json with a cost line, prints a verdict and exits with READY_EXIT (0 READY, 1 NOT READY,

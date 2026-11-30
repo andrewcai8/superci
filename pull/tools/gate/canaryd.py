@@ -10,9 +10,13 @@ On the listener two timers run this instead (deploy/superci-canary*.timer, insta
                            reads the listener's /state (CANARY_LISTENER_STATE, http://localhost:8080/state): with spend.capped, or any dispatch
                            set stopped, EVERY listed key goes back to Blacksmith in that run, whatever its check's schedule (below).
                            `observe --dry-run [--listener-state FILE|URL] [--jobs-file FILE]` prints that rollback and writes nothing.
+                           Last, the fast rule (below): a routed key whose superci runs of one runner size fail in the last 15 minutes of the listener's
+                           own log has its check made due at once (the next tick checks it first), and one whose runs nearly all fail goes back to
+                           Blacksmith in that run, without waiting for its check; `--listener-log FILE` stands in for the log.
   canaryd.py tick          a minute after the last tick ended: runs `ONCE=1 canary.sh SINCE UNTIL ENTRY` for each listed key that is due,
                            one key at a time, and keeps what canary.sh's RESULT line says. A key is due at once when it has had no tick
-                           (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep).
+                           (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep); a key the
+                           fast rule triggered is due at once and checked before any other.
                            canary.sh keeps every other rule: the 1,500-read floor, a rollback that takes out only that key, a split run
                            with legs on both fleets reported and not rolled back, the App's tokens.
   canaryd.py ready         hourly (superci-canary-ready.timer): ready.py, the readiness check of a re-route, for CANARY_READY_KEYS (comma-separated
@@ -47,6 +51,7 @@ Metrics (namespace superci-pull, us-east-1), from an outbox in the state, so eac
   CanaryRollbackFailed  1 for each rollback GitHub would not take (dimension Job)
   CanaryNoCheckTicks    each tick, each listed key's ticks running with no check (dimension Job); 3 is canary.sh's old notice
   CanaryCapStateUnreadable  1 for each observe that could not read the listener's /state (nothing is rolled back then)
+  CanaryFailfastUnreadable  1 for each observe that could not read the listener's log for the fast rule (nothing is rolled back by it then)
   CanaryPromote         1 for each key a KEEP moved from its split to the whole job (dimension Job)
   ReadyVerdict          each `ready` run that reached a verdict: 1 READY, 0 NOT READY (a run that could not start sends none, and says why in the state)
 
@@ -128,8 +133,14 @@ def iso(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def iso_ms(t):
+    """iso(t) with milliseconds, as a listener record's end time has them."""
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def epoch(text):
-    return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    """The time of an iso() or iso_ms() text (a state file written before iso_ms has the first)."""
+    return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ" if "." in text else "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -543,7 +554,318 @@ def capped_rollback(source=None, dry_run=False, jobs=None):
     return None
 
 
-def observe(dry_run=False, listener=None, jobs_file=None):
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The fast rule. A key's check (tick) comes round every 2.5 hours at 49 keys, so a key that breaks on superci (an image or a tool
+# regression) would fail PRs that long. Observe, every minute, reads the last 15 minutes of the listener's own job.record lines (no GitHub
+# read) and judges each routed key per runner size (the record's `set`: superci-4cpu, superci-8cpu) and per run, not per leg: one broken PR
+# fails many legs of one run together, and a size can break alone (its legs may run on main only). A run is failed when any of its legs in
+# the window failed; a completed run had a leg end success or failure (a cancelled leg is left out; a path-filtered leg that ends success in
+# seconds is a success run like any other). For a size of a key, over the window:
+#   - the trigger: at least TRIGGER_RUNS failed runs, at least TRIGGER_RATE of that size's completed runs, from at least FAST_SOURCES sources,
+#     their failed legs on at least FAST_MACHINES machines (the record's `inst`: one bad machine that runs several jobs is not a break).
+#     It judges nothing: it makes the key's check due at once (state keys.K.failfast, read by due()), so the next tick runs gate.py on it
+#     before any other key, and gate.py, which compares superci with Blacksmith on the same commits and excuses a failure both fleets share
+#     (a broken main), decides. A key triggered is not triggered again until that check has begun, and then only by a run failed since.
+#   - the direct rollback, for an outright break only: at least FAST_FAILS failed runs, at least FAST_RATE of that size's runs, from at least
+#     FAST_SOURCES sources, on at least FAST_MACHINES machines. The rollback is the tick's own (canary.sh rollback -> remove, keep()), so the SUPERCI_JOBS write and its
+#     read-again, the state, the metric and the notice are the same.
+# A source is a failed run's PR (a refs/pull/<N>/... ref, or the PR a merge queue's branch names: gh-readonly-queue/<base>/pr-<N>-<sha>,
+# trunk-merge/pr-<N>/..., one source for the PRs one branch names), else its run: job.record carries no head SHA, only the run id, so a
+# break on main across 4 runs is 4 sources and a PR pushed 3 times is one. A record is a leg of a key as gate.py reads it: its workflow (the
+# file of workflow_ref) and its name match one of keymap.py's `legs`; a record that cannot be told from the key's other legs without
+# GitHub's run listing (a bare name in a called file) is not counted.
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+LISTENER_LOG = "/var/log/superci-pull/listener.jsonl"  # the listener's own log (logrotate daily, copytruncate, world-readable)
+FAST_WINDOW = 15 * 60
+TRIGGER_RUNS, TRIGGER_RATE = 3, 0.25
+FAST_FAILS, FAST_RATE, FAST_SOURCES, FAST_MACHINES = 5, 0.8, 3, 3
+FAST_CHUNK = 1 << 20
+FAST_MAX_BYTES = int(os.environ.get("CANARY_FAILFAST_MAX_MB", "64")) * 2**20  # read from the end no further than this: observe stays within its minute
+FAST_WRITE_TIMEOUT = 120  # canary.sh rollback: token asks of 30 s, then the write
+FAST_BUDGET = 150  # an observe run starts no rollback past this many seconds from its start, so its last one (FAST_WRITE_TIMEOUT) ends inside the unit's 5 min
+TRIGGER_RULE = (f">={TRIGGER_RUNS} failed runs of one runner size, >={TRIGGER_RATE:.0%} of its completed runs, from >={FAST_SOURCES} sources, "
+                f"on >={FAST_MACHINES} machines, in {FAST_WINDOW // 60} min")
+FAST_RULE = (f">={FAST_FAILS} failed runs of one runner size, >={FAST_RATE:.0%} of its completed runs, from >={FAST_SOURCES} sources, "
+             f"on >={FAST_MACHINES} machines, in {FAST_WINDOW // 60} min")
+_QUEUE = re.compile(r"(?:gh-readonly-queue/[^/]+/|trunk-(?:merge|temp)/)pr-(\d+(?:-\d+)*)(?=[-/]|$)")
+
+
+def listener_log(override=None):
+    return override or os.environ.get("CANARY_LISTENER_LOG") or LISTENER_LOG
+
+
+def line_time(line):
+    """When a log line was written (epoch seconds), or None when it is no JSON line with a time."""
+    try:
+        e = json.loads(line)
+        return e["t_ms"] / 1000 if isinstance(e.get("t_ms"), (int, float)) else epoch(e["time"][:19] + "Z")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def tail_records(file, cutoff):
+    """({job: the job.record}, how far it read) of the listener's log at or after cutoff (epoch seconds): the file is read backward from its end, a
+    chunk at a time, until a whole line older than cutoff is in hand (or the file's start, or FAST_MAX_BYTES), so the cost is the window's, not
+    the file's. A job GitHub redelivered has one record. OSError when the file cannot be read, or shrank under the read (rotated by copytruncate)."""
+    with open(file, "rb") as fh:
+        pos = fh.seek(0, os.SEEK_END)
+        buf, old = b"", False
+        while pos > 0 and len(buf) < FAST_MAX_BYTES and not old:
+            start = max(0, pos - FAST_CHUNK)
+            fh.seek(start)
+            chunk = fh.read(pos - start)
+            if len(chunk) != pos - start:
+                raise OSError(f"{file} shrank while it was read (rotated)")
+            buf, pos = chunk + buf, start
+            a = buf.find(b"\n")
+            b = buf.find(b"\n", a + 1) if a >= 0 else -1
+            if pos > 0 and b > 0:
+                t = line_time(buf[a + 1:b])
+                old = t is not None and t < cutoff
+        if pos > 0:  # the first line of what was read is a fragment of one
+            buf = buf[buf.find(b"\n") + 1:]
+    out = {}
+    for line in buf.split(b"\n"):
+        if b"job.record" not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("job") and isinstance(e.get("t_ms"), (int, float)) and e["t_ms"] / 1000 >= cutoff:
+            out.setdefault(e["job"], e)
+    return out, {"bytes": len(buf), "start": pos == 0, "reached": old or pos == 0}
+
+
+def fast_source(e):
+    """(id, label) of what a failed leg stands for: its PR, else its run."""
+    ref = (e.get("workflow_ref") or "").partition("@")[2]
+    m = re.fullmatch(r"refs/pull/(\d+)(?:/.*)?", ref)
+    if m is None:
+        m = _QUEUE.search(ref.removeprefix("refs/heads/"))
+    if m is not None:
+        prs = m.group(1).replace("-", "+")
+        return f"pr {prs}", f"PR #{prs}"
+    return f"run {e.get('run')}", f"{ref.removeprefix('refs/heads/') or '?'} run {e.get('run')}"
+
+
+def fast_judge(records, routed, now_s):
+    """{key: {"sets": {set: {"runs", "failed", "sources": {id: label}, "machines", "newest", "trigger", "fire"}}, "trigger": set or None, "fire": set or None}}
+    for each routed key ({key: {"target", "since": epoch}}) over the records in the window: per runner size, the runs that completed a leg of the key, the
+    runs with a failed leg, their sources, the machines of their failed legs and the end of the newest one, and the first size (by name) the trigger and
+    the direct rollback hold for."""
+    by_workflow = {}
+    for key, r in routed.items():
+        for wf, pattern in keymap.legs(r["target"]):
+            by_workflow.setdefault(wf, []).append((key, pattern))
+    runs = {key: {} for key in routed}  # key -> {(set, run): {"failed", "source", "newest"}}
+    cutoff = now_s - FAST_WINDOW
+    for e in records.values():
+        if e.get("conclusion") not in ("success", "failure"):
+            continue
+        t = e["t_ms"] / 1000
+        wf, name = os.path.basename((e.get("workflow_ref") or "").partition("@")[0]), e.get("name") or ""
+        for key, pattern in by_workflow.get(wf, ()):
+            if not max(cutoff, routed[key]["since"]) <= t <= now_s or not keymap.name_matches(name, pattern):
+                continue
+            r = runs[key].setdefault((e.get("set") or "?", e.get("run")), {"failed": False, "source": None, "machines": set(), "newest": 0})
+            if e["conclusion"] == "failure":
+                r["failed"], r["source"], r["newest"] = True, fast_source(e), max(r["newest"], t)
+                r["machines"].update([e["inst"]] if e.get("inst") else [])
+    stats = {}
+    for key, rs in runs.items():
+        sets = {}
+        for (size, _), r in rs.items():
+            s = sets.setdefault(size, {"runs": 0, "failed": 0, "sources": {}, "machines": set(), "newest": 0})
+            s["runs"] += 1
+            if r["failed"]:
+                s["failed"] += 1
+                s["sources"][r["source"][0]] = r["source"][1]
+                s["machines"] |= r["machines"]
+                s["newest"] = max(s["newest"], r["newest"])
+        for s in sets.values():
+            spread = len(s["sources"]) >= FAST_SOURCES and len(s["machines"]) >= FAST_MACHINES
+            s["machines"] = len(s["machines"])
+            s["trigger"] = spread and s["failed"] >= TRIGGER_RUNS and s["failed"] >= TRIGGER_RATE * s["runs"]
+            s["fire"] = spread and s["failed"] >= FAST_FAILS and s["failed"] >= FAST_RATE * s["runs"]
+        stats[key] = {"sets": sets, "trigger": next((n for n in sorted(sets) if sets[n]["trigger"]), None),
+                      "fire": next((n for n in sorted(sets) if sets[n]["fire"]), None)}
+    return stats
+
+
+def fast_text(st, size, what):
+    """The reason of a trigger or a rollback (`what`: "failfast-trigger" or "failfast"): the rule, the counts and the sources (canary.sh keeps 300
+    characters of a rollback's)."""
+    s = st["sets"][size]
+    labels = sorted(s["sources"].values())
+    shown = ", ".join(labels[:3]) + (f" and {len(labels) - 3} more" if len(labels) > 3 else "")
+    return (f"{what}: {s['failed']} of {s['runs']} completed superci runs on {size} failed ({s['failed'] / s['runs']:.0%}) in the last {FAST_WINDOW // 60} min "
+            f"from {len(labels)} sources ({shown}) on {s['machines']} machines, by the listener's job.records; rule {FAST_RULE if what == 'failfast' else TRIGGER_RULE}")
+
+
+def fast_scan(entries, state, now_s, log=None):
+    """(stats of the routed keys judged, the keys skipped, how far the log was read): raises OSError when the log cannot be read. A routed key whose
+    legs keys.json does not resolve is skipped; the window of a key starts at the write that listed it, so failures from before a re-route do not count."""
+    km, routed, skipped = keymap.load(), {}, []
+    for key in sorted(keys_of(entries)):
+        target, _ = keymap.resolve(key, km)
+        if target is None:
+            skipped.append(key)
+            continue
+        k = ((state or {}).get("keys") or {}).get(key) or {}
+        try:
+            since = epoch(k["since"]) if k.get("since") else 0
+        except ValueError:
+            since = 0
+        routed[key] = {"target": target, "since": since, "entry": k.get("entry") or entry_of([e for e in entries if e.split("@")[0] == key])}
+    records, how = tail_records(listener_log(log), now_s - FAST_WINDOW)
+    stats = fast_judge(records, routed, now_s)
+    for key, st in stats.items():
+        st["entry"] = routed[key]["entry"]
+        st["text"] = fast_text(st, st["fire"], "failfast") if st["fire"] else fast_text(st, st["trigger"], "failfast-trigger") if st["trigger"] else ""
+    return stats, skipped, {**how, "records": len(records)}
+
+
+def fast_checked(check):
+    """Keeps what this run saw as state["failfast_check"] when it differs from the last (a quiet minute writes nothing); a log it could not read is also a datum each time."""
+    old = (load() or {}).get("failfast_check") or {}
+    same = {k: v for k, v in old.items() if k != "since"} == check
+    if same and not check["error"]:
+        return
+    with transaction() as state:
+        state["failfast_check"] = {**check, "since": old["since"] if same else iso(now())}
+        if check["error"]:
+            metric(state, "CanaryFailfastUnreadable", 1)
+            if not same:
+                note(state, outcome="failfast-unreadable", text=check["error"])
+                print(f"the listener's log unread, no fast rollback: {check['error']}", file=sys.stderr)
+
+
+def cap_holds(state):
+    """Whether the spend cap sends every key back (its rollback in flight, or the last observe saw it): the fast rule leaves the keys to it. Not
+    held(), which also holds promotions for reasons that must not stop a rollback."""
+    cap = state.get("cap_check") or {}
+    return bool(state.get("cap_inflight") or cap.get("capped") or cap.get("stopped"))
+
+
+def fast_trigger(triggers):
+    """Makes the check of each key in `triggers` ({key: its stats}) due at once (keys.K.failfast; due() puts it first), unless the key is not listed under
+    that entry, a check of it is running, its last trigger's check has not begun, or every failed run counted ended before that check began (the check
+    saw them). The keys triggered."""
+    done = []
+    with transaction() as state:
+        for key, st in sorted(triggers.items()):
+            k = state["keys"].get(key)
+            if k is None or not k["listed"] or k["inflight"] or k["entry"] != st["entry"]:
+                continue
+            s, ff = st["sets"][st["trigger"]], k.get("failfast")
+            if ff and (not ff["checked"] or s["newest"] <= epoch(ff["checked"])):
+                continue
+            sources = sorted(s["sources"].values())
+            k["failfast"] = {"at": iso(now()), "set": st["trigger"], "failed": s["failed"], "runs": s["runs"], "sources": sources, "machines": s["machines"],
+                             "checked": None}
+            note(state, key=key, outcome="failfast-trigger", text=st["text"], set=st["trigger"], failed=s["failed"], runs=s["runs"], sources=sources,
+                 machines=s["machines"], entry=k["entry"])
+            done.append(key)
+    return done
+
+
+def fast_rollback(key, st):
+    """The rollback the tick's gate verdict makes (canary.sh's remove, then keep()) for a key the direct rule found broken. The key is marked inflight
+    for the write, as a tick marks it for its check, so a run that dies is settled by the next tick; a key a tick is checking is left to it. Never
+    raises: what goes wrong is said and noted, and an inflight mark it leaves is settled by the next tick."""
+    try:
+        return _fast_rollback(key, st)
+    except Exception as e:
+        why = apptoken._clean(f"{type(e).__name__}: {e}"[:250])
+        print(f"the fast rollback of {key} failed: {why}", file=sys.stderr)
+        with contextlib.suppress(Exception), transaction() as state:
+            note(state, key=key, outcome="failfast-error", text=why)
+        return False
+
+
+def _fast_rollback(key, st):
+    os.makedirs(path("out"), exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now())) + f"-{time.time_ns() % 10**9:09d}"
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
+    result, log = path(f"out/result-failfast-{safe}-{stamp}.jsonl"), path(f"out/run-failfast-{safe}-{stamp}.log")
+    with transaction() as state:
+        k = state["keys"].get(key)
+        if k is None or not k["listed"] or k["inflight"] or k["entry"] != st["entry"] or cap_holds(state):
+            return False
+        k["inflight"] = {"at": iso(now()), "result": result, "log": log, "failfast": True}
+        note(state, key=key, outcome="failfast", text=st["text"], sources=sorted(st["sets"][st["fire"]]["sources"].values()), entry=k["entry"])
+    env = dict(os.environ, RESULT=result)
+    env.pop("ON_ROLLBACK", None)
+    env.pop("STOP_ON_ROLLBACK", None)
+    with open(log, "w") as out:
+        p = subprocess.Popen(["bash", CANARY_SH, "rollback", st["entry"], st["text"]], env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = p.wait(timeout=FAST_WRITE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            code = None
+    with open(log) as fh:
+        tail = [line.strip() for line in fh if line.strip()]
+    why = apptoken._clean(f"canary.sh rollback exited {code}: {(tail[-1] if tail else '')[:250]} ({log})")
+    with transaction() as state:
+        k = state["keys"][key]
+        before = (k["last"], k["last_check"], k["nocheck"])
+        if code is None:
+            settle(state, key, why, f"the fast rollback was stopped at {FAST_WRITE_TIMEOUT} s")
+        else:
+            keep(state, key, results(result, st["entry"]), why)
+        if k["listed"]:  # it stays on superci (the write failed): the gate's schedule is as it was
+            k["last"], k["last_check"], k["nocheck"] = before
+        else:
+            cancel_promotion(state, key, f"{key} was rolled back by the fast rule before its promotion was written")
+    flush()
+    return True
+
+
+def failfast(entries, dry_run=False, log=None, now_s=None, started=None):
+    """The fast rule over SUPERCI_JOBS' `entries`: triggers the check of each key it finds failing and rolls back each it finds broken (never raises:
+    a log it cannot read is kept as failfast_check.error and counted, and the rest of observe has been done). dry_run prints what it would do and
+    writes nothing, and returns an exit code. `started`: when this observe run began (FAST_BUDGET counts from it)."""
+    now_s = now_s or now()
+    started = started or now()
+    state = load()
+    try:
+        stats, skipped, how = fast_scan(entries, state, now_s, log)
+    except Exception as e:  # a log that is missing, unreadable or rotated under the read, or anything else this rule cannot do: it rolls nothing back
+        why = f"{type(e).__name__}: {e}"[:250]
+        if dry_run:
+            print(f"DRY RUN: the fast rule cannot read {listener_log(log)}, so it would roll nothing back: {why}")
+            return 1
+        fast_checked({"error": why, "judged": None, "skipped": None, "reached": None})
+        return None
+    fires = {key: st for key, st in stats.items() if st["fire"]}
+    triggers = {key: st for key, st in stats.items() if st["trigger"] and not st["fire"]}
+    if dry_run:
+        for key, st in sorted(fires.items()):
+            print(f"DRY RUN: would roll back {key} ({st['entry']}): {st['text']}")
+        for key, st in sorted(triggers.items()):
+            print(f"DRY RUN: would make the check of {key} ({st['entry']}) due at once: {st['text']}")
+        print(f"DRY RUN: the fast rule (trigger {TRIGGER_RULE}; rollback {FAST_RULE}) judged {len(stats)} routed keys from {how['records']} job.records of the last "
+              f"{FAST_WINDOW // 60} min of {listener_log(log)}{'' if how['reached'] else ' (the read stopped short of the window)'}, skipped {len(skipped)} whose legs "
+              f"keys.json does not resolve ({', '.join(skipped) or 'none'}): {len(fires)} would be rolled back, {len(triggers)} checked at once, nothing written")
+        return 0
+    fast_checked({"error": None, "judged": len(stats), "skipped": skipped, "reached": how["reached"]})
+    if state is not None and cap_holds(state):
+        return None  # the spend cap sends every key back
+    fast_trigger(triggers)
+    for key, st in sorted(fires.items()):
+        if now() - started > FAST_BUDGET:
+            print(f"fast rollbacks: {FAST_BUDGET} s of this run used, the rest wait for the next run", file=sys.stderr)
+            break
+        fast_rollback(key, st)
+    return None
+
+
+def observe(dry_run=False, listener=None, jobs_file=None, listener_log=None):
+    started = now()
     jobs = None
     if jobs_file is not None:
         try:
@@ -553,7 +875,13 @@ def observe(dry_run=False, listener=None, jobs_file=None):
             return 1
     rc = capped_rollback(listener, dry_run, jobs)
     if dry_run:
-        return rc
+        try:
+            entries = jobs if jobs is not None else read_jobs()[0]
+        except RuntimeError as e:
+            print(f"DRY RUN: SUPERCI_JOBS is unread, so the fast rule has no keys to judge: {e}", file=sys.stderr)
+            return 1
+        fast = failfast(entries or [], True, listener_log)
+        return rc or fast
     try:
         entries, updated_at = read_jobs()
     except RuntimeError as e:
@@ -564,6 +892,7 @@ def observe(dry_run=False, listener=None, jobs_file=None):
     with transaction() as state:
         state["observe_error"] = None
         apply_jobs(state, entries, updated_at)
+    failfast(entries or [], log=listener_log, started=started)  # last: the spend cap's rollback and the sync above are never held up by it
     return 0
 
 
@@ -577,11 +906,19 @@ def interval(state):
 
 
 def due(state, t):
-    """Listed keys whose check is due at t, the longest waiting first: never ticked, or interval() after the last tick ended."""
+    """Listed keys whose check is due at t: first those the fast rule triggered whose check has not begun (keys.K.failfast, the oldest trigger
+    first), then the longest waiting of the rest: never ticked, or interval() after the last tick ended."""
     e = interval(state)
-    ready = [(k["last"]["at"] if k["last"] else "", key) for key, k in state["keys"].items()
-             if k["listed"] and not k["inflight"] and (k["last"] is None or epoch(k["last"]["at"]) + e <= t)]
-    return [key for _, key in sorted(ready)]
+    ready = []
+    for key, k in state["keys"].items():
+        if not k["listed"] or k["inflight"]:
+            continue
+        ff = k.get("failfast")
+        if ff and not ff["checked"]:
+            ready.append((0, ff["at"], key))
+        elif k["last"] is None or epoch(k["last"]["at"]) + e <= t:
+            ready.append((1, k["last"]["at"] if k["last"] else "", key))
+    return [key for _, _, key in sorted(ready)]
 
 
 def results(file, job):
@@ -601,19 +938,31 @@ def results(file, job):
     return out
 
 
+def release_trigger(k, began):
+    """The check that began at `began` ended with no verdict: if it was the check a fast-rule trigger made due, that trigger is not spent, so the key is
+    still due first. A trigger's `checked` is that check's start at millisecond precision, `began` the same second."""
+    ff = k.get("failfast")
+    if ff and ff["checked"] and began and int(epoch(ff["checked"])) == int(epoch(began)):
+        ff["checked"] = None
+
+
 def keep(state, key, lines, fallback):
-    """The key's state from canary.sh's RESULT lines for it. `fallback` is the no-check reason when there are none (canary.sh refused or died)."""
+    """The key's state from canary.sh's RESULT lines for it. `fallback` is the no-check reason when there are none (canary.sh refused or died).
+    A check with no result (no lines, or canary.sh's nocheck) does not spend the trigger that made it due; a verdict does."""
     k = state["keys"][key]
+    began = (k["inflight"] or {}).get("at")
     k["inflight"] = None
     t = iso(now())
     primary = next((r for r in lines if r["outcome"] in ("verdict", "nocheck", "unset", "unlisted")), None)
     after = next((r for r in lines if r["outcome"] in ("rollback", "gone", "rollback-failed")), None)
     if primary is None:
+        release_trigger(k, began)
         k["nocheck"] += 1
         k["last"] = {"at": t, "outcome": "nocheck", "text": fallback}
         note(state, key=key, outcome="nocheck", text=fallback, ticks=k["nocheck"])
         return
     if primary["outcome"] == "nocheck":
+        release_trigger(k, began)
         k["nocheck"] += 1
         k["last"] = {"at": t, "outcome": "nocheck", "text": primary["text"]}
         note(state, key=key, outcome="nocheck", text=primary["text"], ticks=k["nocheck"])
@@ -818,8 +1167,10 @@ def settle(state, key, why, how="the tick died"):
     if lines:
         keep(state, key, lines, why)
         return
+    began = k["inflight"]["at"]
     k["inflight"] = None
     k["nocheck"] += 1
+    release_trigger(k, began)  # the check a trigger made due ended with no result: still due first
     note(state, key=key, outcome="interrupted", text=why, ticks=k["nocheck"])
 
 
@@ -827,6 +1178,8 @@ def recover(state):
     """Keys a tick that died left inflight (a restart, a crash, a release, a host replaced)."""
     for key, k in state["keys"].items():
         f = k.get("inflight")
+        if f and f.get("failfast") and epoch(f["at"]) + FAST_WRITE_TIMEOUT + 60 > now():
+            continue  # observe's fast rollback is still within its time: it keeps its own result
         if f:
             settle(state, key, f"the tick that ran its check at {f['at']} ended before a verdict (a restart, a crash or a release); checked again at once")
 
@@ -929,7 +1282,10 @@ def tick():
                 k = state["keys"][key]
                 entry = None
                 if key in due(state, now()):  # else observe unlisted it, or an operator changed it, since the tick began
-                    k["inflight"] = {"at": iso(now()), "result": result, "log": log}
+                    began = now()
+                    k["inflight"] = {"at": iso(began), "result": result, "log": log}
+                    if k.get("failfast") and not k["failfast"]["checked"]:
+                        k["failfast"]["checked"] = iso_ms(began)  # the trigger's check begins: a new trigger needs a run failed after this (to the ms, as a run's end is)
                     entry = dict(k)
             if entry is not None:
                 code, why = run_check(key, entry, result, log, start)
@@ -1116,6 +1472,9 @@ def status(state, as_json=False, local=True):
     for key, k in sorted(state["keys"].items()):
         last, check = k.get("last") or {}, k.get("last_check") or {}
         nxt = "now" if k["listed"] and not last else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
+        ff = k.get("failfast")
+        if k["listed"] and ff and not ff["checked"]:
+            nxt = f"now, first (the fast rule's trigger at {ff['at']}: {ff['failed']} of {ff['runs']} runs on {ff['set']} failed, from {', '.join(ff['sources'][:3])})"
         print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})" + (f", UNTIL {k['until']}" if k.get("until") and not k["listed"] else ""))
         print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
@@ -1208,6 +1567,7 @@ def main(argv=None):
     o.add_argument("--dry-run", action="store_true", help="read the listener's /state and SUPERCI_JOBS, print the rollback it would make, write nothing")
     o.add_argument("--listener-state", metavar="URL|FILE", help=f"the /state to read (default CANARY_LISTENER_STATE, else {LISTENER_STATE}); a file is a saved copy")
     o.add_argument("--jobs-file", metavar="FILE", help="with --dry-run: a JSON array of SUPERCI_JOBS entries to use in place of reading the variable")
+    o.add_argument("--listener-log", metavar="FILE", help=f"the listener's log the fast rule reads (default CANARY_LISTENER_LOG, else {LISTENER_LOG})")
     sub.add_parser("tick")
     sub.add_parser("health")
     sub.add_parser("probe")
@@ -1231,7 +1591,7 @@ def main(argv=None):
 
 def run(a):
     if a.cmd == "observe":
-        return observe(a.dry_run, a.listener_state, a.jobs_file)
+        return observe(a.dry_run, a.listener_state, a.jobs_file, a.listener_log)
     if a.cmd == "tick":
         return tick()
     if a.cmd == "health":

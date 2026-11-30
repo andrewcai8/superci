@@ -30,6 +30,7 @@ type JobRecord struct {
 	USD         float64  // the machine's estimated cost from its launch to the job's finish
 	BusyUSD     float64  // the share of it spent while the job ran
 	Dispatched  bool     // run by the identity plane: Queued is when an identity took the job, Started when its machine did
+	MachineJob  int      // 1-based: this job's place among the jobs its machine completed (Machine.Jobs); 0 with no machine
 }
 
 // Partial says the record lacks the job's start: its completion came after a listener restart, with no start time in the
@@ -79,6 +80,8 @@ func newJobRecord(set string, j *scaleset.JobCompleted, m *Machine, price func(M
 	if m == nil {
 		return r
 	}
+	m.Jobs++
+	r.MachineJob = m.Jobs
 	c := *m
 	r.Machine = &c
 	if price != nil && !m.Launched.IsZero() && !r.Finished.IsZero() {
@@ -103,7 +106,7 @@ func tlJobRecord(r JobRecord, now time.Time) {
 	}
 	if m := r.Machine; m != nil {
 		kv = append(kv, "region", m.Region, "az", m.AZ, "type", m.Type, "lifecycle", m.Lifecycle, "launched", tlTime(m.Launched),
-			"warm", !m.Launched.IsZero() && m.Launched.Before(r.Queued), "usd", r.USD)
+			"warm", !m.Launched.IsZero() && m.Launched.Before(r.Queued), "usd", r.USD, "machine_job", r.MachineJob)
 		if !r.Partial() {
 			kv = append(kv, "busy_usd", r.BusyUSD)
 		}
