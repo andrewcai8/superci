@@ -2,6 +2,7 @@ import atexit
 import collections
 import contextlib
 import dataclasses
+import http.server
 import io
 import json
 import math
@@ -12,8 +13,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 from statistics import NormalDist
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -4712,6 +4715,232 @@ class RampOnTheRealWindow(unittest.TestCase):
         runs = self.runs("superci", 6, 100) + self.runs("blacksmith", 6, 200)
         code, out = self.run_gate(runs, split=None)
         self.assertNotIn("ramp", out)
+
+
+# The failures row is judged per machine size too, and a size is ready to ramp only when its own failures pass and it has MIN_RUNS_PER_SIZE superci runs
+# (Nov 29: unit-tests was promoted on a pooled failures row that passed with 2 of 48 runs failed against Blacksmith's 8.6%, and its first 3 main runs on superci-4cpu went red).
+def uneven_halves(seed, s_runs, s_queue, b_runs, b_queue):
+    """(S, B) like size_mix_halves, but of different sizes: `s_runs` superci runs of which `s_queue` queue copies (24 4cpu legs each), `b_runs` Blacksmith runs of which
+    `b_queue` (main pushes always run on Blacksmith, so its half has more 4cpu runs). Each run has a sha of its own, so a failure is excused only by a failed run of the same one."""
+    rnd = random.Random(seed)
+    shard = {(f, i, last): rnd.lognormvariate(0, 0.03) for f in ("superci", "blacksmith") for i in range(1, 29) for last in (1, 4, 8)}
+    halves = []
+    for fleet_name, n, q, first in (("superci", s_runs, s_queue, 1000), ("blacksmith", b_runs, b_queue, 5000)):
+        half = [dataclasses.replace(o, sha=f"s{o.run_id}") for o in size_mix_half(rnd, fleet_name, n, q, 1.0, 1.0, first)]
+        halves.append([dataclasses.replace(o, wall=o.wall * shard[(fleet_name, int(o.name.split("(")[1].split(",")[0]), int(o.name.rstrip(")").split(", ")[-1]))]) for o in half])
+    return halves[0], halves[1]
+
+
+def failing(obs, runs, size=None):
+    """obs with the legs of `runs` (of `size` only, when given) failed."""
+    return [dataclasses.replace(o, ok=False) if o.run_id in runs and (size is None or G.shard_size(o.name) == size) else o for o in obs]
+
+
+FAILURES = "failures (superci)"
+
+
+class FailuresPerSize(unittest.TestCase):
+    """The shape of the Nov 29 unit-tests check: 4cpu legs run on main pushes and merge-queue copies alone (14 superci runs have them, 52 Blacksmith runs: main always runs
+    on Blacksmith), 8cpu legs on every run. Superci's 4cpu legs fail in 3 runs, Blacksmith's 8cpu legs in 5 runs (8.3%): pooled, superci's 3 of 60 runs pass."""
+
+    def window(self):
+        S, B = uneven_halves(0, 60, 14, 70, 52)
+        return failing(S, {1000, 1001, 1002}, "4cpu"), failing(B, {5055, 5057, 5059, 5061, 5063})
+
+    def rows(self, S, B):
+        return rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10, split=True))
+
+    def sizes(self, rows):
+        got = want(rows, FAILURES).sizes
+        self.assertTrue(got, "the failures row of a split holds a reading of each size")
+        return {x.size: x for x in got}
+
+    def test_a_size_that_fails_alone_is_not_ready_though_the_pooled_failures_row_passes(self):
+        rows = self.rows(*self.window())
+        self.assertEqual(want(rows, FAILURES).status, G.PASS, "pooled: 3 of 60 superci runs against 5 of 70 on Blacksmith")
+        self.assertEqual((rows[E2E].status, rows[E2E_TAIL].status), (G.PASS, G.PASS), "the wall rows judge both sizes and pass them")
+        ramp = want(rows, RAMP)
+        self.assertEqual((ramp.status, ramp.note), (G.NOISE, "not ready: 4cpu failures FAIL (3 of 14 superci runs failed against Blacksmith's 0 of 52; Fisher p 0.00795); 8cpu ready"))
+        self.assertEqual(ramp.value, "4cpu: queue + wall PASS, queue + wall tail PASS, failures FAIL; 8cpu: queue + wall PASS, queue + wall tail PASS", "a size whose failures pass adds nothing")
+        self.assertEqual(G.canary_verdict(list(rows.values()), {}), [], "not ready is no rollback")
+        self.assertEqual(G.canary_line("unit-tests", 50, [], [], [], list(rows.values())),
+                         "canary unit-tests@50: KEEP   [ramp: not ready: 4cpu failures FAIL (3 of 14 superci runs failed against Blacksmith's 0 of 52; Fisher p 0.00795); 8cpu ready]")
+
+    def test_the_same_window_without_the_4cpu_failures_is_ready_and_its_sizes_say_so(self):
+        S, B = self.window()
+        S = [dataclasses.replace(o, ok=True) for o in S]
+        rows = self.rows(S, B)
+        self.assertEqual((want(rows, RAMP).status, want(rows, RAMP).note), (G.PASS, ""))
+        sizes = self.sizes(rows)
+        self.assertEqual(sorted(sizes), ["4cpu", "8cpu"])
+        self.assertEqual((sizes["4cpu"].s_runs, sizes["4cpu"].s_failed, sizes["4cpu"].b_runs, sizes["4cpu"].short, sizes["4cpu"].ok), (14, 0, 52, False, True))
+        self.assertEqual((sizes["8cpu"].s_runs, sizes["8cpu"].b_runs, sizes["8cpu"].b_failed, sizes["8cpu"].b_counted), (60, 70, 5, 5))
+
+    def test_each_size_counts_its_runs_failed_runs_and_counted_runs_on_both_fleets(self):
+        rows = self.rows(*self.window())
+        sizes = self.sizes(rows)
+        four, eight = sizes["4cpu"], sizes["8cpu"]
+        self.assertEqual((four.s_runs, four.s_failed, four.s_counted, four.b_runs, four.b_failed, four.b_counted), (14, 3, 3, 52, 0, 0))
+        self.assertEqual((eight.s_runs, eight.s_failed, eight.s_counted, eight.b_runs, eight.b_failed, eight.b_counted), (60, 0, 0, 70, 5, 5))
+        self.assertFalse(four.ok)
+        self.assertTrue(eight.ok)
+
+    def test_a_failure_blacksmith_shares_on_the_same_commit_is_excused_at_its_size_as_pooled(self):
+        S, B = self.window()
+        # Blacksmith's main push of the same commits failed too: a superci failure on a commit Blacksmith failed is no superci fault
+        B = [dataclasses.replace(o, sha=f"s{1000 + i % 3}", ok=False) if o.run_id in (5000, 5001, 5002) and G.shard_size(o.name) == "4cpu" else o
+             for i, o in enumerate(B)]
+        sizes = self.sizes(self.rows(S, B))
+        self.assertEqual((sizes["4cpu"].s_failed, sizes["4cpu"].s_counted), (3, 0), "3 failed runs, none left after the excusal")
+        self.assertTrue(sizes["4cpu"].ok)
+
+    def test_a_size_with_few_blacksmith_runs_is_held_to_the_floor_of_one_failed_run(self):
+        S, B = uneven_halves(0, 60, 14, 70, 3)  # Blacksmith has 3 runs with 4cpu legs, under MIN_RUNS
+        S = failing(S, {1000, 1001}, "4cpu")
+        sizes = self.sizes(self.rows(S, B))
+        self.assertEqual((sizes["4cpu"].b_runs, sizes["4cpu"].p, sizes["4cpu"].ok), (3, None, False), "2 failed runs against a baseline too small to know a rate: over the 1 the floor allows")
+        self.assertRegex(sizes["4cpu"].problem, r"Blacksmith has 3 runs of it, so at most 1 may fail")
+
+    def test_a_size_with_under_the_floor_of_superci_runs_is_not_ready_whatever_its_failures(self):
+        full = size_mix_halves(0, 48, 24)
+        self.assertEqual(want(self.rows(*full), RAMP).status, G.PASS, "24 runs a half carry 4cpu legs: ready as the wall rows judge them")
+        with mock.patch.object(G, "MIN_RUNS_PER_SIZE", 25, create=True):
+            rows = self.rows(*full)
+        ramp = want(rows, RAMP)
+        self.assertEqual(ramp.status, G.NOISE, ramp.value)
+        self.assertEqual(ramp.note, "not ready: 4cpu failures not judged (24 superci runs with its legs, under 25); 8cpu ready")
+        self.assertEqual(G.canary_verdict(list(rows.values()), {}), [], "short of runs is no rollback")
+
+    def test_the_floor_is_ten_runs_like_the_wall_rows(self):
+        self.assertEqual(getattr(G, "MIN_RUNS_PER_SIZE", None), G.MIN_SHARD_RUNS)
+        S, B = size_mix_halves(0, 12, 4)
+        sizes = self.sizes(self.rows(S, B))
+        self.assertEqual((sizes["4cpu"].s_runs, sizes["4cpu"].short), (4, True))
+        self.assertEqual((sizes["8cpu"].s_runs, sizes["8cpu"].short), (12, False))
+
+    def test_a_job_that_is_not_split_has_no_sizes_and_its_failures_row_is_as_it_was(self):
+        S = [obs(60.0 + i % 3, run=i, fleet="superci") for i in range(12)]
+        B = [obs(60.0 + i % 3, run=100 + i, fleet="blacksmith") for i in range(30)]
+        row = want(rows_by_name(G.evaluate_job(S, B, 165.0, [0.5] * 10)), FAILURES)
+        self.assertEqual(row.sizes, ())
+
+
+class SizesOnTheGatesOutput(unittest.TestCase):
+    job, workflow = SplitWindow.job, SplitWindow.workflow
+    setUp = SplitWindow.setUp
+    run_gate = SplitWindow.run_gate
+    line = SplitWindow.line
+    leg, run_of, runs = SplitWindow.leg, SplitWindow.run_of, SplitWindow.runs
+
+    def test_a_split_check_prints_each_sizes_runs_failed_runs_and_counted_runs_as_one_json_line(self):
+        rest, records, since, now = load_split_fixture()
+        code, out = self.run_gate(rest, records=records, now=now, extra=["--since", since])
+        lines = [l for l in out.splitlines() if l.startswith("sizes-json ")]
+        self.assertEqual(len(lines), 1, out)
+        got = json.loads(lines[0].split(" ", 1)[1])
+        self.assertEqual((got["v"], got["min_runs_per_size"]), (1, G.MIN_RUNS_PER_SIZE))
+        self.assertTrue(got["sizes"], got)
+        for size, d in got["sizes"].items():
+            self.assertRegex(size, r"^\d+cpu$")
+            self.assertEqual(sorted(d), ["blacksmith", "ok", "p", "short", "superci"])
+            for half in ("superci", "blacksmith"):
+                self.assertEqual(sorted(d[half]), ["counted", "failed", "runs"])
+                self.assertTrue(d[half]["runs"] >= d[half]["failed"] >= d[half]["counted"] >= 0, d)
+        self.assertFalse(got["ramp"]["ready"], "the 09:24Z window is not ready")
+        verdict = [l for l in out.splitlines() if l.startswith("canary ")]
+        self.assertEqual(len(verdict), 1, "canary.sh's grep still finds one verdict line")
+
+    def test_a_job_that_is_not_split_prints_no_sizes_line(self):
+        runs = self.runs("superci", 6, 100) + self.runs("blacksmith", 6, 200)
+        code, out = self.run_gate(runs, split=None)
+        self.assertNotIn("sizes-json", out)
+
+
+class RawLogReader(unittest.TestCase):
+    """A job's log is read over REST with the App's token (GET /repos/{o}/{r}/actions/jobs/{id}/logs answers 302 to the raw log), never through gh, whose output parser
+    refuses a log that holds escape sequences (`gh api actions/jobs/<id>/logs: the response contains terminal escape sequences; pass --allow-escape-sequences`, after a gh CLI change)."""
+    JOB = {"id": 7, "name": "unit-tests", "completed_at": "2026-12-01T11:00:00Z", "steps": []}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.seen, self.status, self.blob = [], 302, ""
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                test.seen.append((h.path, h.headers.get("Authorization")))
+                if h.path == "/repos/o/r/actions/jobs/7/logs" and test.status == 302:
+                    h.send_response(302)
+                    h.send_header("Location", f"http://127.0.0.1:{h.server.server_port}/blob/7")
+                    h.end_headers()
+                elif h.path == "/blob/7":
+                    body = test.blob.encode()
+                    h.send_response(200)
+                    h.send_header("Content-Length", str(len(body)))
+                    h.end_headers()
+                    h.wfile.write(body)
+                else:
+                    h.send_response(test.status if test.status != 302 else 404)
+                    h.end_headers()
+
+            def log_message(h, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        empty = os.path.join(self.tmp, "nobin")
+        os.makedirs(empty)
+        patches = [mock.patch.dict(os.environ, PATH=empty, SUPERCI_GITHUB_API=f"http://127.0.0.1:{srv.server_port}", SUPERCI_TEST="1", SUPERCI_APP_TOKEN_CMD=TOKEN_OK),
+                   mock.patch.object(G.T.AUTH, "_tokens", {}), mock.patch.object(G.T.AUTH, "personal", False)]
+        for m in patches:
+            m.start()
+            self.addCleanup(m.stop)
+        self.assertIsNone(shutil.which("gh"), "no gh CLI on this PATH")
+
+    def reader(self):
+        gh = G.T.GitHub("o/r", G.T.Cache(os.path.join(self.tmp, "gh")))
+        return gh, G.NameReader(gh, G.T.Cache(os.path.join(self.tmp, "names")), G.NAME_SOURCES["unit-tests"])
+
+    def read(self, reader):
+        try:
+            return reader.read(self.JOB)
+        except Exception as e:  # what the caller would have seen: reported as the value, so a failure is an assertion on it
+            return f"{type(e).__name__}: {e}"
+
+    def test_failing_tests_are_read_from_a_log_with_escape_sequences_and_no_gh(self):
+        lines = unit_log("suite > stampDoubles").splitlines()
+        # colours, a cursor hide, a window title (OSC) and a charset switch around the lines bun and the runner print
+        noise = "\x1b]0;bun test\x07\x1b(B\x1b[?25l"
+        self.blob = "\r\n".join(l.replace(STAMP, STAMP + noise, 1).replace("(fail)", "\x1b[31m(fail)\x1b[0m") for l in lines) + "\r\n"
+        gh, reader = self.reader()
+        got = self.read(reader)
+        self.assertIsInstance(got, G.Read, got)
+        self.assertEqual((got.tests, got.coarse, got.hard), (frozenset({"src/a.test.ts :: suite > stampDoubles"}), frozenset(), ()), got)
+        self.assertEqual(gh.calls, 1, "one REST read for the log: the redirect to the log store is not a read of the API")
+
+    def test_the_token_goes_to_the_api_and_not_to_the_log_store(self):
+        self.blob = unit_log("a > b")
+        gh, reader = self.reader()
+        self.read(reader)
+        self.assertEqual(self.seen, [("/repos/o/r/actions/jobs/7/logs", f"Bearer {APP_TOKEN}"), ("/blob/7", None)])
+
+    def test_a_log_read_that_fails_is_unread_and_not_retried_on_a_refusal(self):
+        self.status = 404  # logs expired
+        gh, reader = self.reader()
+        got = self.read(reader)
+        self.assertIsInstance(got, G.Read, got)
+        self.assertEqual(got.tests, frozenset())
+        self.assertRegex(got.why, r"^log not read \(.*404", "fail-closed: the failure counts and cannot be excused")
+        self.assertEqual(len(self.seen), 1, "a 404 is not tried again")
+
+    def test_a_log_that_is_not_utf8_is_unread_as_before(self):
+        gh, reader = self.reader()
+        with mock.patch.object(gh, "api", side_effect=lambda *a, **k: b"\xff\xfe".decode("utf-8")):
+            got = self.read(reader)
+        self.assertRegex(got.why, r"^log not read \(it is not valid UTF-8")
 
 
 # The wall rows print the p of each size. permutation_p stops drawing once p > alpha is certain, so a PASS's p is an estimate from fewer draws: the text says so

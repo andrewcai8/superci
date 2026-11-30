@@ -171,6 +171,24 @@ class Auth:
         except NoAppToken as e:
             raise AppTokenRefused(refusal(e, scope)) from None
 
+    def bearer(self, scope="actions"):
+        """The token of a direct REST call (no `gh`): the App's, or with the announced override the caller's own GH_TOKEN / GITHUB_TOKEN (else `gh auth token`).
+        AppTokenRefused when the App's cannot be had. It is held in memory by the caller for one request and never printed."""
+        if self.personal:
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            if not token:
+                try:
+                    token = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True).stdout.strip()
+                except OSError:
+                    token = ""
+            if not token:
+                raise AppTokenRefused("refusing: --personal-token and no GH_TOKEN, GITHUB_TOKEN or `gh auth token` to read with")
+            return token
+        try:
+            return self.token(scope)
+        except NoAppToken as e:
+            raise AppTokenRefused(refusal(e, scope)) from None
+
     def gh(self, args, exception=None, scope="actions"):
         env = self.env(exception, scope)
         return subprocess.run(["gh", *args], capture_output=True, text=True, **({"env": env} if env is not None else {}))

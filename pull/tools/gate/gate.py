@@ -126,6 +126,12 @@ RAMP_ROW = "ramp readiness"
 # copies a half has 8 runs of 4cpu, C(8, 4) = 70 assignments, a least p of 1/70 over the 0.005 the size fails at: a row that can only PASS, and must not count
 # as judged (a size short of runs is not judged, and the ramp rule counts it not ready).
 MIN_SHARD_RUNS = 10
+# The failures row is also judged per machine size, and a size is ready to ramp only with MIN_RUNS_PER_SIZE superci runs that carry its legs, failed or not
+# (a size_failures row; the wall rows count only runs with a wall). The pooled row hides a size's break in the other sizes' runs: unit-tests' 4cpu legs run on main
+# pushes alone, so on Nov 29 a window with 2 failed runs of 48 passed against Blacksmith's 8.6%, and the plain key's first 3 main runs on superci-4cpu went red. It is
+# MIN_SHARD_RUNS, the floor the wall rows already hold each size to: with fewer, a clean size says little (a 25% failure rate shows no failure in 10 runs one time
+# in 18, in 3 runs 42%); more would never be met by a size that only main pushes run (an estimate: main pushes a day times the 50% split).
+MIN_RUNS_PER_SIZE = MIN_SHARD_RUNS
 MAX_SHARD_LINES = 10
 # A job with fewer shards than MIN_PAIRED_SHARDS (mind-snapshot has 4, verify-tools 3, test-go 1) could never be judged under that floor, so a job's floor is its own
 # shard count when it has fewer (shard_floor: every shard either half ran in the window, all of them paired). Fewer shards must not make a weaker test, so a size of
@@ -722,6 +728,73 @@ def tail_row(S, B, ceiling, min_runs=MIN_SHARD_RUNS, sample=wall_sample, name=TA
                    + f": p90 over {1 + margin:g} at {alpha:g} ({FALSE_ROLLBACK_RATE:g} over {len(judged)} size{'s' if len(judged) != 1 else ''})", detail, sizes)
     return Row(name, value, th, PASS, "", detail, sizes)
 
+@dataclasses.dataclass(frozen=True)
+class SizeFailures:
+    """The failures row's reading of one machine size, for ramp_row and the `sizes-json` line: the runs of each half that carry a leg of the size (cancelled legs are no
+    runs), those with a failed leg (`failed`) and those left after the excusals (`counted`: a superci failure Blacksmith shares on the commit or whose failing tests main
+    has red, a Blacksmith main failure only of such tests). `p` is Fisher's exact p that superci's counted failed runs are as many by chance, None when Blacksmith has
+    fewer than min_runs runs of the size (the floor then allows MIN_ALLOWED_FAILED_RUNS). `ok`: the row passes at this size; `short`: under MIN_RUNS_PER_SIZE superci runs."""
+    size: str
+    s_runs: int = 0
+    s_failed: int = 0
+    s_counted: int = 0
+    b_runs: int = 0
+    b_failed: int = 0
+    b_counted: int = 0
+    p: "float | None" = None
+    ok: bool = True
+    short: bool = True
+
+    @property
+    def problem(self):
+        """Why the size is not ready on its failures, or "" (the ramp row's note): a failing size and a short one say so, both when both."""
+        why = []
+        if not self.ok:
+            how = f"Fisher p {self.p:.3g}" if self.p is not None else f"Blacksmith has {self.b_runs} runs of it, so at most {MIN_ALLOWED_FAILED_RUNS} may fail"
+            why.append(f"FAIL ({self.s_counted} of {self.s_runs} superci runs failed against Blacksmith's {self.b_counted} of {self.b_runs}; {how})")
+        if self.short:
+            why.append(f"not judged ({self.s_runs} superci runs with its legs, under {MIN_RUNS_PER_SIZE})")
+        return ", ".join(why)
+
+
+def size_name(o):
+    return leg_size(o) or "unsized"
+
+
+def size_order(size):
+    return (int(size[:-3]) if size[:-3].isdigit() else 10 ** 9, size)
+
+
+def failures_by_size(S_done, counted, B_done, b_failed, b_counted, min_runs):
+    """A SizeFailures for each machine size of superci's legs: the failures row's own test (split_excess_p, MIN_ALLOWED_FAILED_RUNS, FALSE_ROLLBACK_RATE, the same
+    excusals, which are already in `counted` and `b_counted`) over the runs that carry a leg of the size on each half. Pure."""
+    out = []
+    for size in sorted({size_name(o) for o in S_done}, key=size_order):
+        runs = lambda obs: {o.run_id for o in obs if size_name(o) == size}
+        s_runs, s_failed, s_counted = runs(S_done), runs([o for o in S_done if not o.ok]), runs(counted)
+        b_runs, b_failed_runs, b_counted_runs = runs(B_done), runs(b_failed), runs(b_counted)
+        if len(b_runs) < min_runs:  # a Blacksmith half of a few runs knows no rate: the floor, as against a clean baseline
+            p, ok = None, len(s_counted) <= min(MIN_ALLOWED_FAILED_RUNS, len(s_runs))
+        else:
+            p = split_excess_p(len(s_counted), len(s_runs), len(b_counted_runs), len(b_runs))
+            ok = len(s_counted) <= MIN_ALLOWED_FAILED_RUNS or p > FALSE_ROLLBACK_RATE
+        out.append(SizeFailures(size, len(s_runs), len(s_failed), len(s_counted), len(b_runs), len(b_failed_runs), len(b_counted_runs), p, ok, len(s_runs) < MIN_RUNS_PER_SIZE))
+    return tuple(out)
+
+
+def sizes_json(rows):
+    """The `sizes-json` line's JSON, for what reads the gate's output (the fast rule of the canary): each size's runs, failed runs and counted runs on both fleets,
+    whether its failures row passes and whether it has MIN_RUNS_PER_SIZE superci runs, and the ramp row's reading. None when the rows have no failures-by-size."""
+    row = next((r for r in rows if r.name == "failures (superci)"), None)
+    if row is None or not row.sizes:
+        return None
+    ramp = next((r for r in rows if r.name == RAMP_ROW), None)
+    return json.dumps({"v": 1, "min_runs_per_size": MIN_RUNS_PER_SIZE, "ramp": None if ramp is None else {"ready": ramp.status == PASS, "note": ramp.note},
+                       "sizes": {x.size: {"superci": {"runs": x.s_runs, "failed": x.s_failed, "counted": x.s_counted},
+                                          "blacksmith": {"runs": x.b_runs, "failed": x.b_failed, "counted": x.b_counted},
+                                          "p": x.p, "ok": x.ok, "short": x.short} for x in row.sizes}}, sort_keys=True, separators=(",", ":"))
+
+
 def ramp_row(S, rows):
     """The split's ramp readiness row (RAMP_ROW), from the legs of the superci half and the two rollback rows' SizeResults (nothing is judged again): every machine
     size with a superci leg in the window is ready when the queue + wall row judged it and did not FAIL it, and the queue + wall tail row did the same (the report-only wall rows do not gate it). PASS when
@@ -729,10 +802,12 @@ def ramp_row(S, rows):
     whether the job may go from its split to full."""
     by = {r.name: r for r in rows}
     sizes = sorted({leg_size(o) or "unsized" for o in S if o.name}, key=lambda s: (int(s[:-3]) if s[:-3].isdigit() else 10 ** 9, s))
-    th = f"every size on superci's half judged on the queue + wall rows, median and tail ({MIN_PAIRED_SHARDS} shards, {MIN_SHARD_RUNS} runs a half) and neither FAIL"
+    th = (f"every size on superci's half judged on the queue + wall rows, median and tail ({MIN_PAIRED_SHARDS} shards, {MIN_SHARD_RUNS} runs a half) and neither FAIL; "
+          f"and its failures judged per size ({MIN_RUNS_PER_SIZE} superci runs with its legs) and not FAIL")
     if not sizes:
         return Row(RAMP_ROW, "no sizes", th, NOISE, "not ready: no superci leg with a machine size in the window")
     shard_label = {E2E_ROW: "shards paired with a queue wait", E2E_TAIL_ROW: f"shards with {MIN_TAIL_LEGS} legs a half"}
+    by_failures = {x.size: x for x in (by["failures (superci)"].sizes if "failures (superci)" in by else ())}
     states, lacks, ok = [], [], []
     for size in sizes:
         mine = []
@@ -746,6 +821,11 @@ def ramp_row(S, rows):
                 mine.append((short, "not judged", f"{short} not judged ({ns} superci and {nb} Blacksmith runs with {size} legs, under {need} a half)"))
             else:
                 mine.append((short, "not judged", f"{short} not judged ({res.shards if res else 0} of {res.floor if res else MIN_PAIRED_SHARDS} {shard_label[name]})"))
+        fails = by_failures.get(size) or SizeFailures(size)
+        # A size whose failures pass says nothing more (the value is as it was), and one short of runs that the wall rows did not judge either is named by them: the
+        # same shortage is not told twice. A size that FAILs is always said.
+        if fails.problem and (not fails.ok or all(state != "not judged" for _, state, _ in mine)):
+            mine.append(("failures", "FAIL" if not fails.ok else "not judged", f"failures {fails.problem}"))
         states.append(f"{size}: " + ", ".join(f"{short} {state}" for short, state, _ in mine))
         why = ", ".join(w for _, _, w in mine if w)
         lacks.append(f"{size} {why}" if why else f"{size} ready")
@@ -1051,11 +1131,12 @@ def evaluate_job(S, B, ceiling, unexplained, min_runs=MIN_RUNS, tests=None, spli
         ok = len(failed_runs) <= MIN_ALLOWED_FAILED_RUNS or pv > FALSE_ROLLBACK_RATE
         threshold = (f"Fisher's exact p {pv:.3g} > {FALSE_ROLLBACK_RATE:g} that superci's half fails more than Blacksmith's "
                      f"(Blacksmith {len(b_counted_runs)}/{len(b_runs)} runs = {100 * b_rate:.1f}%)")
+    by_size = failures_by_size(S_done, counted, B_done, b_failed, b_counted, min_runs) if split else ()
     rows.append(Row("failures (superci)", f"{len(failed_runs)} of {len(s_runs)} ({len(counted)} legs)", threshold,
                     PASS if ok else FAIL, "; ".join(notes), tuple(detail) + (
                         (f"failed superci runs (counted legs): {legs_of}",) if failed_runs else ()) + (
                         (f"Blacksmith failure rate: {100 * len(b_failed_runs) / len(b_runs) if b_runs else 0.0:.1f}% ({len(b_failed_runs)} of {len(b_runs)} runs) before, {100 * b_rate:.1f}% ({len(b_counted_runs)} of {len(b_runs)} runs) "
-                         f"after excluding {len(b_failed) - len(b_counted)} failed main job{'' if len(b_failed) - len(b_counted) == 1 else 's'} whose every failing test excused a superci failure; the bound uses the rate after",) if tests is not None else ())))
+                         f"after excluding {len(b_failed) - len(b_counted)} failed main job{'' if len(b_failed) - len(b_counted) == 1 else 's'} whose every failing test excused a superci failure; the bound uses the rate after",) if tests is not None else ()), sizes=by_size))
     p50u = T.q(unexplained, 50)
     rows.append(Row("unexplained p50 (timeline)", fmt_s(p50u), f"< {MAX_UNEXPLAINED_S:g} s", PASS if p50u is not None and p50u < MAX_UNEXPLAINED_S else FAIL,
                     "" if unexplained else "no superci timelines"))
@@ -1200,7 +1281,7 @@ def clamp_window(job, since, b_lo, b_hi, floors=None, split=False):
 PARSER_VERSION = 3  # bump with a parser change or a change to what a read stores: the cache keeps what was read by job and version
 MAX_TEST_READS = 150
 _STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\-_]")  # CSI (colours, cursor), OSC (titles, links), charset and two-byte escapes
 _FAIL = re.compile(r"^\s*\(fail\) (.*?)(?: \[[\d.]+ ?m?s\])?$")
 _SUMMARY = re.compile(r"^\s*(\d+) (?:fail|errors?)$")  # bun's ` 1 fail` and ` 2 errors` lines, one of each at the end of a file's run
 _UNHANDLED = re.compile(r"^# Unhandled error between tests")
@@ -2461,6 +2542,8 @@ def cmd_job(a):
     rows = (evaluate_job(S, B, ceiling, unexplained, tests=tests, split=split is not None) + (split_rows(split, by_fleets) if split is not None else [])
             + dispatched_row(dispatched, unmatched) + unread(gh, a.allow_unread))
     code = print_rows("criteria", rows, f"gate 1 for {a.job}")
+    if split is not None and (line := sizes_json(rows)):
+        print(f"sizes-json {line}")  # not `canary `: canary.sh's verdict is the line that starts so
     if not a.canary:
         return code
     alarms = alarm_states(a.profile, now, now)

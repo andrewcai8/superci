@@ -1975,6 +1975,109 @@ class Promote(Listener):
         self.assertIn("promote-cancelled", [r["outcome"] for r in self.state()["recent"]])
 
 
+class PromoteFresh(Listener):
+    """A promotion is written only on a verdict at most PROMOTE_MAX_AGE old (from the check's finish), and a promoted key is checked on the very next tick (Nov 29:
+    unit-tests was promoted at 19:27:54Z on the verdict of 18:11Z, 77 minutes old; 3 of its first 3 main runs on superci-4cpu went red)."""
+
+    def jobs(self):
+        with open(self.env["JOBS"]) as fh:
+            return json.load(fh)
+
+    def hold_with_a_verdict_of(self, minutes):
+        """unit-tests@50, KEEP [ramp: ready] checked, its promotion held back by the cap's rollback in flight, its verdict made `minutes` old, the hold released.
+        (The state is changed between two ticks, as the clock would have between them.)"""
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        state = os.path.join(self.env["CANARY_STATE"], "state.json")
+        s = self.state()
+        s["cap_inflight"] = {"at": D.iso(D.now()), "reason": "the listener's /state: spend.capped", "keys": ["unit-tests"], "before": '["unit-tests@50"]'}
+        self.write(state, json.dumps(s))
+        self.gate(READY)
+        self.canaryd("tick")
+        s = self.state()
+        self.assertIn("unit-tests", s.get("promote") or {}, "held back by the cap, the promotion is due")
+        s["cap_inflight"] = None
+        s["promote"]["unit-tests"]["at"] = D.iso(D.now() - minutes * 60)
+        self.write(state, json.dumps(s))
+
+    def test_a_ready_verdict_77_minutes_old_does_not_promote_and_the_key_is_checked_first_on_the_next_tick(self):
+        self.hold_with_a_verdict_of(77)
+        calls = len(self.gate_calls())
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []), "a verdict of 18:11Z does not promote at 19:27Z")
+        self.assertEqual(len(self.gate_calls()), calls, "the tick that found it stale only marks the key: it is checked on the next tick")
+        self.assertIn("unit-tests", self.state().get("promote") or {}, "the promotion stays due")
+        self.assertEqual(D.due(self.state(), D.now()), ["unit-tests"], "and the key is due now, not in an interval")
+        self.canaryd("tick")
+        self.assertEqual(len(self.gate_calls()), calls + 1, "the next tick checks it")
+        self.assertEqual(self.jobs(), ["unit-tests"], "and a fresh [ramp: ready] verdict promotes")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        self.assertIn("promoted", [r["outcome"] for r in self.state()["recent"]])
+
+    def test_a_verdict_29_minutes_old_promotes(self):
+        self.hold_with_a_verdict_of(29)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["unit-tests"])
+        self.assertEqual(len(self.writes()), 1, self.writes())
+
+    def test_a_verdict_31_minutes_old_does_not_promote(self):
+        """The boundary of PROMOTE_MAX_AGE (30 minutes): one minute past it the promotion waits for a fresh check."""
+        self.hold_with_a_verdict_of(31)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []))
+
+    def test_the_stale_key_is_rechecked_before_any_other_due_key(self):
+        self.route('["unit-tests@50","test-go@50"]')
+        self.canaryd("observe")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        s = self.state()
+        s["promote"] = {"unit-tests": {"entry": "unit-tests@50", "at": D.iso(D.now() - 77 * 60), "verdict": "canary unit-tests@50: KEEP   [ramp: ready]"}}
+        s["keys"]["test-go"]["last"]["at"] = D.iso(D.now() - 100_000)  # test-go has waited far longer
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.canaryd("tick")  # finds the verdict stale, marks the key
+        self.assertEqual(self.writes(), [])
+        s = self.state()
+        s["keys"]["test-go"]["last"]["at"] = D.iso(D.now() - 100_000)
+        self.write(os.path.join(self.env["CANARY_STATE"], "state.json"), json.dumps(s))
+        self.assertEqual(D.due(self.state(), D.now())[0], "unit-tests", "the stale key goes before the key that has waited longest")
+
+    def test_a_recheck_that_is_no_longer_ready_drops_the_stale_promotion(self):
+        self.hold_with_a_verdict_of(77)
+        self.canaryd("tick")
+        self.gate(KEEP)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []))
+        self.assertEqual(self.state().get("promote"), {}, "a KEEP that is not [ramp: ready] ends the promotion: it is written on a current verdict only")
+        self.assertEqual(D.due(self.state(), D.now()), [], "and the key waits its interval again")
+
+    def test_a_promotion_makes_the_key_due_on_the_next_tick(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["unit-tests"])
+        s = self.state()
+        self.assertEqual(D.due(s, D.now()), ["unit-tests"], "the widened key is due at once, before observe has even seen the new routing")
+        self.assertIn("due-now", [r["outcome"] for r in s["recent"]], "and the notice says so")
+        self.assertTrue(s["keys"]["unit-tests"]["promotions"][-1].get("due_now"), "the promotion's record says it")
+        calls = len(self.gate_calls())
+        self.canaryd("tick")
+        self.assertEqual(len(self.gate_calls()), calls + 1, "the very next tick checks it")
+        self.assertEqual(len(self.writes()), 1, "and never promotes twice")
+
+    def test_a_key_made_due_is_checked_once_and_then_waits_its_interval(self):
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.canaryd("observe")
+        self.canaryd("tick")
+        s = self.state()
+        self.assertEqual(D.due(s, D.now()), [], "checked after its promotion, the key is on its interval")
+        self.assertFalse(s["keys"]["unit-tests"].get("due_now"))
+
+
 class Budget(Listener):
     def test_a_tick_checks_nothing_once_the_budget_is_at_the_floor_and_a_check_may_take(self):
         self.route('["test-go","unit-tests@50"]')

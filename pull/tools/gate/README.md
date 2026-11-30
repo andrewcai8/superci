@@ -100,8 +100,10 @@ the gap, so add runs. Nothing is rounded toward either verdict.
 failures row reads each failed job's failing tests (`NAME_SOURCES` in `gate.py`; any other job keeps the job-level rule and the
 output says so: `failing tests: no test-name source for <job>`).
 
-- **Source: the job's log**, one `GET actions/jobs/<id>/logs` per failed job, on Actions: read, which the App holds (the timeline
-  already reads logs on it). unit-tests: bun's `(fail) <suite > test> [ms]` lines under each `== bun test --isolate <file>` header
+- **Source: the job's log**, one `GET /repos/{o}/{r}/actions/jobs/<id>/logs` per failed job, on Actions: read, which the App holds (the timeline
+  already reads logs on it). It is read over HTTP with the App's token (`timeline.py` `GitHub.raw`; the answer is a 302 to the raw log, fetched without the token), never through
+  `gh`, whose parser refuses a log that holds escape sequences (Nov 29: `the response contains terminal escape sequences; pass --allow-escape-sequences`, so every read failed
+  and no failure could be excused). The escapes (colours, cursor, window titles) are stripped before the lines are matched. A read that really fails stays unread, and its failure counts. unit-tests: bun's `(fail) <suite > test> [ms]` lines under each `== bun test --isolate <file>` header
   that `scripts/verify/test-files.ts` replays, names `<file> :: <suite > test>`; a file that failed with no such line (load error,
   time limit, signal) is named by its file. integration: the same lines inside each `[integration] ── target N/M (...): <target>`
   block; a target killed by its watchdog, or left unfinished when the shard was cut short, is named by itself. Check-run
@@ -244,6 +246,15 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   PASS when every size is ready; else NOISE, and the note names each size and what it lacks (`not ready: 4cpu queue + wall tail not judged (3 of 8 shards with 10 legs a half); 8cpu ready`, or `not ready: 4cpu queue + wall not judged (4 superci and 4 Blacksmith runs with 4cpu legs, under 10 a half), queue + wall tail not judged (...); 8cpu ready`;
   a size a row FAILs is named too, though the rollback acts on that row). The value is each size's state (`4cpu: queue + wall PASS, queue + wall tail not judged; 8cpu: queue + wall PASS, queue + wall tail PASS`). The
   canary line ends with `[ramp: ready]` or `[ramp: not ready: ...]`. It reads what the two queue + wall rows concluded for each size (`Row.sizes`) and tests nothing again.
+  **Failures per size:** the pooled `failures (superci)` row hides a size's break in the other sizes' runs (unit-tests' 4cpu legs run on main pushes alone; Nov 29: 2 failed runs of 48 passed
+  against Blacksmith's 8.6%, and the plain key's first 3 main runs on superci-4cpu went red). The failures row therefore also judges each size (`SizeFailures`, in `Row.sizes`): over the runs
+  of each half that carry a leg of the size, the same excusals, the same Fisher test (or the floor of `MIN_ALLOWED_FAILED_RUNS` when Blacksmith has under `MIN_RUNS` runs of the size) at the same
+  `FALSE_ROLLBACK_RATE`. A size is ready only when this passes and superci has `MIN_RUNS_PER_SIZE` (= `MIN_SHARD_RUNS`, 10) runs with its legs, failed or not, including a size that only main pushes run.
+  A failing or short size makes the ramp row NOISE (`not ready: 4cpu failures FAIL (3 of 14 superci runs failed against Blacksmith's 0 of 52; Fisher p 0.00795)`, `4cpu failures not judged (9 superci runs
+  with its legs, under 10)`); neither rolls anything back (the pooled row is the failures row that does). A passing size adds nothing to the value.
+- **`sizes-json`** (a split's output, after the rows; not a `canary ` line): `sizes-json {"v":1,"min_runs_per_size":10,"ramp":{"ready":false,"note":"..."},"sizes":{"4cpu":{"superci":{"runs":14,
+  "failed":3,"counted":3},"blacksmith":{"runs":52,"failed":0,"counted":0},"p":0.00795,"ok":false,"short":false}}}`: each size's runs, runs with a failed leg and runs counted after the excusals on both
+  fleets, for what reads a check's output (its file is the RESULT line's `out`).
 - **Superci's wall is the listener's `wall_ms`**, never GitHub's started to completed: GitHub marks a dispatched job started when its identity accepts it, so that
   interval holds the wait for a machine (up to 24 s on a size short of identities). With `--superci-source events` (the canary's) the superci jobs are the records,
   whose start and finish are `wall_ms`; with `github` the window's records are read as well and matched to the GitHub legs (run, name, runner, finish within 2 min), and the output
