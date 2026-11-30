@@ -218,6 +218,34 @@ check $? "and a warm still on at 300 s of uptime is not waited for, as boot.sh's
 PARITY_SSH_HANG=1 PARITY_TIMEOUT=3 timeout 60 "$D/parity.sh" "$C" > "$T/hang.out" 2>&1; rc=$?
 [ $rc = 1 ] && [ $(( $(date +%s) - t0 )) -lt 30 ] && grep -qF "parity: FAIL: the machine phase did not finish in 3 s" "$T/hang.out" && grep -q 'ec2 terminate-instances .*i-0parity' "$FAKE_AWS/calls.log"
 check $? "parity.sh ends within its bound when its ssh never returns, and terminates the machine"; [ $rc = 1 ] || tail -5 "$T/hang.out" | sed 's/^/      /'
+# A dropped connection (ssh exit 255) to the machine is retried, as the transport and not the machine; any other exit is not.
+# pcase <name> <env...>: a full parity.sh run whose fake ssh keeps its machine's state in $T/ps/<name> (testdata/parity-ssh).
+pcase() {
+  local name=$1; shift; mkdir -p "$T/ps/$name/run"; : > "$FAKE_AWS/calls.log"
+  env PARITY_SSH_STATE="$T/ps/$name" PARITY_RETRY_PAUSE=0.1 PARITY_TIMEOUT=60 "$@" timeout 120 "$D/parity.sh" "$C" > "$T/ps/$name.out" 2>&1; PRC=$?
+  PN=$T/ps/$name
+}
+pcase drop-once PARITY_SSH_PUT_DROP=255
+[ $PRC = 0 ] && grep -q '^parity: PASS' "$PN.out" && [ "$(wc -l < "$PN/calls.put")" = 2 ] && [ "$(wc -l < "$PN/extracts")" = 1 ] && [ -e "$PN/run/go" ]
+check $? "parity.sh puts the probe again when the first ssh to its machine drops (exit 255), and extracts it once"; [ $PRC = 0 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase drop-after-go PARITY_SSH_PUT_DROP=after-go
+[ $PRC = 0 ] && grep -q '^parity: PASS' "$PN.out" && [ "$(wc -l < "$PN/calls.put")" = 2 ] && [ "$(wc -l < "$PN/extracts")" = 1 ]
+check $? "and a connection that drops after go was written does not extract the probe again under the running probe"; [ $PRC = 0 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase put-exit-7 PARITY_SSH_PUT_FAIL=7
+[ $PRC = 1 ] && grep -q 'parity: FAIL: the machine phase failed (exit 7, at: putting the probe' "$PN.out" && [ "$(wc -l < "$PN/calls.put")" = 1 ]
+check $? "a put that fails with another exit than 255 fails the check at once, without a retry"; [ $PRC = 1 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase put-255-always PARITY_SSH_PUT_FAIL=255
+[ $PRC = 1 ] && grep -q 'parity: FAIL: the machine phase failed (exit 255, at: putting the probe' "$PN.out" && [ "$(wc -l < "$PN/calls.put")" = 6 ]
+check $? "a put whose connection never comes back is tried 6 times (the first and 5 retries) and then fails the check"; [ $PRC = 1 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase read-drop PARITY_SSH_READ_DROP=1
+[ $PRC = 0 ] && grep -q '^parity: PASS' "$PN.out" && [ "$(wc -l < "$PN/calls.read")" = 2 ]
+check $? "and the reads of the probe's output are retried the same way"; [ $PRC = 0 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase read-partial PARITY_SSH_READ_DROP=partial
+[ $PRC = 0 ] && grep -q '^parity: PASS' "$PN.out"
+check $? "a read of the probe that drops after part of its output keeps only the retried copy and passes"; [ $PRC = 0 ] || tail -5 "$PN.out" | sed 's/^/      /'
+pcase rc-after PARITY_SSH_RC_DROP=after
+[ $PRC = 0 ] && grep -q '^parity: PASS' "$PN.out"
+check $? "an rc read that drops after printing 0 keeps only the retried 0 and passes"; [ $PRC = 0 ] || tail -5 "$PN.out" | sed 's/^/      /'
 [ "$("$D/parity.sh" --pins)" = "$(printf 'us-east-1 %s\nus-east-2 %s' "$P1" "$P2")" ]; check $? "parity.sh reads the pins from config.json"
 "$here/parity.sh" --pins | grep -qE '^us-east-1 ami-[0-9a-f]{17}$' && "$here/parity.sh" --pins | grep -qE '^us-east-2 ami-[0-9a-f]{17}$' && [ "$("$here/parity.sh" --pins | wc -l)" = 2 ]
 check $? "(and the checked-in config.json pins one image for each of its two regions)"

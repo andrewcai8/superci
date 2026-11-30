@@ -70,13 +70,18 @@ machine() {
   if [ "${SUPERCI_TEST:-}" = 1 ] && [ -n "${PARITY_SSH:-}" ]; then S=$PARITY_SSH; fi
   step "waiting for $ID ($IP) to reach its probe"
   until $S test -d /run/superci-parity 2> /dev/null; do sleep 5; done
+  # A dropped connection (ssh exit 255) is the transport, not the machine: retry it, 5 times; any other exit passes through.
+  PAUSE=10; [ "${SUPERCI_TEST:-}" = 1 ] && PAUSE=${PARITY_RETRY_PAUSE:-$PAUSE}
+  # Each try's output goes to its own file and is printed once the call stops retrying, so a drop mid-output adds nothing.
+  rs() { local n=0 rc; while :; do rc=0; $S "$@" < "${IN:-/dev/null}" > "$tmp/rs.out" || rc=$?; { [ $rc = 255 ] && [ $((++n)) -le 5 ]; } || { cat "$tmp/rs.out"; return $rc; }; sleep "$PAUSE"; done; }
   step "putting the probe on $ID"
-  tar -C "$tmp/put" -cf - agent.py probe.sh | $S 'sudo tar -C /run/superci-parity -xf - --no-same-owner && sudo touch /run/superci-parity/go'
+  tar -C "$tmp/put" -cf "$tmp/put.tar" agent.py probe.sh
+  IN=$tmp/put.tar rs 'test -e /run/superci-parity/go || { sudo tar -C /run/superci-parity -xf - --no-same-owner && sudo touch /run/superci-parity/go; }'
   step "waiting for the probe on $ID to finish"
   until $S test -e /run/superci-parity/rc 2> /dev/null; do sleep 2; done
   step "reading the probe's output from $ID"
-  $S 'cat /run/superci-parity/out' > "$tmp/probe.txt"
-  [ "$($S 'cat /run/superci-parity/rc')" = 0 ] || { echo "parity: the probe failed: $($S 'tail -5 /run/superci-parity/err')"; exit 1; }
+  rs 'cat /run/superci-parity/out' > "$tmp/probe.txt"
+  [ "$(rs 'cat /run/superci-parity/rc')" = 0 ] || { echo "parity: the probe failed: $(rs 'tail -5 /run/superci-parity/err')"; exit 1; }
 }
 if [ "${1:-}" = --machine ]; then machine; exit 0; fi
 if [ "${1:-}" = --pins ]; then pins "$here/config.json"; exit 0; fi

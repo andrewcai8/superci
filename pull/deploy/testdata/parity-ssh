@@ -1,11 +1,30 @@
 #!/bin/bash
 # The parity machine over SSH as release_test.sh needs it (parity.sh, with SUPERCI_TEST=1): the probe it prints is
 # $PARITY_PROBE. With $PARITY_SSH_HANG set, a call never returns, as an ssh to a machine that stopped answering.
+# With $PARITY_SSH_STATE (a directory) set, the machine keeps state in it: the put runs its real command with
+# /run/superci-parity moved to $PARITY_SSH_STATE/run, and every call is counted in $PARITY_SSH_STATE/calls.<kind>.
+# $PARITY_SSH_PUT_FAIL=<n> fails each put with exit n; $PARITY_SSH_PUT_DROP=255 drops the connection on the first put
+# before its command runs, =after-go after the command wrote go; $PARITY_SSH_READ_DROP=1 drops the first read of the
+# probe's output (exit 255), =partial after part of it was printed; $PARITY_SSH_RC_DROP=after drops the first rc read
+# after it printed 0.
 [ -z "${PARITY_SSH_HANG:-}" ] || exec sleep 3600
+S=${PARITY_SSH_STATE:-}
+count() { [ -z "$S" ] || { echo x >> "$S/calls.$1"; wc -l < "$S/calls.$1"; }; }
 case "$*" in
   'test -d /run/superci-parity' | 'test -e /run/superci-parity/rc') exit 0 ;;
-  'sudo tar '*) cat > /dev/null ;;
-  'cat /run/superci-parity/out') cat "$PARITY_PROBE" ;;
-  'cat /run/superci-parity/rc') echo 0 ;;
+  *'sudo tar '*)
+    if [ -z "$S" ]; then cat > /dev/null; exit 0; fi
+    n=$(count put)
+    [ -z "${PARITY_SSH_PUT_FAIL:-}" ] || { cat > /dev/null; exit "$PARITY_SSH_PUT_FAIL"; }
+    [ "$n$PARITY_SSH_PUT_DROP" != 1255 ] || { cat > /dev/null; exit 255; }
+    cmd=${*//\/run\/superci-parity/$S/run}
+    ( sudo() { "$@"; }; tar() { echo x >> "$S/extracts"; command tar "$@"; }; eval "$cmd" ) || exit $?
+    [ "$n$PARITY_SSH_PUT_DROP" != 1after-go ] || exit 255 ;;
+  'cat /run/superci-parity/out')
+    n=$(count read)
+    [ "$n${PARITY_SSH_READ_DROP:-}" != 11 ] || exit 255
+    [ "$n${PARITY_SSH_READ_DROP:-}" != 1partial ] || { o=$(grep -b '^sudo' "$PARITY_PROBE" | head -1 | cut -d: -f1); head -c $((o+8)) "$PARITY_PROBE"; exit 255; }
+    cat "$PARITY_PROBE" ;;
+  'cat /run/superci-parity/rc') echo 0; [ -z "$S" ] || [ "$(count rc)${PARITY_SSH_RC_DROP:-}" != 1after ] || exit 255 ;;
   *) echo "parity-ssh: unexpected $*" >&2; exit 1 ;;
 esac
