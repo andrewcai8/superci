@@ -72,6 +72,10 @@ At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
     fresh read, which then needs no write, so a promotion is written and counted once. A promoted key is checked on as a plain one and can
     still roll back. A due promotion whose key observe sees routed anew (another percent, or taken out) is dropped: it was earned by the old routing.
     `touch STATE_DIR/hold-promotions` (first line: why) holds every promotion; rollbacks, checks and due promotions go on, and `rm` releases them.
+  - A promotion is written only on a verdict at most PROMOTE_MAX_AGE (30 min) old, measured from the check's finish (the RESULT line's `at`): a promotion that
+    a cap, a failed write or a stopped tick left due past that is not written, its key is made due at once (keys.K.due_now, read first by due()), and the next
+    tick checks it first; only its fresh `[ramp: ready]` KEEP is promoted (a KEEP that is not ready drops the stale promotion). Once a promotion is written the
+    key is due at once too: its newly widened sizes are checked on the very next tick, and the notice `due-now` and the promotion's record say so.
 """
 import argparse
 import contextlib
@@ -115,6 +119,7 @@ MIN_FREE_MB = int(os.environ.get("CANARY_MIN_FREE_MB", "3072"))  # under this fr
 ACCOUNT = "243891825325"
 WINDOW_HOURS = os.environ.get("CANARY_WINDOW_HOURS", "24")  # a check judges at most the last day of its key's routing (gate.py --window-hours)
 READY_PY = os.environ.get("CANARY_READY", os.path.join(HERE, "ready.py"))
+PROMOTE_MAX_AGE = 30 * 60  # a promotion is written only on a `KEEP [ramp: ready]` verdict at most this many seconds old, from the check's finish
 READY_TIMEOUT = int(os.environ.get("CANARY_READY_TIMEOUT", "3600"))  # a readiness run reads every key's window; one that hangs past this is stopped
 
 
@@ -907,7 +912,8 @@ def interval(state):
 
 def due(state, t):
     """Listed keys whose check is due at t: first those the fast rule triggered whose check has not begun (keys.K.failfast, the oldest trigger
-    first), then the longest waiting of the rest: never ticked, or interval() after the last tick ended."""
+    first), then those made due at once (make_due: keys.K.due_now, the oldest first), then the longest waiting of the rest: never ticked, or
+    interval() after the last tick ended."""
     e = interval(state)
     ready = []
     for key, k in state["keys"].items():
@@ -916,9 +922,22 @@ def due(state, t):
         ff = k.get("failfast")
         if ff and not ff["checked"]:
             ready.append((0, ff["at"], key))
+        elif k.get("due_now"):
+            ready.append((1, k["due_now"]["at"], key))
         elif k["last"] is None or epoch(k["last"]["at"]) + e <= t:
-            ready.append((1, k["last"]["at"] if k["last"] else "", key))
+            ready.append((2, k["last"]["at"] if k["last"] else "", key))
     return [key for _, _, key in sorted(ready)]
+
+
+def make_due(state, key, why):
+    """Makes the key's check due at once, ahead of every key on its interval: the next tick checks it first (keys.K.due_now, set here, read by due() and cleared
+    by keep() when the check's result is kept). True when it was marked, False when it is not listed or is already due. Said as a `due-now` notice."""
+    k = state["keys"].get(key)
+    if k is None or not k["listed"] or k.get("due_now"):
+        return False
+    k["due_now"] = {"at": iso(now()), "why": why}
+    note(state, key=key, outcome="due-now", text=why)
+    return True
 
 
 def results(file, job):
@@ -952,6 +971,7 @@ def keep(state, key, lines, fallback):
     k = state["keys"][key]
     began = (k["inflight"] or {}).get("at")
     k["inflight"] = None
+    k["due_now"] = None  # a check's result, or its no-check, answers a key made due at once (make_due)
     t = iso(now())
     primary = next((r for r in lines if r["outcome"] in ("verdict", "nocheck", "unset", "unlisted")), None)
     after = next((r for r in lines if r["outcome"] in ("rollback", "gone", "rollback-failed")), None)
@@ -987,11 +1007,19 @@ def keep(state, key, lines, fallback):
         unlist(k)
     elif outcome == "rollback-failed":
         metric(state, "CanaryRollbackFailed", 1, key)
+    elif outcome == "keep" and "@" in k["entry"] and promoted_in_routing(k):
+        pass  # promoted already, and observe has yet to see SUPERCI_JOBS' new entry: this check, made due by the promotion, earns no second one
     elif outcome == "keep" and "@" in k["entry"] and promotable(primary["text"]):
-        state.setdefault("promote", {}).setdefault(key, {"entry": k["entry"], "at": primary["at"], "verdict": primary["text"][:300]})
+        state.setdefault("promote", {})[key] = {"entry": k["entry"], "at": primary["at"], "verdict": primary["text"][:300]}  # the newest verdict stands
     if "@" in k["entry"] and not (outcome == "keep" and promotable(primary["text"])):  # any other verdict (a failed rollback among them) ends a promotion a hold left due
         cancel_promotion(state, key, "its latest check is not [ramp: ready]")
     note(state, key=key, outcome=outcome, text=(after or primary)["text"], out=primary["out"])
+
+
+def promoted_in_routing(k):
+    """Whether the key's entry was promoted since it was routed: its last promotion is of this entry and later than the write that listed it (SINCE)."""
+    last = (k.get("promotions") or [None])[-1]
+    return bool(last) and last["entry"] == k["entry"] and last["at"] >= k["since"]
 
 
 def promotable(verdict):
@@ -1048,6 +1076,14 @@ def held(state):
     return hold_file_reason()
 
 
+def stale_verdict(p):
+    """Whether a due promotion's verdict is older than PROMOTE_MAX_AGE, counted from the finish of the check that gave it (`at`, the RESULT line's time)."""
+    try:
+        return now() - epoch(p["at"]) > PROMOTE_MAX_AGE
+    except (KeyError, ValueError, TypeError):
+        return True  # a verdict whose time cannot be read is not a fresh one
+
+
 def promote():
     """Writes the promotions due (state["promote"]) in one write of SUPERCI_JOBS, then records each. SUPERCI_JOBS is read and written outside
     the state's lock, so observe, whose spend-cap rollback must not queue behind a slow token or write, never waits on a promotion; only tick
@@ -1058,12 +1094,22 @@ def promote():
     - Derived from a fresh read each time, so it converges wherever a run stopped: a key already plain needs no write and is recorded (a
       crash between the write and its record writes once and records once); a key gone from SUPERCI_JOBS (rolled back, or taken out by hand)
       is not promoted, and its due promotion is dropped and said; a read or write that fails leaves them due for the next call.
+    - A promotion whose verdict is over PROMOTE_MAX_AGE old is not written: its key is made due (make_due) and the next tick checks it first.
     - The record is made under the lock against the state as it is then: a promotion observe dropped meanwhile (apply_jobs: the key was
       routed anew) is not recorded."""
     s = load() or empty()
     due_now = dict(s.get("promote") or {})
     if not due_now:
         return
+    stale = {key: p for key, p in due_now.items() if stale_verdict(p)}
+    if stale:  # a verdict too old to promote on: its key is checked again first on the next tick, and only that check's verdict can promote it
+        with transaction() as state:
+            for key, p in stale.items():
+                if (state.get("promote") or {}).get(key) == p:
+                    make_due(state, key, f"its [ramp: ready] verdict of {p['at']} is over {PROMOTE_MAX_AGE // 60} min old, so it is not promoted on it; checked again at once")
+        due_now = {key: p for key, p in due_now.items() if key not in stale}
+        if not due_now:
+            return
     if held(s):
         print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
         return
@@ -1081,7 +1127,7 @@ def promote():
         if held(s):
             print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
             return
-        due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p}
+        due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p and not stale_verdict(p)}  # the read took time: age is judged again
         after = promoted(entries, set(due_now) & listed)
         why = write_jobs(after) if after != entries else None
     with transaction() as state:
@@ -1095,9 +1141,12 @@ def promote():
             if key not in listed:
                 note(state, key=key, outcome="promote-dropped", text=f"{key} left SUPERCI_JOBS before its promotion was written", entry=p["entry"])
                 continue
-            state["keys"][key].setdefault("promotions", []).append({"at": iso(now()), "entry": p["entry"], "verdict": p["verdict"], "before": entries, "after": after})
+            state["keys"][key].setdefault("promotions", []).append({"at": iso(now()), "entry": p["entry"], "verdict": p["verdict"], "before": entries, "after": after,
+                                                                  "due_now": True})
             metric(state, "CanaryPromote", 1, key)
             note(state, key=key, outcome="promoted", entry=p["entry"], text=p["verdict"])
+            # The first hour after a widening is when a break shows (Nov 29: unit-tests' first 3 main runs went red on superci-4cpu): its sizes are checked on the next tick.
+            make_due(state, key, f"promoted from {p['entry']} to the whole job: the sizes it newly runs are checked on the next tick")
 
 
 def budget_left():
@@ -1471,13 +1520,15 @@ def status(state, as_json=False, local=True):
     print(f"capped rollback dry run: {'passed' if cp['ok'] else 'FAILED'} {cp['at']}: {cp['text'][:300]}" if cp else "capped rollback dry run: never run (canaryd.py ready)")
     for key, k in sorted(state["keys"].items()):
         last, check = k.get("last") or {}, k.get("last_check") or {}
-        nxt = "now" if k["listed"] and not last else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
+        nxt = "now" if k["listed"] and (not last or k.get("due_now")) else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
         ff = k.get("failfast")
         if k["listed"] and ff and not ff["checked"]:
             nxt = f"now, first (the fast rule's trigger at {ff['at']}: {ff['failed']} of {ff['runs']} runs on {ff['set']} failed, from {', '.join(ff['sources'][:3])})"
         print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})" + (f", UNTIL {k['until']}" if k.get("until") and not k["listed"] else ""))
         print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
+        if k.get("due_now"):
+            print(f"  due now since {k['due_now']['at']}: {k['due_now']['why']}")
         print(f"  next check: {nxt}; ticks with no check: {k['nocheck']}{'; a check is running since ' + k['inflight']['at'] if k.get('inflight') else ''}")
         if k.get("target"):
             ls = keymap.legs(k['target'])

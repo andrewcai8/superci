@@ -30,7 +30,9 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apptoken  # noqa: E402
@@ -296,12 +298,72 @@ class Cache:
         return v
 
 
+GITHUB_API = "https://api.github.com"
+RAW_TIMEOUT = 60  # seconds a raw read waits on GitHub or its log store
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is the answer, not something to follow: the log's location is a signed URL of another host, which must not be sent the token."""
+
+    def redirect_request(self, *args, **kw):
+        return None
+
+
+def github_api():
+    """The REST API's root: GitHub's, or (SUPERCI_TEST=1 only, as the token command is) the SUPERCI_GITHUB_API the tests serve their stand-in on."""
+    return (os.environ.get("SUPERCI_GITHUB_API") if os.environ.get("SUPERCI_TEST") == "1" else None) or GITHUB_API
+
+
+def raw_log(url, token, allow_http=False):
+    """The text of `GET url` with the token, following one redirect to the location it names without the token (GET /repos/{o}/{r}/actions/jobs/{id}/logs
+    answers 302 to the raw log). No gh CLI, so nothing parses terminal output: gh api 2.8x refuses a log that holds escape sequences
+    (`the response contains terminal escape sequences; pass --allow-escape-sequences`). Raises urllib.error.HTTPError / URLError / OSError, and UnicodeDecodeError."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                                               "User-Agent": "superci-gate"})
+    try:
+        with opener.open(req, timeout=RAW_TIMEOUT) as r:
+            return r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        where = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+        if not where:
+            raise
+    where = urllib.parse.urljoin(url, where)
+    if not where.startswith("https://") and not (allow_http and where.startswith("http://")):
+        raise urllib.error.URLError(f"the log's location is not https: {where.split('?')[0][:80]}")
+    with urllib.request.urlopen(urllib.request.Request(where, headers={"User-Agent": "superci-gate"}), timeout=RAW_TIMEOUT) as r:  # the signed URL: no token to it
+        return r.read().decode("utf-8")
+
+
 class GitHub:
     def __init__(self, repo, cache):
         self.repo, self.cache, self.calls, self.guard = repo, cache, 0, None
 
+    def raw(self, path):
+        """The text of a REST read of repos/{repo}/{path} that answers raw text or a redirect to it (a job's log), over HTTP with the token (apptoken.Auth.bearer):
+        as api(), a refusal a retry will not change stops at once and the rest is tried four times; SystemExit with GitHub's status and words (never the token)."""
+        url = f"{github_api()}/repos/{self.repo}/{path}"
+        token, why = AUTH.bearer(), ""
+        for attempt in range(4):
+            if self.guard is not None:
+                self.guard()  # a read budget (gate.py's ReadBudget) refuses the call before it is made
+            self.calls += 1
+            try:
+                return raw_log(url, token, allow_http=github_api() != GITHUB_API)
+            except urllib.error.HTTPError as e:
+                body = e.read(300).decode("utf-8", "replace") if e.fp else ""
+                why = apptoken._clean(f"HTTP {e.code}: {e.reason}: {body.strip()[:200]}")
+                if 400 <= e.code < 500 and e.code != 429 and not (e.code == 403 and "rate limit" in body.lower()):
+                    break
+            except (urllib.error.URLError, OSError, TimeoutError) as e:  # a connection that dropped, a store that timed out
+                why = apptoken._clean(f"{type(e).__name__}: {str(e)[:200]}")
+            time.sleep(2 ** attempt)
+        raise SystemExit(f"gh api {path}: {why}")
+
     def api(self, path, keep=True, raw=False):
         def fetch():
+            if raw:
+                return self.raw(path)
             for attempt in range(4):
                 if self.guard is not None:
                     self.guard()  # a read budget (gate.py's ReadBudget) refuses the call before it is made
