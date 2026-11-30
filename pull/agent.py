@@ -19,6 +19,7 @@ import json
 import os
 import pwd
 import random
+import select
 import socket
 import ssl
 import struct
@@ -157,9 +158,57 @@ def imds(cfg, path):
     return http_get(NO_PROXY, cfg.imds + path, {"X-aws-ec2-metadata-token": token})
 
 
+class Wire:
+    """One TLS connection to the dispatcher, read by one thread and written by others. OpenSSL takes one call on a
+    connection at a time: a read and a write at once corrupt it, which reads as a break (SSLEOFError) or crashes the
+    process. So every call is non-blocking and made under the lock, and a call that must wait waits outside it."""
+
+    def __init__(self, s, buffered, silence):
+        s.setblocking(False)
+        self.s, self.buf, self.silence, self.lock = s, bytearray(buffered), silence, threading.Lock()
+
+    def call(self, op):
+        deadline = time.monotonic() + self.silence
+        while True:
+            with self.lock:
+                try:
+                    return op()
+                except ssl.SSLWantReadError:
+                    event = select.POLLIN
+                except ssl.SSLWantWriteError:
+                    event = select.POLLOUT
+            left = deadline - time.monotonic()
+            ready = select.poll()
+            ready.register(self.s, event)
+            if left <= 0 or not ready.poll(left * 1000):
+                raise TimeoutError
+
+    def read_exactly(self, n):
+        while len(self.buf) < n:
+            data = self.call(lambda: self.s.recv(1 << 16))
+            if not data:
+                raise EOFError
+            self.buf += data
+        data = bytes(self.buf[:n])
+        del self.buf[:n]
+        return data
+
+    def sendall(self, data):
+        view = memoryview(data)
+        while view:
+            view = view[self.call(lambda: self.s.send(view)):]
+
+    def shutdown(self):
+        with self.lock:
+            self.s.shutdown(socket.SHUT_RDWR)
+
+    def close(self):
+        with self.lock:
+            self.s.close()
+
+
 def upgrade(cfg, doc, path, resume=None):
-    """Opens a connection to the dispatcher, pinned to the listener's key, and upgrades it to frames. Returns the
-    socket and its buffered reader."""
+    """Opens a connection to the dispatcher, pinned to the listener's key, and upgrades it to frames."""
     u = urllib.parse.urlsplit(cfg.listener)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -177,32 +226,28 @@ def upgrade(cfg, doc, path, resume=None):
         if resume:
             head += f"X-Superci-Resume: {resume}\r\n"
         s.sendall(head.encode() + b"\r\n" + doc.encode())
-        rf = s.makefile("rb")
-        status = rf.readline(8192).split()
+        answer = bytearray()
+        while b"\r\n\r\n" not in answer and len(answer) < 1 << 16:
+            data = s.recv(1 << 16)
+            if not data:
+                break
+            answer += data
+        lines, _, frames = bytes(answer).partition(b"\r\n\r\n")
+        lines = lines.split(b"\r\n")
+        status = lines[0].split()
         if len(status) < 2 or not status[1].isdigit():
             raise OSError("no HTTP answer")
         retry_after = None
-        for _ in range(64):
-            line = rf.readline(8192)
-            if line in (b"\r\n", b"\n", b""):
-                break
+        for line in lines[1:]:
             name, _, value = line.decode("latin-1").partition(":")
             if name.strip().lower() == "retry-after":
                 retry_after = retry_after_seconds(value)
         if int(status[1]) != 101:
             raise Refused(int(status[1]), retry_after)
+        return Wire(s, frames, cfg.silence)
     except BaseException:
         s.close()
         raise
-    s.settimeout(cfg.silence)
-    return s, rf
-
-
-def read_exactly(rf, n):
-    data = rf.read(n)
-    if len(data) != n:
-        raise EOFError
-    return data
 
 
 class FirstMessage:
@@ -307,7 +352,7 @@ class Agent:
             try:
                 s.sendall(struct.pack("<BI", typ, len(payload)) + payload)
                 return True
-            except OSError:
+            except (OSError, ValueError):
                 self.sock = None
                 try:
                     s.close()
@@ -506,7 +551,7 @@ class Agent:
                     s = self.sock
                 if s is not None:
                     try:
-                        s.shutdown(socket.SHUT_RDWR)
+                        s.shutdown()
                     except OSError:
                         pass
                 self.woke.set()
@@ -516,7 +561,7 @@ class Agent:
         while not self.finished.wait(self.cfg.ping_every):
             self.send(PING)
 
-    def serve(self, s, rf):
+    def serve(self, s):
         """Reads frames from one connection until it breaks or the dispatcher closes it after the EXIT. Returns whether
         any frame arrived."""
         progressed = False
@@ -525,7 +570,7 @@ class Agent:
                 if self.exit_code is not None and self.exit_sent_on is not s:
                     self.send_exit(s)
                 try:
-                    typ, n = struct.unpack("<BI", read_exactly(rf, 5))
+                    typ, n = struct.unpack("<BI", s.read_exactly(5))
                 except EOFError:
                     if self.exit_sent_on is s:
                         self.delivered = True
@@ -535,9 +580,9 @@ class Agent:
                 if typ == PING and n == 0:
                     continue
                 if typ == PIPE and n <= MAX_PIPE and self.job_started:
-                    self.to_worker(read_exactly(rf, n))
+                    self.to_worker(s.read_exactly(n))
                 elif typ == JOB and n <= MAX_JOB:
-                    payload = read_exactly(rf, n)
+                    payload = s.read_exactly(n)
                     if not self.job_started:
                         self.start_job(payload)
                 else:
@@ -565,7 +610,7 @@ class Agent:
             asked = 0  # the Retry-After of a refusal, a floor under the wait
             resume = f"{self.instance}.{self.token}" if self.token else None
             try:
-                s, rf = upgrade(self.cfg, self.doc, "/work", resume)
+                s = upgrade(self.cfg, self.doc, "/work", resume)
             except Refused as e:
                 log(str(e))
                 if e.status in (403, 410):
@@ -576,7 +621,7 @@ class Agent:
             else:
                 with self.wlock:
                     self.sock = s
-                progressed = self.serve(s, rf)
+                progressed = self.serve(s)
                 with self.wlock:
                     if self.sock is s:
                         self.sock = None

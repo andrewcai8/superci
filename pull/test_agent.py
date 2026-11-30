@@ -394,6 +394,42 @@ class TestJob(AgentCase):
         self.assertLessEqual(sent, agent.OUT_BUDGET)
         self.assertGreater(sent, agent.OUT_BUDGET - agent.OUT_CHUNK - 100)
 
+    def test_no_two_threads_are_inside_one_connection_at_once(self):
+        """OpenSSL takes one call on a connection at a time. A read beside a write corrupts the connection: the agent
+        reads a break (SSLEOFError) that loses the output it writes until it resumes, or the process crashes."""
+        overlaps, inside, guard = [], {}, threading.Lock()
+
+        def watched(name):
+            real = getattr(ssl.SSLSocket, name)
+
+            def call(sock, *args, **kw):
+                if sock.server_side:
+                    return real(sock, *args, **kw)
+                me = threading.get_ident()
+                with guard:
+                    threads = inside.setdefault(id(sock), {})
+                    if any(t != me for t in threads):
+                        overlaps.append(name)
+                    threads[me] = threads.get(me, 0) + 1
+                try:
+                    return real(sock, *args, **kw)
+                finally:
+                    with guard:
+                        threads[me] -= 1
+                        if not threads[me]:
+                            del threads[me]
+            return call
+
+        class Watched(ssl.SSLSocket):
+            pass
+        for name in ("recv", "recv_into", "read", "send", "sendall", "write", "shutdown", "unwrap"):
+            setattr(Watched, name, watched(name))
+
+        with unittest.mock.patch.object(ssl.SSLContext, "sslsocket_class", Watched):
+            _, out = self.run_job(pipe=b"x", OUT=str(1 << 20))
+        self.assertEqual(sorted(set(overlaps)), [], "two threads were inside one connection at once")
+        self.assertEqual(len(out["conn"].output(agent.STDOUT)), 1 + (1 << 20))
+
     def test_pings_go_out_while_it_waits(self):
         seen = threading.Event()
 
@@ -553,11 +589,11 @@ class TestReconnectBackoff(AgentCase):
             calls.append(1)
             if len(calls) != 4:
                 raise OSError("connection refused")
-            return types.SimpleNamespace(close=lambda: None), None
+            return types.SimpleNamespace(close=lambda: None)
         a = agent.Agent(self.config(retry=1, retry_max=15, window=40))
         a.doc, a.instance, a.token = DOC, INSTANCE, "t"
         a.clock, a.sleep, a.jitter = clock.now, clock.sleep, lambda: 1.0
-        a.serve = lambda s, rf: True
+        a.serve = lambda s: True
         with unittest.mock.patch.object(agent, "upgrade", upgrade):
             a.connect_loop()
         self.assertEqual(clock.sleeps[:7], [1, 2, 4, 1, 2, 4, 8])
