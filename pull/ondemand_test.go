@@ -10,14 +10,14 @@ import (
 // m8azn.xlarge spot machines within 18 minutes, and 31 jobs with them (their spot requests read
 // instance-terminated-no-capacity, stamped before the notices reached the listener); the 146 on demand lost none.
 
-// Each type is asked on demand alone, in the size's order and in us-east-1 before us-east-2, before any spot: one on-demand
-// ask over several types would weigh their prices, not the order. The fake EC2 refuses a ClientToken sent again with other
+// With the spot switch off (spotOff, the rollback), each type is asked on demand alone, in the size's order and in us-east-1
+// before us-east-2, before any spot: one on-demand ask over several types would weigh their prices, not the order. The fake EC2 refuses a ClientToken sent again with other
 // overrides, as EC2 does (IdempotentParameterMismatch): the asks of one round sharing a token never reached m8a.
 func TestTheUnitTestsSizesAskEachTypeOnDemandBeforeAnySpot(t *testing.T) {
 	for _, c := range []struct{ label, fast, slow string }{{"superci-8cpu", "m8azn.3xlarge", "m8a.2xlarge"}, {"superci-4cpu", "m8azn.xlarge", "m8a.xlarge"}} {
 		east := map[string]int{c.fast + "/on-demand": 2, c.slow + "/on-demand": 2, c.fast + "/spot": 100, c.slow + "/spot": 100}
 		west := map[string]int{c.fast + "/on-demand": 1, c.slow + "/on-demand": 2, c.fast + "/spot": 100, c.slow + "/spot": 100}
-		sf := launchSet(t, c.label, east, west)
+		sf := launchMix(t, c.label, spotOff, east, west)
 		// the on-demand share is spent (room 0): it bounds none of these
 		got := shapes(sf.Launch(context.Background(), "r1", 8, 0))
 		if want := map[string]int{c.fast + "/on-demand": 3, c.slow + "/on-demand": 4, c.fast + "/spot": 1}; !sameShapes(got, want) {
@@ -53,7 +53,7 @@ func TestTheUnitTestsSizesAskEachTypeOnDemandBeforeAnySpot(t *testing.T) {
 // With every type's on demand out in both regions, the machines still start, on spot.
 func TestAnOnDemandSizeTakesSpotWhenOnDemandIsOutEverywhere(t *testing.T) {
 	spot := map[string]int{"m8a.2xlarge/spot": 100}
-	if got, want := shapes(launchSet(t, "superci-8cpu", spot, maps(spot)).Launch(context.Background(), "r1", 5, 0)), map[string]int{"m8a.2xlarge/spot": 5}; !sameShapes(got, want) {
+	if got, want := shapes(launchMix(t, "superci-8cpu", spotOff, spot, maps(spot)).Launch(context.Background(), "r1", 5, 0)), map[string]int{"m8a.2xlarge/spot": 5}; !sameShapes(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
@@ -65,7 +65,8 @@ func TestAnOnDemandSizeTakesSpotWhenOnDemandIsOutEverywhere(t *testing.T) {
 // listener and the two identity hosts.
 const onDemandQuotaVCPU = 10000 + 4000
 
-var vcpus = map[string]int{"m8a.large": 2, "r8a.large": 2, "m8azn.xlarge": 4, "m8a.xlarge": 4, "r8a.xlarge": 4, "m8azn.3xlarge": 12, "m8a.2xlarge": 8}
+var vcpus = map[string]int{"m8a.large": 2, "r8a.large": 2, "m8azn.xlarge": 4, "m8a.xlarge": 4, "r8a.xlarge": 4, "m7a.xlarge": 4, "r7a.xlarge": 4,
+	"m8azn.3xlarge": 12, "m8a.2xlarge": 8, "r8a.2xlarge": 8, "m7a.2xlarge": 8, "r7a.2xlarge": 8, "m8i.2xlarge": 8, "r8i.2xlarge": 8}
 
 func TestTheOnDemandSizesFitTheAccountsOnDemandQuota(t *testing.T) {
 	c := shippedConfig(t)

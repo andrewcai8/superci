@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -40,6 +41,8 @@ type Metrics struct {
 	// ResumeWaits is the seconds from each resume to its machine's /work this minute, for the sets that keep machines
 	// hibernated (hib.go).
 	ResumeWaits map[string][]float64
+	// Reruns is what the re-runner did this minute (rerun.go): lost jobs, jobs re-run, left as re-run once already, failed requests.
+	Reruns RerunCounts
 	// Identities is the identities online, busy and labeled at GitHub per dispatch size, from the listener's last listing of the
 	// identities group; empty when that listing is older than identityCountFresh or has not yet been made.
 	Identities []IdentityCount
@@ -82,6 +85,10 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 		d("StalledSets", float64(m.Stalled), cwtypes.StandardUnitCount),
 		d("ImageRefused", float64(m.ImageRefused), cwtypes.StandardUnitCount),
 		d("PoolsAtFloor", float64(m.AtFloor), cwtypes.StandardUnitCount),
+		d("LostJobs", float64(m.Reruns.Lost), cwtypes.StandardUnitCount),
+		d("LostJobsReRun", float64(m.Reruns.ReRun), cwtypes.StandardUnitCount),
+		d("LostJobsReRunRefused", float64(m.Reruns.Refused), cwtypes.StandardUnitCount),
+		d("LostJobsReRunErrors", float64(m.Reruns.Errors), cwtypes.StandardUnitCount),
 	}
 	if m.Budget.Known {
 		data = append(data, d("OrgRegistrationRate", m.Budget.OrgRate, cwtypes.StandardUnitCountSecond),
@@ -113,7 +120,25 @@ func metricData(m Metrics, now time.Time) []cwtypes.MetricDatum {
 			d("DispatchIdleMachines", float64(s.Idle), cwtypes.StandardUnitCount, set), d("DispatchRunning", float64(s.Running), cwtypes.StandardUnitCount, set),
 			d("DispatchHandoffs", float64(c.Handoffs), cwtypes.StandardUnitCount, set), d("DispatchRetries", float64(c.Retries), cwtypes.StandardUnitCount, set),
 			d("DispatchResumes", float64(c.Resumes), cwtypes.StandardUnitCount, set), d("DispatchLostJobs", float64(c.Lost), cwtypes.StandardUnitCount, set),
-			d("DispatchDroppedFrames", float64(c.Dropped), cwtypes.StandardUnitCount, set), d("StalledSets", b2f(m.StalledBy[s.Set]), cwtypes.StandardUnitCount, set))
+			d("DispatchDroppedFrames", float64(c.Dropped), cwtypes.StandardUnitCount, set), d("StalledSets", b2f(m.StalledBy[s.Set]), cwtypes.StandardUnitCount, set),
+			// The share of the set's machines on demand: a spot size falls back to on demand only when spot is short, so this is
+			// how dry its pools ran. Read on the dashboard; no alarm reads it. Noticed is its machines whose job runs on after
+			// AWS's notice (DispatchSet.notice).
+			d("DispatchOnDemandShare", float64(s.OnDemand)/math.Max(1, float64(s.Machines)), cwtypes.StandardUnitNone, set),
+			d("DispatchNoticed", float64(s.Noticed), cwtypes.StandardUnitCount, set))
+		kinds := make([]string, 0, len(s.Types))
+		for k := range s.Types {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		for _, k := range kinds { // the running pool by type and lifecycle (Snapshot's Types): the launched mix, for the speed gate
+			typ, lifecycle, _ := strings.Cut(k, "/")
+			if typ == "" || lifecycle == "" {
+				continue // CloudWatch refuses an empty dimension value
+			}
+			data = append(data, d("DispatchMachinesByType", float64(s.Types[k]), cwtypes.StandardUnitCount, set,
+				cwtypes.Dimension{Name: aws.String("Type"), Value: aws.String(typ)}, cwtypes.Dimension{Name: aws.String("Lifecycle"), Value: aws.String(lifecycle)}))
+		}
 		if s.Hibernated > 0 { // a set that keeps no machine hibernated publishes none of these
 			data = append(data, d("HibernatedTarget", float64(s.Hibernated), cwtypes.StandardUnitCount, set),
 				d("HibernatedMachines", float64(s.Asleep), cwtypes.StandardUnitCount, set), d("HibernatingMachines", float64(s.Parking), cwtypes.StandardUnitCount, set),

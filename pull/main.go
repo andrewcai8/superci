@@ -203,6 +203,7 @@ func run(ctx context.Context, f flags) error {
 		tagger: NewTagger(ctx, fleet), budget: NewBudget(cfg.Registration, now), spend: NewSpend(cfg.DailyUSD, cfg.MonthlyUSD, specs, now),
 		rest: rest, client: client, strays: map[string]*Machine{}, reconciled: now}
 	l.rerun = NewRerunner(l.rest, fleet.SpotReclaimed)
+	l.rerun.once, l.rerun.note = claims.Take, fleet.TagLost
 	// The organization's rate is measured from the start, while the sets are set up: it takes two samples 61 s apart.
 	go func() {
 		l.sampleOrg(ctx)
@@ -1423,6 +1424,7 @@ func (l *Listener) metrics() Metrics {
 	cfg := l.config()
 	m.OnDemandFirst = onDemandFirstSets(l.specs())
 	m.ImageRefused = l.fleet.Refused()
+	m.Reruns = l.rerun.TakeCounts()
 	for i, s := range l.sets {
 		waits := s.state.TakeWaits()
 		m.Jobs = append(m.Jobs, s.state.TakeJobs()...)

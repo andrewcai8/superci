@@ -727,8 +727,8 @@ func TestTheTrialsReleaseDrainsTheOldTypeAndKeepsTheCurrentTypesSleepers(t *test
 		t.Fatal(err)
 	}
 	spec := shipped.Sets()[slices.IndexFunc(shipped.Sets(), func(s SetSpec) bool { return s.Name == "superci-8cpu" })]
-	if !slices.Equal(spec.Types, []string{"m8a.2xlarge"}) || len(spec.HibernatedTypes) != 0 {
-		t.Fatalf("the shipped superci-8cpu types %v hibernated_types %v, want m8a.2xlarge alone and no hibernated_types", spec.Types, spec.HibernatedTypes)
+	if spec.Types[0] != "m8a.2xlarge" || slices.Contains(spec.Types, "m8azn.3xlarge") || !slices.Equal(spec.HibernatedTypes, []string{"m8a.2xlarge"}) {
+		t.Fatalf("the shipped superci-8cpu types %v hibernated_types %v, want m8a.2xlarge first, no m8azn.3xlarge, and the reserve on m8a.2xlarge", spec.Types, spec.HibernatedTypes)
 	}
 	sf := hibFleet(t, &zones{})
 	sf.spec = spec

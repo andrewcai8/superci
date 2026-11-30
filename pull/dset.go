@@ -88,6 +88,7 @@ type dmachine struct {
 	since     time.Time // when it last had no connection: launched, adopted after a start, or its connection lost
 	firstWork time.Time // its first /work, which ends its launch's time
 	reclaimed bool      // AWS takes it back: its spot notice came, or EC2 lists it leaving for a spot interruption
+	noticed   bool      // AWS gave notice it takes the machine back while its handed job ran: the job runs on (notice)
 	back      bool      // of the hibernated pool and not yet drawn from it: no supply of the running pool (hib.go)
 	resumed   time.Time // when it was drawn from the hibernated pool and started
 	why       string    // why it ends, once it does
@@ -604,6 +605,37 @@ func (st *DispatchSet) isReclaimed(m *dmachine) bool {
 	return m.reclaimed
 }
 
+// notice takes in AWS's notice that it takes a machine back in about 2 minutes. A machine whose handed job is running keeps
+// it: most jobs end inside the 2 minutes (Nov 26-29, megpt-mono's dispatch jobs: 2.5% of superci-4cpu's running time and 0.7%
+// of superci-8cpu's was more than 110 s before its job's end), so losing the job at the notice failed and re-ran jobs that
+// would have passed. The job is lost only once EC2 lists the machine leaving for the interruption (Leaving) or the machine
+// has been away for the window (Reconcile), each with the reclaim as its re-run's proof. Any other machine is reclaimed now.
+// It says whether the set has the machine.
+func (st *DispatchSet) notice(id string) bool {
+	st.mu.Lock()
+	if m := st.machines[id]; m != nil && !m.reclaimed {
+		if s := st.pairs[id]; s != nil && s.phase == running {
+			first := !m.noticed
+			m.noticed = true
+			st.mu.Unlock()
+			if first {
+				slog.Warn("spot notice: the job runs on", "set", st.spec.Name, "machine", id, "run", s.head.Run, "job", s.head.Name)
+			}
+			return true
+		}
+	}
+	st.mu.Unlock()
+	return st.reclaim(id, "spot notice")
+}
+
+// wasNoticed says whether AWS gave notice it takes a machine back while its job ran.
+func (st *DispatchSet) wasNoticed(id string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	m := st.machines[id]
+	return m != nil && m.noticed
+}
+
 // reclaim takes in that AWS is taking a machine back: its spot notice, or EC2 listing it leaving for a spot
 // interruption. A machine with no job is spent at once. One being paired is spent by its hand-off, which pairs the job
 // again, unless PAIRED has gone: then the job is lost at its handed point. A handed job is lost now, with the reclaim
@@ -860,6 +892,7 @@ func (st *DispatchSet) Reconcile(now time.Time, b dispatchBounds) (end []*Machin
 	for s, why := range st.expired(now, b) {
 		if why == machineLost {
 			if j, ok := jobRef(s.head, s.agent, s.machine); ok {
+				j.Reclaimed = st.wasNoticed(s.machine) // its machine went away after AWS's notice: the reclaim is its proof
 				lost = append(lost, j)
 			}
 		}
@@ -1074,6 +1107,7 @@ type DispatchSnapshot struct {
 	Running     int     `json:"running"`
 	Ending      int     `json:"ending"`
 	OnDemand    int     `json:"on_demand"`
+	Noticed     int     `json:"noticed"` // machines AWS gave notice it takes back whose job runs on (DispatchSet.notice)
 	JobsWaiting int     `json:"jobs_waiting"`
 	OldestJobS  float64 `json:"oldest_job_s"`
 	LaunchS     float64 `json:"launch_s"`
@@ -1107,6 +1141,9 @@ type DispatchSnapshot struct {
 	// the pool warms.
 	Drawable      int            `json:"drawable,omitempty"`
 	DrawableTypes map[string]int `json:"drawable_types,omitempty"`
+	// Types is the running pool's machines (every one not ending and not of the hibernated pool) by "<type>/<lifecycle>": what
+	// a spot size's capacity-optimized ask and its on-demand fallback actually started, for the speed gate to weigh.
+	Types map[string]int `json:"types"`
 }
 
 func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
@@ -1166,6 +1203,15 @@ func (st *DispatchSet) Snapshot(now time.Time) DispatchSnapshot {
 		}
 		if m.Lifecycle == "on-demand" {
 			out.OnDemand++
+		}
+		if m.noticed && !m.reclaimed && m.phase != mEnding {
+			out.Noticed++
+		}
+		if m.phase != mEnding && !m.back && m.Type != "" {
+			if out.Types == nil {
+				out.Types = map[string]int{}
+			}
+			out.Types[m.Type+"/"+m.Lifecycle]++
 		}
 	}
 	if len(st.queue) > 0 {

@@ -84,7 +84,7 @@
       "Resource": "arn:aws:ec2:*:243891825325:instance/*",
       "Condition": {
         "StringEquals": { "aws:ResourceTag/purpose": "superci-pull" },
-        "ForAllValues:StringEquals": { "aws:TagKeys": ["superci-pull-issued", "superci-pull-noticed"] }
+        "ForAllValues:StringEquals": { "aws:TagKeys": ["superci-pull-issued", "superci-pull-noticed", "superci-pull-noticed-runner", "superci-pull-noticed-job"] }
       }
     },
     {

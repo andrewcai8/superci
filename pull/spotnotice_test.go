@@ -89,46 +89,56 @@ func noPipeAfter(t *testing.T, m *peer, what string) {
 	}
 }
 
-func TestAHandedJobWhoseMachinePostsItsSpotNoticeIsLostAtOnceAndReRunOnce(t *testing.T) {
+// A handed job whose machine posts AWS's notice runs on: AWS takes the machine about 2 minutes later, and most jobs end
+// before then. It is lost once EC2 lists the machine leaving for the interruption: at once, with no byte of it to the
+// machine after, its shim's 1, the machine ended, and the reclaim as its re-run's proof.
+func TestAHandedJobWhoseMachinePostsItsSpotNoticeRunsOnAndIsLostOnceEC2ListsItLeaving(t *testing.T) {
 	store := &fakeS3{objects: map[string]string{}}
 	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1", "i-0m2"))
 	m1, s, _ := handOne(t, p, "i-0m1", jobA)
 	m2 := p.machine(t, "i-0m2")
 	waitUntil(t, "the second machine waits", func() bool { return phaseOf(p.st, "i-0m2") == mWaiting })
 	h, describes := noticeServer(p, trusting{})
-	noticed := time.Now()
-	if code := postNotice(h, "i-0m1", instanceAction(noticed.Add(2*time.Minute))); code != http.StatusNoContent {
+	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
 		t.Fatalf("notice: %d, want 204: a dispatch machine's notice is taken", code)
 	}
 	s.send(framePipe, []byte("written after the notice"))
-	if code := exitCode(s.expect(frameExit)); code != 1 {
-		t.Fatalf("the shim's exit %d, want 1 (no TaskResult: its listener fails the job)", code)
+	if typ, _, err := m1.next(3 * time.Second); err != nil || typ != framePipe {
+		t.Fatalf("the noticed machine's next frame: type %d, %v; want the job's bytes: the job runs on", typ, err)
 	}
-	if d := time.Since(noticed); d > time.Second {
-		t.Fatalf("the shim's 1 came %s after the notice, want within a second", d)
+	if err := s.quiet(300 * time.Millisecond); err != nil {
+		t.Fatalf("the job's shim after the notice: %v, want nothing: the job runs on", err)
 	}
-	noPipeAfter(t, m1, "the noticed machine")
-	if err := m2.quiet(300 * time.Millisecond); err != nil {
-		t.Fatalf("the job went to another machine: %v", err)
+	if end, lost := p.st.Reconcile(time.Now(), bounds); len(end) != 0 || len(lost) != 0 || p.st.Snapshot(time.Now()).Noticed != 1 {
+		t.Fatalf("after the notice: end %v, lost %+v, noticed %d; want nothing ended or lost and the machine noticed", end, lost, p.st.Snapshot(time.Now()).Noticed)
 	}
 	if *describes != 0 {
 		t.Fatalf("the notice of a known dispatch machine listed EC2 %d times, want none", *describes)
 	}
-	if code := postNotice(h, "i-0m1", instanceAction(noticed.Add(2*time.Minute))); code != http.StatusNoContent {
-		t.Fatalf("the notice again: %d, want 204", code)
+	listed := time.Now()
+	p.st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}})
+	if code := exitCode(s.expect(frameExit)); code != 1 {
+		t.Fatalf("the shim's exit %d, want 1 (no TaskResult: its listener fails the job)", code)
+	}
+	if d := time.Since(listed); d > time.Second {
+		t.Fatalf("the shim's 1 came %s after the listing, want within a second", d)
+	}
+	s.send(framePipe, []byte("written after the loss"))
+	noPipeAfter(t, m1, "the reclaimed machine")
+	if err := m2.quiet(300 * time.Millisecond); err != nil {
+		t.Fatalf("the job went to another machine: %v", err)
 	}
 	end, lost := p.st.Reconcile(time.Now(), bounds)
 	if len(end) != 1 || end[0].ID != "i-0m1" {
-		t.Fatalf("terminate %v, want the noticed machine, so the job's steps stop", end)
+		t.Fatalf("terminate %v, want the reclaimed machine, so the job's steps stop", end)
 	}
 	want := JobRef{Owner: "acme", Repo: "mono", RunID: 7, Name: "unit", Runner: "superci-id-4cpu-17", Instance: "i-0m1"}
-	if len(lost) != 1 || named(lost[0]) != want {
-		t.Fatalf("lost %+v, want %+v once", lost, want)
+	if len(lost) != 1 || named(lost[0]) != want || !lost[0].Reclaimed {
+		t.Fatalf("lost %+v, want %+v once, with the reclaim as proof", lost, want)
 	}
 	if _, later := p.st.Reconcile(time.Now().Add(4*time.Minute), bounds); len(later) != 0 {
 		t.Fatalf("lost again at the window: %+v", later)
 	}
-	// Before AWS takes the machine EC2 proves no reclaim, and the run may complete first: the job carries its proof.
 	if got := reRuns(t, append(lost, lost...)); len(got) != 1 {
 		t.Fatalf("re-ran %v, want the job once", got)
 	}
@@ -137,10 +147,57 @@ func TestAHandedJobWhoseMachinePostsItsSpotNoticeIsLostAtOnceAndReRunOnce(t *tes
 	}
 }
 
+// A noticed job that ends on its machine before AWS takes it is done: its exit code goes to its shim, and nothing is lost
+// or re-run, even when EC2 lists the machine leaving after.
+func TestASpotNoticeLetsTheRunningJobFinishOnItsMachine(t *testing.T) {
+	store := &fakeS3{objects: map[string]string{}}
+	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1"))
+	m1, s, _ := handOne(t, p, "i-0m1", jobA)
+	h, _ := noticeServer(p, trusting{})
+	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
+		t.Fatalf("notice: %d, want 204", code)
+	}
+	m1.send(frameExit, i32(0))
+	if code := exitCode(s.expect(frameExit)); code != 0 {
+		t.Fatalf("the shim's exit %d, want the job's own 0", code)
+	}
+	p.st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}})
+	if _, lost := p.st.Reconcile(time.Now(), bounds); len(lost) != 0 {
+		t.Fatalf("lost %+v, want none: the job ended on its machine", lost)
+	}
+	if _, later := p.st.Reconcile(time.Now().Add(4*time.Minute), bounds); len(later) != 0 {
+		t.Fatalf("lost at the window %+v, want none", later)
+	}
+}
+
+// A noticed job whose machine goes away with no listing of the reclaim is lost at the window, as any machine away is, and
+// carries the notice as its re-run's proof, so it is re-run once with no EC2 proof to read.
+func TestANoticedJobWhoseMachineGoesAwayIsLostAtTheWindowWithItsProof(t *testing.T) {
+	store := &fakeS3{objects: map[string]string{}}
+	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1"))
+	m1, _, _ := handOne(t, p, "i-0m1", jobA)
+	h, _ := noticeServer(p, trusting{})
+	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
+		t.Fatalf("notice: %d, want 204", code)
+	}
+	m1.conn.Close()
+	waitUntil(t, "the machine is away", func() bool { st := p.st; st.mu.Lock(); defer st.mu.Unlock(); return st.machines["i-0m1"].wire == nil })
+	if _, lost := p.st.Reconcile(time.Now().Add(time.Minute), bounds); len(lost) != 0 {
+		t.Fatalf("lost within the window: %+v", lost)
+	}
+	_, lost := p.st.Reconcile(time.Now().Add(4*time.Minute), bounds)
+	if len(lost) != 1 || !lost[0].Reclaimed {
+		t.Fatalf("lost %+v, want the job once at the window, with the notice as proof", lost)
+	}
+	if got := reRuns(t, lost); len(got) != 1 {
+		t.Fatalf("re-ran %v, want the job once", got)
+	}
+}
+
 // A notice that comes past the handed point but before the job goes live, while its hand-off still waits to send the
 // job's bytes, loses the job as a later one would: the shim gets exit code 1, not a connection ended with its 1 held,
 // and the machine gets none of the job's bytes.
-func TestASpotNoticeBeforeAHandedJobGoesLiveGivesItsShimExitCodeOne(t *testing.T) {
+func TestAReclaimBeforeAHandedJobGoesLiveGivesItsShimExitCodeOne(t *testing.T) {
 	store := &fakeS3{objects: map[string]string{}}
 	hooked := &hookedClaims{Claims: &Claims{store: store, bucket: "claims"}}
 	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1"))
@@ -165,16 +222,15 @@ func TestASpotNoticeBeforeAHandedJobGoesLiveGivesItsShimExitCodeOne(t *testing.T
 	s := <-sending
 	phase := func() sessionPhase { p.st.mu.Lock(); defer p.st.mu.Unlock(); return s.phase }
 	waitUntil(t, "the job is handed", func() bool { return phase() == running })
-	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
-		t.Fatalf("notice: %d, want 204", code)
-	}
-	// A loss the notice made on the spot has ended the shim's wire before the hand-off goes on.
-	waitUntil(t, "the notice is taken in", func() bool { return phase() != over || s.shimWire().draining.Load() })
+	_ = h
+	p.st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}})
+	// A loss the reclaim made on the spot has ended the shim's wire before the hand-off goes on.
+	waitUntil(t, "the reclaim is taken in", func() bool { return phase() != over || s.shimWire().draining.Load() })
 	s.wm.Unlock()
 	if code := exitCode(sh.expect(frameExit)); code != 1 {
 		t.Fatalf("the shim's exit %d, want 1", code)
 	}
-	noPipeAfter(t, m1, "the noticed machine")
+	noPipeAfter(t, m1, "the reclaimed machine")
 	// The hand-off reports the loss just after the shim's 1 goes out.
 	var lost []JobRef
 	waitUntil(t, "the job is lost", func() bool {
@@ -187,9 +243,9 @@ func TestASpotNoticeBeforeAHandedJobGoesLiveGivesItsShimExitCodeOne(t *testing.T
 	}
 }
 
-// A job a restarted dispatcher adopted is its machine's before the machine rejoins it: the machine's notice loses it
-// at once, and the machine, which cannot rejoin after, ends.
-func TestAnAdoptedJobWhoseMachinePostsItsSpotNoticeBeforeRejoiningIsLostAtOnce(t *testing.T) {
+// A job a restarted dispatcher adopted is its machine's before the machine rejoins it: EC2 listing the machine leaving for
+// a spot interruption loses it at once, and the machine, which cannot rejoin after, ends.
+func TestAnAdoptedJobWhoseMachineEC2ListsLeavingBeforeRejoiningIsLostAtOnce(t *testing.T) {
 	store := &fakeS3{objects: map[string]string{}}
 	p := startDispatcher(t, store, identityTags(), spotSet("i-0m1"))
 	_, _, token := handOne(t, p, "i-0m1", jobA)
@@ -200,15 +256,12 @@ func TestAnAdoptedJobWhoseMachinePostsItsSpotNoticeBeforeRejoiningIsLostAtOnce(t
 	if s.code != 101 {
 		t.Fatalf("resume: %d", s.code)
 	}
-	h, _ := noticeServer(p, trusting{})
-	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
-		t.Fatalf("notice: %d, want 204", code)
-	}
+	p.st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}})
 	if code := exitCode(s.expect(frameExit)); code != 1 {
 		t.Fatalf("exit %d, want 1", code)
 	}
 	if m := p.machine(t, "i-0m1", resumeHeader, "i-0m1."+token); m.code != http.StatusGone {
-		t.Fatalf("the noticed machine's resume: %d, want 410", m.code)
+		t.Fatalf("the reclaimed machine's resume: %d, want 410", m.code)
 	}
 	if _, lost := p.st.Reconcile(time.Now(), bounds); len(lost) != 1 || len(reRuns(t, lost)) != 1 {
 		t.Fatalf("lost %+v: want the job, re-run once", lost)
@@ -398,11 +451,17 @@ func TestANoticeFromAnotherInstanceOrStaleOrUnsignedChangesNothing(t *testing.T)
 	if _, lost := p.st.Reconcile(time.Now(), bounds); len(lost) != 0 {
 		t.Fatalf("lost %+v, want none", lost)
 	}
+	if n := p.st.Snapshot(time.Now()).Noticed; n != 0 {
+		t.Fatalf("%d machines noticed, want none", n)
+	}
 	if code := postNotice(h, "i-0m1", instanceAction(time.Now().Add(2*time.Minute))); code != http.StatusNoContent {
 		t.Fatalf("the machine's own current notice: %d, want 204", code)
 	}
-	if code := exitCode(s.expect(frameExit)); code != 1 {
-		t.Fatalf("exit %d, want 1", code)
+	if n := p.st.Snapshot(time.Now()).Noticed; n != 1 {
+		t.Fatalf("%d machines noticed after the machine's own notice, want 1", n)
+	}
+	if err := s.quiet(200 * time.Millisecond); err != nil {
+		t.Fatalf("after the machine's own notice the job's shim: %v, want nothing: the job runs on", err)
 	}
 }
 
@@ -562,6 +621,7 @@ func TestAReclaimDoesNotWaitOnAMachineWriteThatBlocks(t *testing.T) {
 				if known, err := d.Notice(InstanceDocument{InstanceID: "i-0m1", Region: "us-east-1"}, instanceAction(start.Add(2*time.Minute)), start); !known || err != nil {
 					t.Fatalf("notice: known %v, err %v", known, err)
 				}
+				st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}}) // the job runs on until EC2 lists the reclaim
 			} else {
 				st.Leaving([]*Machine{{ID: "i-0m1", State: "shutting-down", Reclaimed: true}})
 			}

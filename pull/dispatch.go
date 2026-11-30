@@ -508,8 +508,8 @@ const (
 // Notice takes in a dispatch machine's word, from the request's verified identity document, that AWS takes it back:
 // action is IMDS's spot/instance-action, {"action": "terminate", "time": "2026-11-27T19:08:14Z"}. It says whether the
 // instance is a machine of a dispatch set, and refuses a notice that is not current or comes from an on-demand
-// machine, which AWS does not reclaim. The reclaim acts on the
-// document's instance alone (DispatchSet.reclaim).
+// machine, which AWS does not reclaim. It acts on the document's instance alone (DispatchSet.notice): a running job
+// runs on, and any other machine is reclaimed.
 func (d *Dispatcher) Notice(doc InstanceDocument, action string, now time.Time) (known bool, err error) {
 	for _, st := range d.sets {
 		known, spot := st.spotMachine(doc.InstanceID)
@@ -522,7 +522,7 @@ func (d *Dispatcher) Notice(doc InstanceDocument, action string, now time.Time) 
 		if err := currentNotice(action, now); err != nil {
 			return true, err
 		}
-		st.reclaim(doc.InstanceID, "spot notice")
+		st.notice(doc.InstanceID)
 		return true, nil
 	}
 	return false, nil

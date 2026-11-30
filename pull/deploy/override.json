@@ -10,9 +10,12 @@
       "types": [
         "m8azn.xlarge",
         "m8a.xlarge",
-        "r8a.xlarge"
+        "r8a.xlarge",
+        "m7a.xlarge",
+        "r7a.xlarge"
       ],
       "on_demand": true,
+      "spot": true,
       "dispatch": true,
       "hibernated": 0
     },
@@ -22,9 +25,15 @@
       "max": 900,
       "disk_gb": 80,
       "types": [
-        "m8a.2xlarge"
+        "m8a.2xlarge",
+        "r8a.2xlarge",
+        "m7a.2xlarge",
+        "r7a.2xlarge",
+        "m8i.2xlarge",
+        "r8i.2xlarge"
       ],
       "on_demand": true,
+      "spot": true,
       "dispatch": true,
       "hibernated": 0
     }

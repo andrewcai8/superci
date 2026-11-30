@@ -282,7 +282,8 @@ def H(name, pin, **kw):
     """A hibernated pool's template: one version on the pin, hibernation configured and an encrypted root (the data hib.go makes)."""
     return {"id": "lt-" + name, "name": name, "tags": tags(("superci-pull-deployment", "superci-pull"), ("superci-pull-mode", "dispatch")),
             "default": 1, "latest": 1, "versions": {"1": dict({"image": pin}, **kw)}}
-HIBS = {"superci-4cpu": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge"], "superci-8cpu": ["m8a.2xlarge"]}
+HIBS = {"superci-4cpu": ["m8azn.xlarge", "m8a.xlarge", "r8a.xlarge", "m7a.xlarge", "r7a.xlarge"],
+        "superci-8cpu": ["m8a.2xlarge", "r8a.2xlarge", "m7a.2xlarge", "r7a.2xlarge", "m8i.2xlarge", "r8i.2xlarge"]}
 def hibs():
     """The hibernated pool's templates of deploy/override.json, as the listener makes them in each region (the live set)."""
     for r, pin in (("us-east-1", p1), ("us-east-2", p2)):
@@ -407,7 +408,7 @@ W clean; W 'hibs()'
 # keeps them, so check notes each and passes. --commit reads the commit's override, not this checkout's.
 : > "$FAKE_AWS/calls.log"
 out=$(TC --commit "$OFF" 2>&1); rc=$?
-[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && ! grep -qF "retired" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 6 ] &&
+[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && ! grep -qF "retired" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 10 ] &&
   grep -qF "note  us-east-1 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge): kept for the next turn-on of the pool: its size superci-4cpu keeps no hibernated pool (hibernated 0 or not a dispatch size) but still launches m8azn.xlarge" <<< "$out" &&
   grep -qF "note  us-east-2 superci-pull-superci-4cpu-hib-r8a.xlarge (" <<< "$out" && ! grep -q "note  .*superci-8cpu-hib" <<< "$out" && grep -qF "ok    us-east-1 superci-pull-superci-8cpu-hib-m8a.2xlarge v1 (\$Default): image $P1" <<< "$out" &&
   grep -qF "launch templates ok: all" <<< "$out"
@@ -419,7 +420,7 @@ ok "a kept hibernated template is not checked before an upload either" TC --pre-
 W 'w["us-east-1"]["templates"].append(H("superci-pull-superci-4cpu-hib-r7i.xlarge", "'$P1'"))'
 out=$(TC --commit "$OFF" 2>&1); rc=$?
 [ $rc != 0 ] && grep -qF "FAIL  us-east-1 superci-pull-superci-4cpu-hib-r7i.xlarge (lt-superci-pull-superci-4cpu-hib-r7i.xlarge, default v1, latest v1) is retired: r7i.xlarge is not one of the types of its size superci-4cpu; delete it by hand: aws --profile ci-runners ec2 delete-launch-template --region us-east-1 --launch-template-id lt-superci-pull-superci-4cpu-hib-r7i.xlarge" <<< "$out" &&
-  [ "$(grep -c '^FAIL' <<< "$out")" = 1 ] && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 6 ]
+  [ "$(grep -c '^FAIL' <<< "$out")" = 1 ] && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 10 ]
 check $? "templates.sh --commit still fails a template of a type that left a size whose hibernated is 0, with its delete line, and keeps the rest as notes"; [ $rc != 0 ] || echo "$out" | tail -5 | sed 's/^/      /'
 W clean; W 'hibs()'
 # A type that left its size (superci-8cpu's m8azn.3xlarge, for its instance-type trial): the template the old release made stays in EC2, and is
@@ -522,7 +523,7 @@ out=$(RT --commit "$OFF" 2>&1); rc=$?
   grep -qF "refused  us-east-1 superci-pull-superci-4cpu-hib- (lt-superci-pull-superci-4cpu-hib-): its name is not" <<< "$out" &&
   grep -qF "refused  us-east-1 superci-pull-superci-4cpu-hib-r8a.xlarge (lt-superci-pull-superci-4cpu-hib-r8a.xlarge): r8a.xlarge is a type its size superci-4cpu still launches" <<< "$out" &&
   grep -qF "refused  us-east-2 superci-pull-superci-4cpu-hib-m8azn.xlarge (lt-superci-pull-superci-4cpu-hib-m8azn.xlarge): m8azn.xlarge is a type its size superci-4cpu still launches" <<< "$out" &&
-  grep -qF "retire: 2 deleted, 10 refused" <<< "$out"
+  grep -qF "retire: 2 deleted, 14 refused" <<< "$out"
 check $? "templates.sh retire refuses a name outside superci-pull-, a name no set of the config owns, and a template of a type its set still launches (a pool turned off), and deletes only the old type's"; [ $rc = 0 ] || echo "$out" | tail -12 | sed 's/^/      /'
 refused_alive=0
 for n in odd-name superci-pull-superci-96cpu-hib-m8a.xlarge superci-pull-superci-96cpu superci-pull-superci-4cpu-hib- superci-pull-superci-4cpu-hib-r8a.xlarge superci-pull-superci-4cpu-hib-m8azn.xlarge superci-pull-superci-4cpu-hib-m8a.xlarge; do
@@ -646,6 +647,19 @@ python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["Statement"]=[
 cp "$L0/bin/RELEASE.json" "$T/released.canary"; : > "$FAKE_AWS/calls.log"; rm -f "$R/listener/bin/RELEASE.json"
 refuses "release.sh refuses when the listener's role lacks a Canary statement" "the listener role lacks or differs in CanaryReads (listener-policy.json); run pull/deploy/canary-iam.sh --dry-run, then canary-iam.sh" "$D/release.sh" "$R" "$here/testdata/ssh"
 cmp -s "$L0/bin/RELEASE.json" "$T/released.canary" && ! grep -q 's3 cp .*s3://superci-pull-243891825325' "$FAKE_AWS/calls.log"; check $? "and uploaded nothing"
+rm "$FAKE_AWS/role-policy.json"
+# A dispatch job a spot reclaim takes is kept on its machine's tags (rerun.go's TagLost), so a restart re-runs it: a role that may not
+# write superci-pull-noticed-runner and superci-pull-noticed-job is refused before any upload, with the IAM step that grants them.
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))
+for s in d["Statement"]:
+    if s["Sid"] == "TagAMachineIssuedOrNoticed":
+        s["Condition"]["ForAllValues:StringEquals"]["aws:TagKeys"] = ["superci-pull-issued", "superci-pull-noticed"]
+print(json.dumps(d))' "$here/listener-policy.json" > "$FAKE_AWS/role-policy.json"
+cp "$L0/bin/RELEASE.json" "$T/released.tags"; : > "$FAKE_AWS/calls.log"; rm -f "$R/listener/bin/RELEASE.json"
+refuses "release.sh refuses when the listener's role may not write a lost job's tags" "run pull/deploy/canary-iam.sh --dry-run --also TagAMachineIssuedOrNoticed" "$D/release.sh" "$R" "$here/testdata/ssh"
+cmp -s "$L0/bin/RELEASE.json" "$T/released.tags" && ! grep -q 's3 cp .*s3://superci-pull-243891825325' "$FAKE_AWS/calls.log" &&
+  grep -q 'iam simulate-principal-policy .*ec2:CreateTags' "$FAKE_AWS/calls.log"
+check $? "and uploaded nothing, on the answer of IAM's simulator for ec2:CreateTags"
 rm "$FAKE_AWS/role-policy.json"
 ok "cache/deploy/release.sh releases the cache, through cache/deploy/up.sh" "$W/pull/cache/deploy/release.sh" "$R"
 [ "$(cat "$FAKE_AWS/lambda/us-east-2/superci-pull-cache-mirror")" = "$(python3 -I -c 'import base64,hashlib,sys; print(base64.b64encode(hashlib.sha256(open(sys.argv[1],"rb").read()).digest()).decode())' "$R/cache/bin/pullcache-lambda-arm64.zip")" ]
@@ -860,8 +874,8 @@ cp "$here/override.json" "$HOV"; git -C "$W" -c user.name=t -c user.email=t@t co
 git -C "$W" push -q -f "$T/origin.git" "$SHIP:refs/heads/main"
 cp "$here/testdata/parity-probe.txt" "$T/probe.txt"
 out=$(TC --commit "$SHIP" 2>&1); rc=$?
-[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 8 ] && grep -qF "launch templates ok: all" <<< "$out"
-check $? "templates.sh --commit of the shipped override passes the pool's 8 templates as notes"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
+[ $rc = 0 ] && ! grep -q '^FAIL' <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 22 ] && grep -qF "launch templates ok: all" <<< "$out"
+check $? "templates.sh --commit of the shipped override passes the pool's 22 templates as notes (5 types of superci-4cpu and 6 of superci-8cpu, in 2 regions)"; [ $rc = 0 ] || echo "$out" | tail -8 | sed 's/^/      /'
 rm -rf "$T/ship"; cp -r "$R" "$T/ship"; rm -f "$T/ship/listener/bin/RELEASE.json"
 printf '{"commit":"%s","built":"2026-11-25T00:00:00Z"}\n' "$SHIP" > "$T/ship/REVISION"
 printf '#!/bin/sh\n# %s\ncase "$1" in -version) echo %s ;; -validate) cat > /dev/null; echo valid ;; esac\n' "$SHIP" "$SHIP" > "$T/ship/listener/bin/superci-pull"
@@ -870,9 +884,9 @@ cp "$here/override.json" "$T/ship/listener/config/config.json"
 : > "$FAKE_AWS/calls.log"
 out=$(env TEMPLATES_TRIES=1 SSH="$here/testdata/ssh" "$D/release.sh" "$T/ship" "$here/testdata/ssh" 2>&1); rc=$?
 [ $rc = 0 ] && grep -qF "release verified: listener" <<< "$out" && ! grep -q 'FAIL' <<< "$out" && [ "$(json "$RELEASED" commit)" = "$SHIP" ] && [ "$(deletes)" = 0 ] &&
-  grep -qF "retire: 0 deleted, 8 refused" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 8 ] &&
+  grep -qF "retire: 0 deleted, 22 refused" <<< "$out" && [ "$(grep -c 'kept for the next turn-on of the pool' <<< "$out")" = 22 ] &&
   grep -qF "note  us-east-2 superci-pull-superci-8cpu-hib-m8a.2xlarge (lt-superci-pull-superci-8cpu-hib-m8a.2xlarge): kept for the next turn-on of the pool" <<< "$out"
-check $? "release.sh of the shipped override, with the pool's templates in EC2, retires none, passes verify-release.sh, and notes the 8 it kept"; [ $rc = 0 ] || echo "$out" | tail -14 | sed 's/^/      /'
+check $? "release.sh of the shipped override, with the pool's templates in EC2, retires none, passes verify-release.sh, and notes the 22 it kept"; [ $rc = 0 ] || echo "$out" | tail -14 | sed 's/^/      /'
 kept=0
 for r in us-east-1 us-east-2; do
   for n in superci-pull-superci-4cpu-hib-m8azn.xlarge superci-pull-superci-4cpu-hib-m8a.xlarge superci-pull-superci-4cpu-hib-r8a.xlarge superci-pull-superci-8cpu-hib-m8a.2xlarge; do

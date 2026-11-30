@@ -87,8 +87,8 @@ func launchSet(t *testing.T, label string, regions ...map[string]int) *SetFleet 
 }
 
 // twoTypes8cpu gives superci-8cpu the two types the tests of the launch order, the on-demand ask and the hibernated pool were
-// written against (m8azn.3xlarge, then m8a.2xlarge). The shipped superci-8cpu is one type while its instance-type trial runs
-// (TestTheShippedSuperci8cpuIsTheInstanceTypeTrial), and a test of the mechanism over two types must not move with it.
+// written against (m8azn.3xlarge, then m8a.2xlarge). The shipped superci-8cpu is spot over six types
+// (TestTheShippedSuperci8cpuIsSpotOverItsDiversifiedList), and a test of the mechanism over two types must not move with it.
 func twoTypes8cpu(spec *SetSpec) {
 	if spec.Name == "superci-8cpu" {
 		spec.Types = []string{"m8azn.3xlarge", "m8a.2xlarge"}
@@ -131,8 +131,14 @@ func shapes(ms []*Machine) map[string]int {
 
 // The mixes superci-4cpu and superci-8cpu shipped until Nov 28, when they began to ask on demand first: on_demand_first
 // and spot_first still mean what they did, for the spot that comes back later.
-func onDemandFirstMix(s *SetSpec) { s.OnDemand, s.OnDemandFirst, s.SpotFirst = false, 1, 0 }
-func spotFirstMix(s *SetSpec)     { s.OnDemand, s.OnDemandFirst, s.SpotFirst = false, 0, 1 }
+func onDemandFirstMix(s *SetSpec) {
+	s.Spot, s.OnDemand, s.OnDemandFirst, s.SpotFirst = false, false, 1, 0
+}
+func spotFirstMix(s *SetSpec) { s.Spot, s.OnDemand, s.OnDemandFirst, s.SpotFirst = false, false, 0, 1 }
+
+// spotOff is a shipped size with its spot switch off (Nov 29): the on_demand path it shipped on from Nov 28, which it keeps
+// beside spot so one field rolls it back.
+func spotOff(s *SetSpec) { s.Spot = false }
 
 func TestSuperci4cpuAsksM8aznOnDemandBeforeASlowerSpotType(t *testing.T) {
 	thin := map[string]int{"m8azn.xlarge/spot": 1, "m8azn.xlarge/on-demand": 100, "m8a.xlarge/spot": 100, "r8a.xlarge/spot": 100}
@@ -195,27 +201,25 @@ func TestSuperci8cpuAsksM8aznSpotThenM8aSpotAndNeverM8aznOnDemand(t *testing.T) 
 	}
 }
 
-// The shipped superci-8cpu, as the listener loads it (deploy/override.json over config.json): m8a.2xlarge alone, on demand, a
-// dispatch size, and a pool cap that holds the warm-first pool v5 sized at 242 for the Nov 26 peak. The built-in config says
-// the same. It is one type, not the unit-tests mix of m8azn.3xlarge (12 vCPU, $1.24 an hour) then m8a.2xlarge, for the 8 vCPU
-// instance-type trial (typetrial.py): boot and job time are the floor of a single-use machine, so $/job follows the hourly
-// price, and a second type would put a share of the legs on one that is not the one measured. Its hibernated pool is that
-// one type too (no hibernated_types), so the reserve is m8a.2xlarge's. The mix returns, or the trial type stays, by the
-// trial's verdict.
-func TestTheShippedSuperci8cpuIsTheInstanceTypeTrial(t *testing.T) {
+// The shipped superci-8cpu, as the listener loads it (deploy/override.json over config.json): spot over m8a.2xlarge, then
+// r8a, m7a, r7a, m8i and r8i.2xlarge (Nov 29: the list scored 9 of 10 for spot capacity in us-east-1 and 8 to 9 in us-east-2
+// where m8a.2xlarge alone scored 1 to 3), on demand behind it, a dispatch size, and a pool cap that holds the warm-first pool
+// v5 sized at 242 for the Nov 26 peak. The built-in config says the same. m8a.2xlarge leads: it is the type the 8 vCPU
+// instance-type trial measured (typetrial.py), and the type the routed reserve keeps (hibernated_types).
+func TestTheShippedSuperci8cpuIsSpotOverItsDiversifiedList(t *testing.T) {
 	builtin, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := shippedConfig(t)
 	s := c.Sizes["superci-8cpu"]
-	if want := []string{"m8a.2xlarge"}; !slices.Equal(s.Types, want) || !s.OnDemand || s.SpotFirst != 0 || s.OnDemandFirst != 0 || !s.Dispatch || len(s.HibernatedTypes) != 0 {
-		t.Fatalf("superci-8cpu: types %v on_demand %v spot_first %d on_demand_first %d dispatch %v hibernated_types %v; want the trial type %v alone, on_demand, dispatch, no hibernated_types",
-			s.Types, s.OnDemand, s.SpotFirst, s.OnDemandFirst, s.Dispatch, s.HibernatedTypes, want)
+	if want := []string{"m8a.2xlarge", "r8a.2xlarge", "m7a.2xlarge", "r7a.2xlarge", "m8i.2xlarge", "r8i.2xlarge"}; !slices.Equal(s.Types, want) || !s.Spot || !s.OnDemand || s.SpotFirst != 0 || s.OnDemandFirst != 0 || !s.Dispatch || len(s.HibernatedTypes) != 0 {
+		t.Fatalf("superci-8cpu: types %v spot %v on_demand %v spot_first %d on_demand_first %d dispatch %v hibernated_types %v; want %v, spot with on_demand behind it, dispatch, no hibernated_types (no reserve ships)",
+			s.Types, s.Spot, s.OnDemand, s.SpotFirst, s.OnDemandFirst, s.Dispatch, s.HibernatedTypes, want)
 	}
 	for _, l := range []string{"superci-4cpu", "superci-8cpu"} {
-		if b, o := builtin.Sizes[l], c.Sizes[l]; b.OnDemand != o.OnDemand || b.Max != o.Max || !slices.Equal(b.Types, o.Types) {
-			t.Fatalf("%s: built in on_demand %v max %d types %v, shipped on_demand %v max %d types %v", l, b.OnDemand, b.Max, b.Types, o.OnDemand, o.Max, o.Types)
+		if b, o := builtin.Sizes[l], c.Sizes[l]; b.OnDemand != o.OnDemand || b.Spot != o.Spot || b.Max != o.Max || !slices.Equal(b.Types, o.Types) {
+			t.Fatalf("%s: built in on_demand %v spot %v max %d types %v, shipped on_demand %v spot %v max %d types %v", l, b.OnDemand, b.Spot, b.Max, b.Types, o.OnDemand, o.Spot, o.Max, o.Types)
 		}
 	}
 	for h, cap := range c.Pools["superci-8cpu"].Cap {

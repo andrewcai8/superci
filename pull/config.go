@@ -98,6 +98,13 @@ type SizeConfig struct {
 	// of 28 us-east-1 m8azn.xlarge spot machines within 18 minutes, and 31 jobs with them; the 146 on demand lost none. A
 	// size sets at most one of on_demand, on_demand_first and spot_first.
 	OnDemand bool `json:"on_demand"`
+	// Spot asks every type's spot first, in one capacity-optimized-prioritized ask over the whole list in its order, and
+	// then on demand, type by type in that order, for what spot could not start, whatever on_demand_share: a size whose
+	// list is diverse enough that a reclaim takes a share of it, not all of it (Nov 29 placement scores: 9 of 10 for the
+	// shipped lists where one type alone scored 1 to 3), and whose jobs a reclaim takes are re-run once (rerun.go). It
+	// wins over on_demand, which a size keeps beside it: spot false puts the size back on on_demand's path, so one field
+	// rolls it back. A size with spot sets neither on_demand_first nor spot_first. The hibernated pool stays on demand.
+	Spot bool `json:"spot"`
 	// Dispatch serves the size from the identity plane (dispatch.go): no scale set and no registration, and each machine
 	// takes its one job from the dispatcher.
 	Dispatch bool `json:"dispatch"`
@@ -316,6 +323,9 @@ func (c Config) validate() error {
 		if s.OnDemand && (s.OnDemandFirst > 0 || s.SpotFirst > 0) {
 			return fmt.Errorf("config: size %s: on_demand asks every type on demand first, so on_demand_first and spot_first are 0", label)
 		}
+		if s.Spot && (s.OnDemandFirst > 0 || s.SpotFirst > 0) {
+			return fmt.Errorf("config: size %s: spot asks every type's spot first and then each on demand, so on_demand_first and spot_first are 0", label)
+		}
 		if s.Dispatch && s.Split != 1 {
 			return fmt.Errorf("config: size %s: a dispatch size is one set (split 1): its identities name the size, not a set of it", label)
 		}
@@ -391,10 +401,11 @@ type SetSpec struct {
 	// DiskMBps and DiskIOPS are SizeConfig's (0 for the defaults: RootVolume says what a machine gets).
 	DiskMBps, DiskIOPS int
 	Types              []string
-	// OnDemandFirst, SpotFirst, OnDemand and Dispatch are SizeConfig's.
+	// OnDemandFirst, SpotFirst, OnDemand, Spot and Dispatch are SizeConfig's.
 	OnDemandFirst int
 	SpotFirst     int
 	OnDemand      bool
+	Spot          bool
 	Dispatch      bool
 	Hibernated    int // SizeConfig's: the machines the set keeps hibernated behind its running pool
 	HibMBps       int // SizeConfig's hibernated_mbps (0 for 1,000): hibVolume says what a hibernated machine's root gets
@@ -455,7 +466,7 @@ func (c Config) Sets() []SetSpec {
 				name = l + "-" + strconv.Itoa(k+1)
 			}
 			out = append(out, SetSpec{Name: name, Label: l, Index: k, Split: s.Split, CPU: s.CPU,
-				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Dispatch: s.Dispatch, Hibernated: s.Hibernated, HibMBps: s.HibernatedMBps, HibernatedTypes: s.HibernatedTypes})
+				Max: int(math.Ceil(float64(s.Max) / float64(s.Split))), DiskGB: s.DiskGB, DiskMBps: s.DiskMBps, DiskIOPS: s.DiskIOPS, Types: s.Types, OnDemandFirst: s.OnDemandFirst, SpotFirst: s.SpotFirst, OnDemand: s.OnDemand, Spot: s.Spot, Dispatch: s.Dispatch, Hibernated: s.Hibernated, HibMBps: s.HibernatedMBps, HibernatedTypes: s.HibernatedTypes})
 		}
 	}
 	return out

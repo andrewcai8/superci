@@ -16,8 +16,9 @@
 #      actions/archive.list (the action archives the runner reads instead of downloading them: README, "Action archives"), is sealed (its user, its key
 #      and cloud-init's record of the boot removed, so the image boots as the pin does) and stopped, and create-image makes
 #      the candidate, tagged superci-pull-image-candidate=<build> only.
-#   3. The candidate is proved on machines of the largest hibernating type the sets use (IMAGE_SETS, default
-#      superci-2cpu, superci-4cpu and superci-8cpu: RAM plus the set's disk_gb gives the encrypted root's size), launched together:
+#   3. The candidate is proved on machines of the largest hibernating type the sets' reserves use (IMAGE_SETS, default
+#      superci-2cpu, superci-4cpu and superci-8cpu; a size's hibernated_types in override.routed.json, else its types: RAM plus
+#      the set's disk_gb gives the encrypted root's size), launched together:
 #        - one with HibernationOptions.Configured, which is hibernated and resumed, and must come back with the boot id it
 #          had and the memory it held (EC2 refuses the hibernate for a minute or two after a launch: retried), and one more
 #          of the sets' smallest hibernating type (by RAM), proved the same way, when that is another type: the agent sizes
@@ -49,6 +50,8 @@ A="aws --profile ci-runners"
 R=us-east-1
 OUR=$CI_RUNNERS_ACCOUNT
 CONFIG=$here/config.json
+# The reserve's types: a size's hibernated_types in the routed override (the reserve a re-route restores), else its types.
+RESERVE=$here/deploy/override.routed.json
 SETUP=$here/deploy/image-setup.sh
 ACTIONS=$here/deploy/image-actions.sh
 ALIST=$here/actions/archive.list
@@ -249,18 +252,20 @@ build_candidate() {
 size() {
   local types
   types=$(without_aws_env python3 -I -c 'import json,sys
-c = json.load(open(sys.argv[1]))
-print(" ".join(sorted({t for s in sys.argv[2:] for t in c["sizes"][s]["types"]})))' "$CONFIG" $SETS) || fail "config.json has no size among: $SETS"
+c, r = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+def kept(s): return r.get("sizes", {}).get(s, {}).get("hibernated_types") or c["sizes"][s]["types"]
+print(" ".join(sorted({t for s in sys.argv[3:] for t in kept(s)})))' "$CONFIG" "$RESERVE" $SETS) || fail "config.json has no size among: $SETS"
   # shellcheck disable=SC2086
   $A ec2 describe-instance-types --region $R --instance-types $types --output json < /dev/null > "$tmp/types.json" || fail "describe-instance-types failed"
-  without_aws_env python3 -I - "$CONFIG" "$tmp/types.json" $SETS << 'PY'
+  without_aws_env python3 -I - "$CONFIG" "$tmp/types.json" "$RESERVE" $SETS << 'PY'
 import json, math, sys
 c = json.load(open(sys.argv[1]))
 info = {t["InstanceType"]: t for t in json.load(open(sys.argv[2]))["InstanceTypes"]}
+reserve = json.load(open(sys.argv[3])).get("sizes", {})
 best = small = None
-for s in sys.argv[3:]:
+for s in sys.argv[4:]:
     spec = c["sizes"][s]
-    for t in spec["types"]:
+    for t in reserve.get(s, {}).get("hibernated_types") or spec["types"]:
         i = info.get(t)
         if i is None or not i.get("HibernationSupported"):
             print("image: note: %s of %s does not hibernate (EC2 lists no hibernation for it)" % (t, s), file=sys.stderr)
