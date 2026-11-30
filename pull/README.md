@@ -776,12 +776,12 @@ name `superci-4cpu` and `superci-8cpu`.
   ready machine, since each job's own replacement launches cold and is ready one launch time later. It is
   `meter.burst`'s count without its hold.
 - **Per size.** The rule is quantile 0.95 over 30 minutes; `by_size` tunes one size's `quantile` and `window_minutes`
-  over it. `superci-8cpu` ships 0.99 over 60 minutes, `superci-4cpu` the rule's own (Replay, below).
+  over it. `superci-4cpu` ships 0.90 over 30 minutes and `superci-8cpu` 0.95 over 30 (Nov 29: the idle-cost replay; 0.95/30 and 0.99/60 before).
 - **Up at once.** A pool short of need is raised to it on that tick.
-- **Down with hysteresis.** The pool falls only once need has stayed below it for `down_after_seconds` (900), and then by
+- **Down with hysteresis.** The pool falls only once need has stayed below it for `down_after_seconds` (300; 900 before Nov 29), and then by
   at most `down_step` (25%) of itself, at least one machine, every `down_every_seconds` (60). It never goes below need.
   The gaps between one push's runs and the tail of a queue therefore do not flap it. Each machine ended and launched
-  again costs a boot for nothing. From 40 machines with no job coming, the pool is 30 after 15 minutes and 9 after 20.
+  again costs a boot for nothing. From 40 machines with no job coming, the pool is 30 after 5 minutes and 9 after 10 (300 s; with 900 s it was 15 and 20).
 - **Idle.** `idle_after_seconds` makes the pool 0 once the set has had no job for that long. It ships at 0 (off).
 - **Bounds.** The pool stays within `pools.<label>` for the hour. The floor counts only while a job came within the
   window, and a lowered cap bounds the pool on the next tick.
@@ -812,10 +812,13 @@ name `superci-4cpu` and `superci-8cpu`.
   |---|---|---|---|---|---|---|---|
   | superci-8cpu | pin 30 | 45.5 | 52.2 | 52.3 / 48.9 | 3,600 h, $1,753 | 0.0272 | 1.50x |
   | superci-8cpu | 0.95 over 30 m (#113) | 3.3 | 42.8 | 40.5 / 51.7 | 8,374 h, $4,077 | 0.0439 | 2.42x |
-  | superci-8cpu | **0.99 over 60 m (shipped)** | 3.3 | **26.5** | 21.6 / 50.6 | 11,234 h, $5,469 | 0.0537 | **2.96x** |
+  | superci-8cpu | 0.99 over 60 m (shipped until Nov 29) | 3.3 | **26.5** | 21.6 / 50.6 | 11,234 h, $5,469 | 0.0537 | **2.96x** |
   | superci-4cpu | pin 25 | 36.4 | 43.1 | 43.3 / 41.1 | 3,557 h, $1,469 | 0.0401 | 2.66x |
-  | superci-4cpu | **0.95 over 30 m (shipped)** | 3.3 | **40.1** | 39.8 / 41.2 | 7,496 h, $3,095 | 0.0653 | **4.33x** |
+  | superci-4cpu | 0.95 over 30 m (shipped until Nov 29) | 3.3 | **40.1** | 39.8 / 41.2 | 7,496 h, $3,095 | 0.0653 | **4.33x** |
   | superci-4cpu | 0.99 over 60 m | 3.3 | 35.1 | 33.6 / 37.6 | 9,935 h, $4,103 | 0.0807 | 5.35x |
+
+  Shipped from Nov 29: 0.90 over 30 m (4cpu) and 0.95 over 30 m (8cpu) with `down_after_seconds` 300, from the idle-cost replay
+  (v4/idlecost: full-move 4+8 $0.0304 -> $0.0257 a job; queue p90 1.7 s / 0.1 s on a median day, 8cpu p99 12 -> 24 s).
 
   - With no reserve a job that finds the pool empty waits a cold boot, so the tail sits near one boot. On superci-4cpu it
     is a few bursts larger than any of the hour before (17:54Z's 497 jobs on a Friday, twice its hour's peak): no

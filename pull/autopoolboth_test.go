@@ -69,30 +69,31 @@ func TestBothSizesFollowDemandInBothOverridesAndTheShippedOneKeepsNoReserve(t *t
 	}
 }
 
-// As shipped, a burst's pool is held past the window main's pool rule measures, each size by its own rule, and every
-// machine of it launches cold. superci-4cpu holds 15 minutes past its 30-minute window, then steps down by a quarter;
-// superci-8cpu measures 60 minutes, so 46 minutes on it still holds the whole burst.
+// As shipped, a burst's pool is held past the 30-minute window both sizes measure, every machine of it launches cold, and
+// it steps down by a quarter once need has stayed below it for 300 s: 31 minutes on and 35 minutes on still hold the whole
+// burst, and at 36 minutes the first step (10 to 8) has been taken.
 func TestAShippedSetHoldsItsBurstsPoolByItsOwnRuleAndTopsItUpCold(t *testing.T) {
 	t0 := time.Now().Add(-time.Hour)
 	l, sets := shippedListener(t, t0)
 	for _, d := range sets {
-		arriveAt(d, 20, t0)
+		arriveAt(d, 10, t0)
 	}
 	l.setPools(t0)
 	for label, d := range sets {
-		if snap := d.Snapshot(t0); snap.Pool != 20 {
-			t.Fatalf("%s: pool %d at the burst, want its 20", label, snap.Pool)
+		if snap := d.Snapshot(t0); snap.Pool != 10 {
+			t.Fatalf("%s: pool %d at the burst, want its 10", label, snap.Pool)
 		}
 		resume, _, cold := d.Plan(t0)
-		if len(resume) != 0 || cold != 20 {
-			t.Fatalf("%s: resumed %d and launched %d cold, want none resumed and 20 cold: the shipped reserve is 0", label, len(resume), cold)
+		if len(resume) != 0 || cold != 10 {
+			t.Fatalf("%s: resumed %d and launched %d cold, want none resumed and 10 cold: the shipped reserve is 0", label, len(resume), cold)
 		}
 	}
 	want := map[time.Duration]map[string]int{
-		31 * time.Minute: {"superci-4cpu": 20, "superci-8cpu": 20},
-		46 * time.Minute: {"superci-4cpu": 15, "superci-8cpu": 20},
+		31 * time.Minute: {"superci-4cpu": 10, "superci-8cpu": 10},
+		35 * time.Minute: {"superci-4cpu": 10, "superci-8cpu": 10},
+		36 * time.Minute: {"superci-4cpu": 8, "superci-8cpu": 8},
 	}
-	for at := 15 * time.Second; at <= 46*time.Minute; at += 15 * time.Second {
+	for at := 15 * time.Second; at <= 36*time.Minute; at += 15 * time.Second {
 		l.setPools(t0.Add(at))
 		for label, n := range want[at] {
 			if snap := sets[label].Snapshot(t0.Add(at)); snap.Pool != n {

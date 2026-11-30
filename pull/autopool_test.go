@@ -243,8 +243,8 @@ func TestAutopoolIsOffAsBuiltInAndOnForBothSizesAsShipped(t *testing.T) {
 		t.Fatalf("shipped autopool names %v, want superci-4cpu and superci-8cpu", got)
 	}
 	r := s.AutoPool
-	if r.Quantile != 0.95 || r.WindowMinutes != 30 || r.DownAfterSeconds != 900 || r.DownStep != 0.25 || r.DownEverySeconds != 60 || r.IdleAfterSeconds != 0 {
-		t.Fatalf("shipped autopool %+v, want the replay's: quantile 0.95, window 30 m, down after 900 s by 25%% a 60 s, no idle_after", r)
+	if r.Quantile != 0.95 || r.WindowMinutes != 30 || r.DownAfterSeconds != 300 || r.DownStep != 0.25 || r.DownEverySeconds != 60 || r.IdleAfterSeconds != 0 {
+		t.Fatalf("shipped autopool %+v, want the replay's: quantile 0.95, window 30 m, down after 300 s by 25%% a 60 s, no idle_after", r)
 	}
 	if len(s.Auto.Sizes) != 0 {
 		t.Fatalf("shipped autoscale names %v: autopool ships alone (README, The running pool follows demand)", s.Auto.Sizes)
