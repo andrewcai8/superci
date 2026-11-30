@@ -1,0 +1,12 @@
+{
+ "groups": [
+  {
+   "keys": [
+    "verify-android-owner/journey",
+    "verify-android-owner/plan"
+   ],
+   "why": "verify-android-owner.yml: plan looks the APK cache up on its fleet and skips the macOS build on a hit; journey restores it with fail-on-cache-miss on its own fleet (a miss fails the job; nothing neutral to fall back on)."
+  }
+ ],
+ "megpt": "59b4bdbd034"
+}

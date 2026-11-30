@@ -133,6 +133,7 @@ EXEMPT = {
 AUDITED_PY = {
     "gate.py": "a delegating tool (kind delegates): AWS only through timeline.aws, which is --profile ci-runners after the check",
     "apptoken.py": "reads the GitHub token through deploy/ssh.sh, an entry point with its own check, whose profile needs the environment",
+    "coroute.py": "pure: reads coroute.json and its arguments (argparse, json, os, sys), starts no process and makes no AWS call",
 }
 # Inline Python (a heredoc run with `exec python3 -I -`) that starts a subprocess, with the one call it may make: the checked words.
 INLINE_SUBPROCESS = {"deploy/templates.sh": "subprocess.run(A + "}
