@@ -747,7 +747,7 @@ class TestRenewal(AgentCase):
         self.dispatcher(handler)
         self.dotenv(WANT=str(len(msg)), HOLD=self.hold)
         self.start(renew_every=0.02)
-        wait_for(lambda: self.agent is not None and hasattr(self.agent, "threads"), "the job to start")
+        wait_for(lambda: self.agent is not None and hasattr(self.agent, "threads") and self.agent.job_taken.is_set(), "the job's threads to start")
         wait_for(lambda: not self.agent.threads[3].is_alive(), "the renewals to stop")
         open(self.hold, "w").close()
         self.finish()
@@ -786,7 +786,7 @@ class TestRenewalLimits(AgentCase):
         self.dispatcher(handler)
         self.dotenv(WANT=str(len(msg)), HOLD=self.hold)
         self.start(**start)
-        wait_for(lambda: self.agent is not None and hasattr(self.agent, "threads"), "the job to start")
+        wait_for(lambda: self.agent is not None and hasattr(self.agent, "threads") and self.agent.job_taken.is_set(), "the job's threads to start")
 
     def test_renewal_stops_once_the_worker_has_exited(self):
         self.held_job(f"https://127.0.0.1:{self.runsvc.server_port}/abc/")
