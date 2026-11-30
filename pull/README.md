@@ -1248,7 +1248,27 @@ set `stopped`, it sends every key `SUPERCI_JOBS` lists back to Blacksmith in tha
 each key's check schedule, without waiting for the `superci-pull-spend-capped` alarm, which stays as a second route. A `/state` it cannot read
 rolls nothing back and is kept as `cap_check.error` and counted in `CanaryCapStateUnreadable`. `canaryd.py observe --dry-run --listener-state FILE`
 prints the rollback it would make and writes nothing. `--jobs-file FILE` (a JSON array of `SUPERCI_JOBS` entries, only with `--dry-run`) stands in for the
-read of the variable, so a dry run before any key is routed shows the rollback of a real key list with no App token; an unreadable or malformed file exits 1. A third timer runs `canaryd.py ready` an hour after the last one ended: `tools/gate/ready.py`, the readiness check of a re-route
+read of the variable, so a dry run before any key is routed shows the rollback of a real key list with no App token; an unreadable or malformed file exits 1.
+After that, `observe` runs the fast rule: a key's check comes round about every 2.5 hours at 49 keys, so a key that breaks on superci (an image or tool
+regression) would fail PRs that long. Each minute it reads the last 15 minutes of the listener's own `listener.jsonl` (`CANARY_LISTENER_LOG`, read from its end;
+no GitHub read) and judges each routed key's superci legs (keymap.py's `legs`, matched by the record's workflow file and name) per runner size (`set`) and per
+run, not per leg: one broken PR fails many legs of one run, and a size can break alone. A run failed when any of its legs failed (`conclusion` success or failure;
+a cancelled leg is left out; a path-filtered leg that ends success in seconds is a success run). A source is a failed run's PR (its `refs/pull/<N>` ref, or the PR
+a merge queue's branch names), else its run (job.record has no head SHA), so one broken PR, however often pushed, is one source; a machine is the failed leg's `inst`.
+- **Trigger:** at least 3 failed runs of one size, at least 25% of that size's completed runs, from at least 3 sources, on at least 3 machines. It judges
+  nothing: the key's check is due at once (`keys.K.failfast` in the state; a `failfast-trigger` note with the counts and sources), and the next tick runs
+  gate.py on it before any other key. gate.py compares superci with Blacksmith on the same commits and excuses what both fleets fail (a broken main). A key
+  triggered is not triggered again until that check has begun, and then only by a run that failed after it began.
+- **Direct rollback, the emergency path:** at least 5 failed runs of one size, at least 80% of its runs, from at least 3 sources, on at least 3 machines. The
+  rollback is the tick's own: `canary.sh rollback KEY TEXT` (the same `remove`, read-again, RESULT lines and notice) and `keep()` (the state's rollback,
+  `CanaryRollback`), and a promotion due for the key is dropped. No rollback starts past 150 s into the run, so the last one ends inside the unit's 5 minutes.
+
+The window starts no earlier than the write that listed the key. A log it cannot read (missing, a directory, rotated under the read) triggers and rolls back
+nothing and is kept as `failfast_check.error` and counted in `CanaryFailfastUnreadable`; a read the 64 MB cap (`CANARY_FAILFAST_MAX_MB`) stopped inside the
+window is kept as `failfast_check.reached: false`; a routed key keys.json does not resolve is skipped and counted in `failfast_check.skipped`.
+`observe --dry-run [--listener-log FILE]` prints what it would trigger and roll back and writes nothing.
+
+A third timer runs `canaryd.py ready` an hour after the last one ended: `tools/gate/ready.py`, the readiness check of a re-route
 ([its gates](tools/gate/README.md#readiness-of-a-re-route-readypy)), over each key's window (its SINCE to when it left `SUPERCI_JOBS`, or to
 now), for `CANARY_READY_KEYS` in `superci-canary-ready.service` (empty: every key the state knows). Its verdict is the state's `ready`, a
 line of `status`, and `ReadyVerdict` (1 READY, 0 NOT READY), with ready.py's cost line (report-only) beside it. Before each run it proves the capped rollback without

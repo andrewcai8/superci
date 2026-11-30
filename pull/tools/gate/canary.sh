@@ -59,6 +59,7 @@
 #   GATE_ALSO_LEGS           more legs of the job, one `WORKFLOW=PATTERN` a line, when the job's legs are in several workflows' runs (keymap.py's `legs`; gate.py --also-leg).
 #   GATE_SHARE_TICK=<epoch>  the canaryd tick this check is one of: the gate shares the tick's listing of the workflow and judges finished runs (gate.py --share-tick).
 #   GATE_WINDOW_HOURS=<h>   judge at most the last h hours (gate.py --window-hours).
+#   canary.sh rollback JOB TEXT                      # canaryd.py observe's fast rule: JOB's key leaves SUPERCI_JOBS as a verdict of harm would take it (RESULT lines, ON_ROLLBACK)
 # A re-route by hand uses the same token and the same fallback, with no watch, no aws and no actions token:
 #   pull/tools/gate/canary.sh set '["test-go","unit-tests@50"]'    # SUPERCI_JOBS := that JSON array of entries: a job, or a job@10, job@50 or job@90 (any other @ is refused)
 #   pull/tools/gate/canary.sh unset                                # delete SUPERCI_JOBS: every job back to Blacksmith
@@ -243,7 +244,38 @@ jobs_helper() { # set JSON | unset: the operator's re-route, on the same token a
   read_jobs 1 && after=$jobs_val || after=unset
   echo "SUPERCI_JOBS was $now, now $after"
 }
-case "${1:-}" in set | unset) jobs_helper "$@"; exit $? ;; esac
+harm() { # job verdict code out listed: the job is to go back to Blacksmith: its key leaves SUPERCI_JOBS, and the RESULT line and the notice say how that went (the gate's verdict, and canaryd.py's fast rule)
+  local job=$1 verdict code=$3 out=$4 listed=$5
+  verdict=$(head -c 300 <<<"$2" | scrub)
+  if remove "$job"; then
+    if [ "$rb_state" = done ]; then # an unset variable means someone else already sent every job back: nothing was rolled back here
+      result rollback "$job" "$verdict" "$code" "$out" "$rb_before" "$rb_after"
+      notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary rolled $job back to Blacksmith: $verdict. SUPERCI_JOBS was $rb_before, now $rb_after"
+      [ "${STOP_ON_ROLLBACK:-0}" = 1 ] && stop=1 # after the rest of this tick's jobs have been checked
+    else
+      result gone "$job" "$verdict" "$code" "$out"
+    fi
+  else
+    result rollback-failed "$job" "${rb_fail:-ROLLBACK FAILED}" "$code" "$out" "$listed"
+    notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary could NOT roll $job back, it is still on superci: $verdict. ${rb_fail:-ROLLBACK FAILED} SUPERCI_JOBS is $listed"
+  fi
+}
+rollback_helper() { # JOB TEXT: canaryd.py's fast rule (the key's superci legs failing far beyond any normal rate) sends JOB back, by the rollback a gate verdict of harm makes: the same read of SUPERCI_JOBS, write, RESULT lines and notice. 1 when the write could not be made
+  local job=${1:-} text=${2:-} listed rc
+  [ $# -eq 2 ] && [[ $job != *@* || $job =~ ^[^@]+@(10|50|90)$ ]] || { echo "usage: $0 rollback JOB TEXT (JOB: a SUPERCI_JOBS entry)" >&2; return 2; }
+  get_vt 3 || [ "$personal_ok" = 1 ] || { nocheck "$job" "no variables token, no rollback ($(vt_why))"; return 1; }
+  read_jobs 3; rc=$?; listed=$jobs_val
+  case $rc in
+    0) ;;
+    1) result unset "$job" ""; echo "SUPERCI_JOBS already unset"; return 0 ;;
+    *) nocheck "$job" "SUPERCI_JOBS unread, no rollback"; return 1 ;;
+  esac
+  jq -e --arg k "${job%%@*}" "$key_listed" <<<"$listed" > /dev/null || { result unlisted "$job" ""; echo "$job is no longer in SUPERCI_JOBS"; return 0; }
+  result verdict "$job" "$text" 3 ""
+  harm "$job" "$text" 3 "" "$listed"
+  [ -z "$rb_fail" ]
+}
+case "${1:-}" in set | unset) jobs_helper "$@"; exit $? ;; rollback) shift; rollback_helper "$@"; exit $? ;; esac
 since=$1 until=$2; shift 2
 for job in "$@"; do # a JOB with an @ is a split, and a split is the job's name then @10, @50 or @90
   [[ $job != *@* ]] || [[ $job =~ ^[^@]+@(10|50|90)$ ]] || { echo "refusing: JOB $job: a split job is its name then @10, @50 or @90" >&2; exit 2; }
@@ -299,21 +331,7 @@ while [ "$(date -u +%s)" -lt "$until_s" ]; do
       echo "$(date -u +%TZ) $job: $verdict (exit $code, $out)"
       result verdict "$job" "$verdict" "$code" "$out"
     fi
-    if [ $code -eq 3 ]; then
-      verdict=$(head -c 300 <<<"$verdict" | scrub)
-      if remove "$job"; then
-        if [ "$rb_state" = done ]; then # an unset variable means someone else already sent every job back: nothing was rolled back here
-          result rollback "$job" "$verdict" "$code" "$out" "$rb_before" "$rb_after"
-          notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary rolled $job back to Blacksmith: $verdict. SUPERCI_JOBS was $rb_before, now $rb_after"
-          [ "${STOP_ON_ROLLBACK:-0}" = 1 ] && stop=1 # after the rest of this tick's jobs have been checked
-        else
-          result gone "$job" "$verdict" "$code" "$out"
-        fi
-      else
-        result rollback-failed "$job" "${rb_fail:-ROLLBACK FAILED}" "$code" "$out" "$listed"
-        notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary could NOT roll $job back, it is still on superci: $verdict. ${rb_fail:-ROLLBACK FAILED} SUPERCI_JOBS is $listed"
-      fi
-    fi
+    [ $code -eq 3 ] && harm "$job" "$verdict" "$code" "$out" "$listed"
   done
   [ "$stop" = 1 ] && exit 3
   [ "${ONCE:-0}" = 1 ] && break

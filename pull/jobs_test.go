@@ -85,6 +85,23 @@ func TestARedeliveredCompletionMakesNoSecondRecord(t *testing.T) {
 	}
 }
 
+// A machine runs one job today, so its job's record says it was the machine's first (machine_job 1), and a redelivered
+// completion counts no second job; the canary's fast rule will read the index once a machine runs several.
+func TestASingleUseMachinesJobIsItsFirst(t *testing.T) {
+	s, recs := jobRan(t, t0.Add(-time.Minute), t0, t0, t0.Add(time.Minute), "Succeeded")
+	if len(recs) != 1 || recs[0].MachineJob != 1 {
+		t.Fatalf("records %+v", recs)
+	}
+	if lines := capture(t, func() { tlJobRecord(recs[0], t0) }); lines[0]["machine_job"] != float64(1) {
+		t.Errorf("event: %v", lines[0])
+	}
+	again := &scaleset.RunnerScaleSetMessage{JobCompletedMessages: []*scaleset.JobCompleted{{Result: "Succeeded", RunnerName: "set-i-0000", JobMessageBase: jobBase("guid-1", time.Time{})}}}
+	s.Observe(again, t0.Add(2*time.Minute))
+	if m := s.machineOf("set-i-0000"); m == nil || m.Jobs != 1 {
+		t.Errorf("after a redelivery the machine counts %+v", m)
+	}
+}
+
 // A job whose machine the listener no longer holds (it restarted, and EC2 stopped listing the machine) still has a
 // record, with no machine and no cost: the gate needs its times, not its price.
 func TestAJobWithNoMachineStillHasItsRecord(t *testing.T) {
@@ -95,7 +112,7 @@ func TestAJobWithNoMachineStillHasItsRecord(t *testing.T) {
 		t.Fatalf("%+v", rec)
 	}
 	lines := capture(t, func() { tlJobRecord(rec[0], t0) })
-	if _, has := lines[0]["type"]; has || lines[0]["wall_ms"] != float64(3000) {
+	if _, has := lines[0]["type"]; has || lines[0]["wall_ms"] != float64(3000) || lines[0]["machine_job"] != nil {
 		t.Errorf("event: %v", lines[0])
 	}
 }
