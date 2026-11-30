@@ -95,7 +95,7 @@ class Listener(unittest.TestCase):
             os.makedirs(d)
         for name, body in {"gh": GH, "crash": CRASH, "aws": AWS, "sleep": "#!/bin/sh\nexec /bin/sleep 0.1\n"}.items():
             self.write(os.path.join(self.bin, name), body, 0o755)
-        for f in ("canary.sh", "canaryd.py", "keymap.py", "readmodel.py", "keys.json"):
+        for f in ("canary.sh", "canaryd.py", "keymap.py", "readmodel.py", "keys.json", "coroute.py", "coroute.json"):
             if os.path.exists(os.path.join(HERE, f)):  # (a tree from before the key map has the first two)
                 shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(self.root, "timeline", "apptoken.py"))
@@ -1020,6 +1020,23 @@ class FailFast(Listener):
         self.assertIn(("unit-tests", "promote-cancelled"), outcomes)
         self.assertEqual(self.canaryd("observe").returncode, 0)
         self.assertEqual(len(self.writes()), 1, "a second run finds it gone and writes nothing")
+
+    def test_the_direct_rollback_of_one_co_routed_member_takes_every_member_in_one_write_and_leaves_other_keys(self):
+        self.env["CANARY_COROUTE"] = os.path.join(self.tmp, "groups.json")
+        self.write(self.env["CANARY_COROUTE"], json.dumps({"groups": [{"keys": ["unit-tests", "verify-tools"], "why": "a cache handoff"}]}))
+        self.route('["test-go","unit-tests@50","verify-tools@50"]')
+        self.canaryd("observe")
+        self.log(*self.broken())
+        p = self.canaryd("observe")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.jobs(), '["test-go"]', "unit-tests and its partner verify-tools leave; test-go, in no group, stays")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        s = self.state()
+        self.assertEqual({k: s["keys"][k]["listed"] for k in ("test-go", "unit-tests", "verify-tools")}, {"test-go": True, "unit-tests": False, "verify-tools": False})
+        notes = [e for e in s["recent"] if e["outcome"] == "coroute-rollback"]
+        self.assertEqual(len(notes), 1, [e["outcome"] for e in s["recent"]])
+        self.assertEqual((notes[0]["key"], notes[0]["keys"]), ("unit-tests", ["verify-tools"]))
+        self.assertIn("[unit-tests, verify-tools]", notes[0]["text"])
 
     def test_three_failed_runs_of_one_pr_trigger_nothing_and_three_sources_trigger_the_check_not_a_rollback(self):
         self.log(*[x for i in range(3) for x in self.run_of(self.pr(300), 7000 + i, 1, 1)], *[x for i in range(4) for x in self.run_of(self.pr(310 + i), 7200 + i, 0, 1)])
@@ -2076,6 +2093,157 @@ class PromoteFresh(Listener):
         s = self.state()
         self.assertEqual(D.due(s, D.now()), [], "checked after its promotion, the key is on its interval")
         self.assertFalse(s["keys"]["unit-tests"].get("due_now"))
+
+
+class CoRoute(Listener):
+    """Keys that hand data through a fleet-local cache share a fleet (coroute.json: verify-android-owner's plan and journey; journey restores the APK cache with
+    fail-on-cache-miss). Nov 29: plain-world-bake's bundle-tests was routed to superci while bake stayed on Blacksmith and failed on the cache miss; megpt #40149 has
+    since given that miss a neutral way out, so that pair is in no group."""
+
+    PLAN, JOURNEY = "verify-android-owner/plan", "verify-android-owner/journey"
+    GROUP = "[verify-android-owner/journey, verify-android-owner/plan]"
+
+    def jobs(self):
+        with open(self.env["JOBS"]) as fh:
+            return json.load(fh)
+
+    def outcomes(self):
+        return [r["outcome"] for r in self.state()["recent"]]
+
+    def split_notes(self):
+        return [r for r in self.state()["recent"] if r["outcome"] == "coroute-split"]
+
+    def test_routing_journey_without_plan_is_noted_as_a_split_naming_the_group_and_observe_goes_on(self):
+        self.route(f'["{self.JOURNEY}@50"]')
+        o = self.canaryd("observe")
+        self.assertEqual(o.returncode, 0, o.stderr)
+        notes = self.split_notes()
+        self.assertEqual(len(notes), 1, self.outcomes())
+        self.assertIn(self.GROUP, notes[0]["text"])
+        self.assertIn(f"{self.JOURNEY} routed, {self.PLAN} not", notes[0]["text"])
+        self.assertEqual(self.state()["coroute"]["splits"], [notes[0]["text"]], "and status keeps it")
+        self.assertIn(self.JOURNEY, self.state()["keys"], "the key is tracked as ever")
+        self.canaryd("observe")
+        self.assertEqual(len(self.split_notes()), 1, "said once, not every minute")
+        self.assertIn(self.GROUP, self.canaryd("status").stdout)
+
+    def test_routing_both_together_is_whole_and_a_split_that_is_completed_is_noted_ok(self):
+        self.route(f'["{self.JOURNEY}@50"]')
+        self.canaryd("observe")
+        self.route(f'["{self.PLAN}@50","{self.JOURNEY}@50"]', "2026-11-28T05:00:00Z")
+        self.canaryd("observe")
+        self.assertEqual([o for o in self.outcomes() if o.startswith("coroute")], ["coroute-split", "coroute-ok"])
+        self.assertIsNone(self.state()["coroute"])
+
+    def test_the_members_of_a_group_at_different_shares_are_a_split(self):
+        self.route(f'["{self.PLAN}@50","{self.JOURNEY}@10"]')
+        self.canaryd("observe")
+        self.assertEqual(len(self.split_notes()), 1, self.outcomes())
+        self.assertIn(f"routed at different shares: {self.JOURNEY}@10, {self.PLAN}@50", self.split_notes()[0]["text"])
+
+    def test_a_star_routes_every_group_whole(self):
+        self.route('["*"]')
+        self.canaryd("observe")
+        self.assertEqual([o for o in self.outcomes() if o.startswith("coroute")], [])
+
+    def test_plain_world_bakes_keys_are_in_no_group(self):
+        self.route('["bundle-tests@50"]')
+        self.canaryd("observe")
+        self.assertEqual([o for o in self.outcomes() if o.startswith("coroute")], [])
+
+    def test_a_group_file_that_cannot_be_read_is_said_and_observe_goes_on(self):
+        bad = os.path.join(self.tmp, "bad-coroute.json")
+        self.write(bad, "{not json")
+        self.route(f'["{self.JOURNEY}@50"]')
+        o = self.canaryd("observe", CANARY_COROUTE=bad)
+        self.assertEqual(o.returncode, 0, o.stderr)
+        self.assertIn("coroute-unreadable", self.outcomes())
+        self.assertIn(self.JOURNEY, self.state()["keys"])
+
+    def test_promoting_one_member_while_the_other_stays_at_50_is_refused_and_the_group_is_promoted_together_when_ready(self):
+        self.route(f'["{self.PLAN}@50","{self.JOURNEY}@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary @JOB@: KEEP' + ('   [ramp: ready]' if job == 'journey' else ''))\n")  # plan has no ramp-ready verdict
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), [f"{self.PLAN}@50", f"{self.JOURNEY}@50"], "journey is ready alone: not promoted")
+        self.assertEqual(self.writes(), [])
+        refused = [r for r in self.state()["recent"] if r["outcome"] == "coroute-refused"]
+        self.assertEqual(len(refused), 1, self.outcomes())
+        self.assertIn(self.GROUP, refused[0]["text"])
+        self.assertIn(self.JOURNEY, self.state().get("promote") or {}, "it stays due")
+        self.canaryd("tick")
+        self.assertEqual(len([r for r in self.state()["recent"] if r["outcome"] == "coroute-refused"]), 1, "said once")
+        # both ready on fresh verdicts: promoted together, in one write
+        self.gate(READY)
+        for k in (self.PLAN, self.JOURNEY):
+            self.age(k, 10_000)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), [self.PLAN, self.JOURNEY], "the whole group, in one write")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+
+    def test_promoting_a_group_member_whose_partner_is_not_routed_is_refused(self):
+        self.route(f'["{self.JOURNEY}@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), ([f"{self.JOURNEY}@50"], []))
+        self.assertIn("coroute-refused", self.outcomes())
+
+    def test_a_key_outside_every_group_is_promoted_as_before(self):
+        self.route(f'["test-go@50","{self.JOURNEY}@50","{self.PLAN}@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary @JOB@: KEEP' + ('   [ramp: ready]' if job == 'test-go' else ''))\n")
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go", f"{self.JOURNEY}@50", f"{self.PLAN}@50"])
+        self.assertEqual(len(self.writes()), 1)
+
+class CoRouteRollback(Listener):
+    """A rollback takes the whole co-routed group (the operator's ruling, Nov 29): a verdict of harm on one member, from the gate or from the fast rule's direct
+    rollback, takes every routed member out of SUPERCI_JOBS in its one write, with one note naming the group; keys outside the group stay. A group file
+    that cannot be read never holds a rollback back: the key leaves alone."""
+
+    GROUP = "[unit-tests, verify-tools]"
+    HARM_UNIT_TESTS = "print('canary ' + job + (': FAIL wall p90 1.9x' if job == 'unit-tests' else ': KEEP'))\nraise SystemExit(3 if job == 'unit-tests' else 0)\n"
+
+    def setUp(self):
+        super().setUp()
+        self.env["CANARY_COROUTE"] = os.path.join(self.tmp, "groups.json")
+        self.write(self.env["CANARY_COROUTE"], json.dumps({"groups": [{"keys": ["unit-tests", "verify-tools"], "why": "a cache handoff"}]}))
+        self.route('["test-go","unit-tests@50","verify-tools@50"]')
+        self.canaryd("observe")
+
+    def jobs(self):
+        with open(self.env["JOBS"]) as fh:
+            return fh.read()
+
+    def notes(self, outcome):
+        return [r for r in self.state()["recent"] if r["outcome"] == outcome]
+
+    def test_the_gates_rollback_of_one_member_takes_every_member_in_one_write_and_leaves_other_keys(self):
+        self.gate(self.HARM_UNIT_TESTS)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), '["test-go"]', "unit-tests and its partner verify-tools leave; test-go, in no group, stays")
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        keys = self.state()["keys"]
+        self.assertEqual({k: keys[k]["listed"] for k in ("test-go", "unit-tests", "verify-tools")}, {"test-go": True, "unit-tests": False, "verify-tools": False})
+        self.assertEqual(len(keys["verify-tools"]["rollbacks"]), 1)
+        self.assertIn("with unit-tests, its co-routed partner", keys["verify-tools"]["rollbacks"][0]["line"])
+        notes = self.notes("coroute-rollback")
+        self.assertEqual(len(notes), 1, [r["outcome"] for r in self.state()["recent"]])
+        self.assertEqual((notes[0]["key"], notes[0]["keys"]), ("unit-tests", ["verify-tools"]))
+        self.assertIn(self.GROUP, notes[0]["text"])
+        self.canaryd("observe")
+        self.assertEqual((len(self.writes()), self.notes("coroute-split")), (1, []), "the group left whole: nothing split, nothing more to write")
+
+    def test_a_group_file_that_cannot_be_read_rolls_the_key_back_alone_and_says_so(self):
+        self.write(self.env["CANARY_COROUTE"], "{not json")
+        self.gate(self.HARM_UNIT_TESTS)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), '["test-go","verify-tools@50"]', "the rollback is not held back: unit-tests leaves alone")
+        notes = [r for r in self.notes("coroute-unreadable") if r.get("key") == "unit-tests"]
+        self.assertEqual(len(notes), 1, self.state()["recent"])
+        self.assertIn("unit-tests rolled back alone", notes[0]["text"])
+        self.assertEqual(self.notes("coroute-rollback"), [])
 
 
 class Budget(Listener):

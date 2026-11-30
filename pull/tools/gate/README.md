@@ -329,6 +329,32 @@ wait p90 and nobody noticed for 59 minutes). Two switches make it reach a person
   check` and the no-check streak starts over, as it does for a job that is off the list. Only an unreadable variable (GitHub did not answer,
   no token), a gate that refused or crashed, a missing App token or the read floor count toward the 3 ticks.
 
+### Keys that must be routed together: `coroute.json`
+
+A cache is per fleet. When one switched job writes an actions cache that another reads in the same run (or a sibling's lookup decides on it), the reader finds the entry only on the
+fleet the writer ran on, and each job has its own SUPERCI_JOBS key. Routing one and not the other, or at different shares (`@N` is decided by the last digit of the run id, the same
+for every key, so equal shares land together), splits them across fleets, and the reader fails. Nov 29: `bundle-tests` on superci, `bake` on Blacksmith, a cache miss, the release
+store not yet published. megpt #40149 (59b4bdbd034) gave that miss a way out that belongs to the run (the bake's `plain-world-bundle` artifact, then the release store), so plain-world-bake's
+pair is SAFE and in no group. `coroute.json` lists the groups that still need one, from the cross-fleet audit's failing pairs: `verify-android-owner/plan` and `/journey` (`journey` restores
+the APK cache with `fail-on-cache-miss`). The audit calls a pair SAFE when the step that fails its consumer on the miss runs only after an ordered download of an artifact the producer uploads on the same condition
+and a release-store read both came up empty (`crossfleet/neutral.py`).
+`coroute.py` is the rule; every entry form counts as routed (`k`, `k@10/50/90`, `*`), and a routed group is whole and alike:
+
+- **observe** (`canaryd.py`) notes a SUPERCI_JOBS that splits a group as `coroute-split` (once, with the group named; `coroute-ok` when it is whole again; `canaryd.py status` prints it)
+  and never fails on it. It cannot refuse what someone has already written.
+- **rollback** takes the whole group. canary.sh's `remove` (the gate's verdict of harm, and the fast rule's `canary.sh rollback`) asks `coroute.py rollback KEY VALUE` for the keys
+  to take out and writes SUPERCI_JOBS once without the key and every routed member of its group; its RESULT line carries them (`coroute`), and canaryd unlists each member with
+  one `coroute-rollback` note naming the group. Keys outside the group stay. A group file that cannot be read never holds a rollback: the key leaves alone and the note is
+  `coroute-unreadable`. The spend cap's rollback (`canary.sh unset`) deletes the variable, so it takes every key at once.
+- **promote** does not write a promotion that leaves a group split or at different shares (`coroute-refused`): the keys stay due and the group goes to the whole job together, once each
+  member is ready on a fresh verdict. A group file that cannot be read holds every promotion.
+- **route-edit.sh** (the operator's edit script) runs `python3 -I pull/tools/gate/coroute.py check "$new"` on the list it is about to write and stops on a non-zero exit (1: a group split, named
+  on stderr; 2: the value or the groups cannot be read). Add or remove a group's members in one call (`route-edit.sh +verify-android-owner/plan@50 +verify-android-owner/journey@50`).
+- **Refresh.** `coroute.json` is derived from the audit, not from the workflows, so re-run the audit (`crossfleet.py`, which reads megpt-mono's workflows and writes `raw.json`) whenever
+  megpt-mono's workflows change, next to `keymap.py build`, then `coroute.py build raw.json --keep coroute.json --sha <commit> > coroute.json`. The groups are the connected sets of switched jobs
+  joined by a cache keyed by a `needs` output (a miss there fails the reader; the other handoffs rebuild); a group marked `pinned` (what the audit cannot see, such as a job that only looks the cache up) is
+  kept and joined with the derived set it overlaps, and a group that is neither derived nor pinned is dropped and said.
+
 ## gate 2: `gate scale`
 
 Reads the replay's runs (every run in the window whose workflow file is `--workflow` and whose branch matches `--branch-glob`; a load workflow that exists only on its branch has no name GitHub resolves), the listener's timeline events and CloudWatch, and lists the claims

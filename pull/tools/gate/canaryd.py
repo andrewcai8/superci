@@ -17,7 +17,7 @@ On the listener two timers run this instead (deploy/superci-canary*.timer, insta
                            one key at a time, and keeps what canary.sh's RESULT line says. A key is due at once when it has had no tick
                            (the first check comes at once), then EVERY seconds after its last tick ended (canary.sh's own sleep); a key the
                            fast rule triggered is due at once and checked before any other.
-                           canary.sh keeps every other rule: the 1,500-read floor, a rollback that takes out only that key, a split run
+                           canary.sh keeps every other rule: the 1,500-read floor, a rollback that takes out only that key (and its co-routed group), a split run
                            with legs on both fleets reported and not rolled back, the App's tokens.
   canaryd.py ready         hourly (superci-canary-ready.timer): ready.py, the readiness check of a re-route, for CANARY_READY_KEYS (comma-separated
                            SUPERCI_JOBS entries; unset: every key the state knows), each over its window here: SINCE to the time it left
@@ -76,6 +76,12 @@ At about 120 keys from about 50 workflows (the read budget is readmodel.py's):
     a cap, a failed write or a stopped tick left due past that is not written, its key is made due at once (keys.K.due_now, read first by due()), and the next
     tick checks it first; only its fresh `[ramp: ready]` KEEP is promoted (a KEEP that is not ready drops the stale promotion). Once a promotion is written the
     key is due at once too: its newly widened sizes are checked on the very next tick, and the notice `due-now` and the promotion's record say so.
+  - Keys that hand data through a fleet-local cache must share a fleet (coroute.json, coroute.py: verify-android-owner's `plan` and `journey`). Observe notes a
+    SUPERCI_JOBS that routes some members of a group and not all, or at different shares, as `coroute-split` (and `coroute-ok` when it is whole again; state
+    `coroute`, status prints it), and never fails on it; a promotion that would leave a group split or at different shares is not written (`coroute-refused`):
+    its keys stay due, and are promoted together once each is ready and fresh. A rollback takes the whole group: the gate's and the fast rule's (both canary.sh's
+    remove) take every routed member out in the one write, and keep() unlists them with one `coroute-rollback` note; a group file canary.sh cannot read takes
+    the key out alone (`coroute-unreadable`). The spend cap's rollback deletes SUPERCI_JOBS, so it never splits a group.
 """
 import argparse
 import contextlib
@@ -98,6 +104,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "timeline"))
 import apptoken  # noqa: E402
+import coroute  # noqa: E402  (this directory)
 import keymap  # noqa: E402  (this directory)
 import readmodel  # noqa: E402
 
@@ -379,6 +386,82 @@ def apply_jobs(state, entries, updated_at):
             note(state, key=key, outcome="unrouted", entry=k["entry"])
             cancel_promotion(state, key, f"{key} left SUPERCI_JOBS before its promotion was written")
     state["jobs"] = {"value": entries, "updated_at": updated_at, "at": iso(now())}
+    coroute_check(state, entries)
+
+
+def coroute_groups():
+    """(groups, why not): coroute.json's groups, or none and why when the file is missing or malformed."""
+    try:
+        return coroute.load(), None
+    except (OSError, ValueError) as e:
+        return [], f"cannot read the co-routing groups ({coroute.GROUPS}): {e}"
+
+
+def coroute_check(state, entries):
+    """Keeps in state["coroute"] the groups of coroute.json that SUPERCI_JOBS splits (some members routed, or at different shares) and notes each change once,
+    `coroute-split` when the set of splits is new, `coroute-ok` when it is whole again, `coroute-unreadable` when the groups cannot be read. Never raises: observe
+    (and the spend cap's rollback in it) must not fail on a bad group file or a odd entry. It writes nothing to SUPERCI_JOBS; whoever wrote the split is told by the note."""
+    try:
+        groups, unreadable = coroute_groups()
+        bad = [unreadable] if unreadable else coroute.check(entries, groups)
+        old = (state.get("coroute") or {}).get("splits") or []
+        if bad == old:
+            return
+        state["coroute"] = {"at": iso(now()), "splits": bad} if bad else None
+        if bad:
+            note(state, outcome="coroute-unreadable" if unreadable else "coroute-split", text="; ".join(bad)[:900], groups=len(bad))
+        else:
+            note(state, outcome="coroute-ok", text="SUPERCI_JOBS splits no co-routed group")
+    except Exception as e:  # noqa: BLE001
+        print(f"coroute check failed: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def coroute_rollback(state, key, after):
+    """The rest of a rollback's group: canary.sh's remove took the key and every routed member of its coroute.json group out in its one write (coroute.py
+    rollback, RESULT's `coroute`). Each other member is unlisted with a rollback record and its due promotion dropped, and one `coroute-rollback` note names
+    the group; `coroute-unreadable` when canary.sh could not read the groups and took the key out alone. A key outside every group changes nothing here."""
+    co = after.get("coroute") or {}
+    if co.get("unreadable"):
+        note(state, key=key, outcome="coroute-unreadable", text=f"{key} rolled back alone: {co['unreadable']}"[:900])
+    partners = [p for p in co.get("keys") or [] if p != key]
+    for p in partners:
+        pk = state["keys"].get(p)
+        if pk is None or not pk["listed"]:
+            continue
+        unlist(pk)
+        pk["rollbacks"].append({"at": after["at"], "entry": pk["entry"], "line": f"with {key}, its co-routed partner: {after['text']}"[:600], "before": after["before"],
+                                "after": after["after"]})
+        cancel_promotion(state, p, f"{p} was rolled back with {key}, its co-routed partner")
+    if partners:
+        group = "[" + ", ".join(co.get("group") or [key, *partners]) + "]"
+        note(state, key=key, outcome="coroute-rollback", group=co.get("group"), keys=sorted(partners),
+             text=f"{', '.join(sorted(partners))} rolled back with {key} in one write: group {group} shares a fleet")
+
+
+def coroute_free(entries, keys, groups):
+    """(keys that may be promoted, {key: why not}): `keys` less those whose promotion leaves a group they are in split or at different shares, found by
+    promoting all of them and removing the members of each group that is then split until none is (so a group whose members are all due goes together)."""
+    ok, refused = set(keys), {}
+    while True:
+        after = promoted(entries, ok)
+        bad = [(g, coroute.check(after, [g])) for g in groups if set(g["keys"]) & ok]
+        bad = [(g, why) for g, why in bad if why]
+        if not bad:
+            return ok, refused
+        for g, why in bad:
+            for key in set(g["keys"]) & ok:
+                ok.discard(key)
+                refused[key] = why[0]
+
+
+def coroute_refuse(refused):
+    """Notes each key whose promotion the co-routing rule refused, once until the reason changes (the promotion stays due, and is tried at each call)."""
+    with transaction() as state:
+        old = state.get("coroute_refused") or {}
+        for key, why in sorted(refused.items()):
+            if old.get(key) != why:
+                note(state, key=key, outcome="coroute-refused", text=f"not promoted: {why}"[:900])
+        state["coroute_refused"] = refused or None
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -1003,6 +1086,7 @@ def keep(state, key, lines, fallback):
         unlist(k)
         k["rollbacks"].append({"at": after["at"], "entry": k["entry"], "line": after["text"], "before": after["before"], "after": after["after"]})
         metric(state, "CanaryRollback", 1, key)
+        coroute_rollback(state, key, after)
     elif outcome == "gone":
         unlist(k)
     elif outcome == "rollback-failed":
@@ -1094,6 +1178,8 @@ def promote():
     - Derived from a fresh read each time, so it converges wherever a run stopped: a key already plain needs no write and is recorded (a
       crash between the write and its record writes once and records once); a key gone from SUPERCI_JOBS (rolled back, or taken out by hand)
       is not promoted, and its due promotion is dropped and said; a read or write that fails leaves them due for the next call.
+    - A promotion that would leave a co-routed group (coroute.json) split, or at different shares, is not written and stays due (coroute_free): its group is
+      promoted together, once each member is due, ready and fresh.
     - A promotion whose verdict is over PROMOTE_MAX_AGE old is not written: its key is made due (make_due) and the next tick checks it first.
     - The record is made under the lock against the state as it is then: a promotion observe dropped meanwhile (apply_jobs: the key was
       routed anew) is not recorded."""
@@ -1120,7 +1206,14 @@ def promote():
         return
     entries = entries or []
     listed = keys_of(entries)
-    after = promoted(entries, set(due_now) & listed)
+    groups, unreadable = coroute_groups()
+    if unreadable:  # a promotion widens routing: with no groups to hold it to, it waits
+        print(f"{len(due_now)} promotions wait: {unreadable}", file=sys.stderr)
+        return
+    free, refused = coroute_free(entries, set(due_now) & listed, groups)
+    coroute_refuse(refused)
+    due_now = {key: p for key, p in due_now.items() if key not in refused}
+    after = promoted(entries, free)
     why = None
     if after != entries:
         s = load() or empty()  # observe may have marked the cap's rollback, or dropped a promotion, while SUPERCI_JOBS was read
@@ -1128,7 +1221,9 @@ def promote():
             print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
             return
         due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p and not stale_verdict(p)}  # the read took time: age is judged again
-        after = promoted(entries, set(due_now) & listed)
+        free, refused = coroute_free(entries, set(due_now) & listed, groups)
+        due_now = {key: p for key, p in due_now.items() if key not in refused}
+        after = promoted(entries, free)
         why = write_jobs(after) if after != entries else None
     with transaction() as state:
         for key, p in due_now.items():
@@ -1538,6 +1633,8 @@ def status(state, as_json=False, local=True):
             print(f"  PROMOTED {pr['at']}: {pr['entry']} -> {pr['entry'].split('@')[0]} on {pr['verdict'][:200]}")
         for rb in k["rollbacks"]:
             print(f"  ROLLED BACK {rb['at']}: {rb['line'][:300]} (SUPERCI_JOBS was {rb['before']}, now {rb['after']})")
+    for why in (state.get("coroute") or {}).get("splits") or []:
+        print(f"CO-ROUTING (since {state['coroute']['at']}): {why}")
     for key, pr in sorted((state.get("promote") or {}).items()):
         print(f"promotion due: {pr['entry']} -> {key} (KEEP at {pr['at']}), written once the next tick has checked its workflow")
     print("recent:")

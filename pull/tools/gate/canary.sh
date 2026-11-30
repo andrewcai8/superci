@@ -1,6 +1,6 @@
 #!/bin/bash
 # Watches live canaries and sends a job back to Blacksmith the moment `gate job --canary` says it harms superci's jobs:
-# it removes that job, and only that job, from megpt-mono's SUPERCI_JOBS. The first check of every job comes at once,
+# it removes that job, and only that job (with the routed members of its coroute.json group), from megpt-mono's SUPERCI_JOBS. The first check of every job comes at once,
 # right after the start probe, then one each EVERY seconds (900; GitHub's read budget is shared, so never under 600), each check only
 # while at least 1,500 reads remain. Each tick checks and then sleeps; a tick that would start at or after UNTIL does not, and the watch ends.
 #
@@ -10,7 +10,9 @@
 # A JOB is a SUPERCI_JOBS entry: a plain job (`test-go`: every run of it is on superci) or a split (`unit-tests@50`: megpt-mono sends a run to superci by the
 # last digit of its run id, @10 digit 0, @50 digits 0-4, @90 digits 0-8, every leg and rerun of a run alike; the other runs stay on Blacksmith). Only @10,
 # @50 and @90 are splits; any other JOB with an @ is refused. The entries are matched by KEY, the part before the @: a JOB is still listed while
-# SUPERCI_JOBS holds its key at any percent, and its rollback takes out every entry of that key (the plain one and each percent) and no other key's.
+# SUPERCI_JOBS holds its key at any percent, and its rollback takes out every entry of that key (the plain one and each percent) and no other key's, but for
+# the other members of its co-routed group (coroute.json): they hand data through a fleet-local cache, so they leave in the same write (coroute.py rollback).
+# A group file that cannot be read never holds a rollback: the key leaves alone, and its RESULT line says why (`coroute.unreadable`).
 #
 # A plain JOB's Blacksmith side is the 24 h before SINCE, when the job still ran there (`gate job JOB --baseline-until SINCE`). A split JOB has no
 # earlier baseline: the gate is called `gate job KEY --split N --since SINCE` and holds the superci runs against the Blacksmith runs of the SAME window, SINCE
@@ -183,10 +185,11 @@ notify() { # line: tell the operator (ON_ROLLBACK); a failure is logged and chan
   echo "$out" >&9
   return 0
 }
-result() { # outcome job text [exit out before after]: one JSON line in RESULT, when it is set
+result() { # outcome job text [exit out before after coroute]: one JSON line in RESULT, when it is set; coroute: a rollback's {keys, group, unreadable} (coroute.py rollback)
   [ -n "${RESULT:-}" ] || return 0
   jq -nc --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg outcome "$1" --arg job "$2" --arg text "$(scrub <<<"$3")" --arg exit "${4:-}" --arg out "${5:-}" \
-    --arg before "${6:-}" --arg after "${7:-}" '{at: $at, outcome: $outcome, job: $job, text: $text, exit: $exit, out: $out, before: $before, after: $after}' >> "$RESULT"
+    --arg before "${6:-}" --arg after "${7:-}" --argjson coroute "${8:-null}" \
+    '{at: $at, outcome: $outcome, job: $job, text: $text, exit: $exit, out: $out, before: $before, after: $after} + (if $coroute then {coroute: $coroute} else {} end)' >> "$RESULT"
 }
 checked() { printf -v "streak_${1//[^A-Za-z0-9_]/_}" %s 0; } # job: a verdict was had, so the run of ticks with no check starts over
 nocheck() { # job why: the tick's log line for a job that was not checked; the 3rd tick running tells the operator, once
@@ -202,9 +205,9 @@ jobs_write() { # [delete | set JSON]: one write of SUPERCI_JOBS, as the rollback
   rollback_failed "$fail_cause"
 }
 key_listed='any(.[]; type == "string" and split("@")[0] == $k)' # SUPERCI_JOBS lists a job by its key, the part of an entry before the @ (a plain job, or a split at any percent)
-remove() { # job: drop its key (every entry of it: plain and each percent) from SUPERCI_JOBS, and delete the variable when it was the last; retried while GitHub does not answer
-  local now="" left code try after k=${1%%@*} # now stays empty when no read answers, so the delete below sends every job back
-  rb_state=""; rb_before=""; rb_after="" # for the notice: unset (nothing to roll back), or done with SUPERCI_JOBS before and after
+remove() { # job: drop its key (every entry of it: plain and each percent), and every routed member of its co-routed group, from SUPERCI_JOBS in one write, and delete the variable when it was the last; retried while GitHub does not answer
+  local now="" left code try after keys k=${1%%@*} # now stays empty when no read answers, so the delete below sends every job back
+  rb_state=""; rb_before=""; rb_after=""; rb_coroute="" # for the notice: unset (nothing to roll back), or done with SUPERCI_JOBS before and after (and the group that went with it)
   get_vt 3 || [ "$personal_ok" = 1 ] || { rollback_failed "the listener would not give a variables token to remove $1 with ($(vt_why))"; return 1; }
   for try in 1 2 3 4 5; do
     read_jobs 3 && { now=$jobs_val; break; }
@@ -222,7 +225,11 @@ remove() { # job: drop its key (every entry of it: plain and each percent) from 
   if ! jq -e --arg k "$k" "$key_listed" <<<"$now" > /dev/null; then # another watch or a `set` took it out between the tick's read and this one: nothing was rolled back here
     echo "$1 is no longer in SUPERCI_JOBS ($now): removed by another watch or by hand, nothing to write"; rb_state=gone; return 0
   fi
-  left=$(jq -c --arg k "$k" 'map(select((type == "string" and split("@")[0] == $k) | not))' <<<"$now")
+  # the keys to take out: this one and its group's routed members (coroute.py rollback). It never stops the rollback: a group file it cannot read, or a coroute.py that fails, takes the key alone, said in the RESULT line
+  rb_coroute=$(python3 -B "$here/coroute.py" rollback "$k" "$now" 2>&1) && jq -e '.keys | type == "array"' <<<"$rb_coroute" > /dev/null 2>&1 ||
+    rb_coroute=$(jq -nc --arg k "$k" --arg why "coroute.py rollback failed: $(head -c 200 <<<"$rb_coroute" | tr '\n' ' ')" '{keys: [$k], group: null, unreadable: $why}')
+  keys=$(jq -c .keys <<<"$rb_coroute")
+  left=$(jq -c --argjson ks "$keys" 'map(select((type == "string" and (split("@")[0] as $e | any($ks[]; . == $e))) | not))' <<<"$now")
   if [ "$left" = "[]" ]; then jobs_write delete; else jobs_write set "$left"; fi || return 1
   read_jobs 1 && after=$jobs_val || after=unset
   echo "SUPERCI_JOBS was $now, now $after"
@@ -249,8 +256,8 @@ harm() { # job verdict code out listed: the job is to go back to Blacksmith: its
   verdict=$(head -c 300 <<<"$2" | scrub)
   if remove "$job"; then
     if [ "$rb_state" = done ]; then # an unset variable means someone else already sent every job back: nothing was rolled back here
-      result rollback "$job" "$verdict" "$code" "$out" "$rb_before" "$rb_after"
-      notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary rolled $job back to Blacksmith: $verdict. SUPERCI_JOBS was $rb_before, now $rb_after"
+      result rollback "$job" "$verdict" "$code" "$out" "$rb_before" "$rb_after" "${rb_coroute:-null}"
+      notify "$(date -u +%Y-%m-%dT%H:%M:%SZ) canary rolled $job back to Blacksmith$(jq -r '(.keys | length) as $n | if $n > 1 then " with its co-routed group (\(.keys | join(", ")))" else "" end' <<<"${rb_coroute:-null}" 2> /dev/null): $verdict. SUPERCI_JOBS was $rb_before, now $rb_after"
       [ "${STOP_ON_ROLLBACK:-0}" = 1 ] && stop=1 # after the rest of this tick's jobs have been checked
     else
       result gone "$job" "$verdict" "$code" "$out"

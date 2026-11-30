@@ -74,7 +74,7 @@ for f in superci-pull.service superci-pull-sync.service superci-pull-sync.timer 
   superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service superci-canary-ready.service superci-canary-ready.timer canary-install.sh canary-aws-config; do
   install -m 644 "$src/deploy/$f" "$OUT/listener/deploy/$f"
 done
-for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
+for f in tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/coroute.json tools/gate/coroute.py tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py; do
   install -D -m 644 "$src/$f" "$OUT/listener/$f"
 done
 install -m 644 "$src/deploy/override.json" "$OUT/listener/config/config.json"
