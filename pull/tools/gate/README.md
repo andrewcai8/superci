@@ -167,6 +167,13 @@ Blacksmith's earlier hours, which had another mix of PRs (that is how the Nov 28
   Every run of the job's workflow created in it on `--branch-glob` (`*` for a canary) is read whole, so `--max-runs` is refused, as is
   `--baseline-until`: there is no earlier baseline, no baseline end to fix, and `--baseline-hours` is unused. A split canary's Blacksmith side is
   every Blacksmith run from T0 on, so a T0 before the floor no longer gets `NO CHECK`.
+- **The same kind of runs in both halves** (`like_for_like`). The merge-queue runs of the window (a run whose `head_branch` starts with `trunk-merge/`, any case: Trunk's
+  draft-PR copy) are left out of **both** halves, in every row (walls, queue waits, failures, the e2e rows, the per-size and tail rows), and the output says
+  `queue runs left out: superci N, Blacksmith M`. A queue copy runs against the whole queue's load and is slower than a PR's run, so a half with them against a half
+  without would flatter superci; and while megpt-mono sends queue runs to Blacksmith alone, a 24 h window still holds the few superci ran before, so the rule does not
+  wait for superci's half to hold none. The branch is the run's `head_branch` in the listing the gate already reads (a superci record carries a pull request's merge
+  ref, not its head branch, so the record's run id joins it to the listing): no extra GitHub read. The routing rows still count every run. A window with no queue run is
+  judged as before.
 - **The halves are by run, from the fleet each leg ran on** (`fleet_or_label`, as everywhere in the gate). All legs of a run (and every attempt)
   share a fleet: a run on superci is in S, one on Blacksmith in B. With the listener's records (`events`) S is still read from them, but the jobs of every
   run of the window are read from GitHub too, to see where each run's other legs ran: a split's reads grow with all its runs, not a sample.

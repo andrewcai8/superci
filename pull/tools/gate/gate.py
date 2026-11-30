@@ -1124,6 +1124,23 @@ def job_sets(S_jobs, B_jobs):
     return sorted(ran or {superci_label(j.get("labels")) for j in B_jobs} - {None})
 
 
+QUEUE_BRANCH = "trunk-merge/"  # the head_branch of a Trunk merge-queue copy: in draft-PR mode a pull_request run of this branch
+
+
+def like_for_like(S_jobs, B_jobs, listed):
+    """(S_jobs, B_jobs, (superci's run ids left out, Blacksmith's)): both halves of a key with its merge-queue runs (a run of `trunk-merge/*`, Trunk's draft-PR copy)
+    taken out, so the halves are compared on the same kind of runs, PR and main runs only, whatever the row. A queue copy runs against the whole queue's load and is
+    slower than a PR's run, so a half with them against a half without would flatter superci; and while megpt-mono sends queue runs to Blacksmith alone, a 24 h window
+    still holds the few superci ran before it did, so the rule cannot wait for superci's half to hold none. A run's branch is its listing's `head_branch` (RUN_FIELDS,
+    already in the shared listing: no GitHub read), matched as GitHub's startsWith is, in any case, and joined to a job by its run id, since a superci job's record
+    carries a pull request's merge ref and not its head branch. A run the listing lacks (one still running) is not a queue run. A window with no queue run is unchanged."""
+    queue = {r["id"] for r in listed if (r.get("head_branch") or "").lower().startswith(QUEUE_BRANCH)}
+    if not queue:
+        return S_jobs, B_jobs, (set(), set())
+    out = tuple({j["run_id"] for j in half if j.get("run_id") in queue} for half in (S_jobs, B_jobs))
+    return [j for j in S_jobs if j.get("run_id") not in queue], [j for j in B_jobs if j.get("run_id") not in queue], out
+
+
 def parse_limits(text):
     """{(workflow, job): seconds} from ci-limits.tsv."""
     out = {}
@@ -2360,6 +2377,7 @@ def cmd_job(a):
     else:
         S_jobs = [j for j, r in jobs if is_superci(j, a.superci_group) and since <= T.ts(j["created_at"]) <= now]
         B_jobs = [j for j, r in jobs if fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi]
+    S_jobs, B_jobs, queue_out = like_for_like(S_jobs, B_jobs, listed)
     runs_by_job = {j["id"]: r for j, r in jobs}
     wall_from = ""
     if split is not None:
@@ -2414,6 +2432,8 @@ def cmd_job(a):
     print(f"  blacksmith: " + ("the same window, " if split is not None else "") + f"created {T.iso(b_lo)} to {T.iso(b_hi)}; ceiling " + (f"{ceiling:g} s ({LIMITS_PATH})" if ceiling is not None else f"none (no {' or '.join(workflows)} / {a.job} row)"))
     for line in floor_lines:
         print(f"  {line}")
+    if any(queue_out):
+        print(f"  queue runs left out: superci {len(queue_out[0])}, Blacksmith {len(queue_out[1])} ({QUEUE_BRANCH}*: like with like, PR and main runs only, in every row)")
     if tests is None:
         print(f"  failing tests: no test-name source for {a.job} (only {', '.join(NAME_SOURCES)} have one): the failures row counts a superci failed job as one failure, as before")
     else:
@@ -2424,7 +2444,8 @@ def cmd_job(a):
               f"{left_out['unlisted']} named like a leg whose run the listing lacks, {left_out['ambiguous']} whose caller job (several in one workflow) their bare name does not tell")
     print(f"  rerun attempts: {sum(1 for j in S_jobs + B_jobs if (j.get('run_attempt') or 1) > 1)} counted for failures and wall time, not for queue wait (a rerun keeps its first attempt's created_at, so its queue wait is not real)")
     cancelled = cancelled_by_fleet(S_jobs + B_jobs if split is not None else
-                                   [j for j in jobs_all if (fleet_or_label(j) == "superci" and since <= T.ts(j["created_at"]) <= now) or (fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi)])
+                                   [j for j in jobs_all if (fleet_or_label(j) == "superci" and since <= T.ts(j["created_at"]) <= now and j["run_id"] not in queue_out[0])
+                                    or (fleet_or_label(j) == "blacksmith" and b_lo <= T.ts(j["created_at"]) <= b_hi and j["run_id"] not in queue_out[1])])
     print("  cancelled (no outcome; counted in wall and queue wait as lower bounds, never as runs or failures): " + ", ".join(f"{f} {cancelled.get(f, (0, 0))[0]} run{'' if cancelled.get(f, (0, 0))[0] == 1 else 's'} ({cancelled.get(f, (0, 0))[1]} job{'' if cancelled.get(f, (0, 0))[1] == 1 else 's'})" for f in ("superci", "blacksmith")))
     print("  quantiles are interpolated (wall over successful runs and timed-out ones at the ceiling, queue wait over every first attempt):")
     show_spread("superci", S, ceiling)

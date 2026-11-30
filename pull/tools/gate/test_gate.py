@@ -3542,6 +3542,138 @@ class SplitWindow(unittest.TestCase):
         self.assertIn("baseline", out)
 
 
+class LikeForLike(unittest.TestCase):
+    """A key's two halves are compared on the same kind of runs: the merge-queue runs (`trunk-merge/*`) of the window are left out of both halves, in every row,
+    so a window that still holds a few superci ran before megpt-mono sent the queue to Blacksmith is judged on PR and main runs alone too. A run's branch is the
+    listing's head_branch (no extra read), joined to each leg by run id."""
+    job, workflow = SplitWindow.job, SplitWindow.workflow
+    run_gate, line = SplitWindow.run_gate, SplitWindow.line
+    QUEUE = "trunk-merge/pr-1"
+
+    def setUp(self):
+        LogGitHub.logs, LogGitHub.reads, SplitGitHub.read = {}, [], []
+        self.windows = []
+
+    def timed(self, rid, fleet, wall, branch="pr", queue=2.0, i=0):
+        """(run, branch, conclusion, jobs): one leg of `wall` seconds, a second apart in its start from the run before it."""
+        at = NOW - 6000 + 30 * (rid % 100) + i
+        j = gh_job(rid * 10, rid, 1, "success", at, at + queue, at + queue + wall, fleet=fleet, name=f"{self.job} (1)", sha=f"sha{rid}", branch=branch)
+        j["steps"] = []
+        return (rid, branch, "success", [j])
+
+    def wall(self, base, i):
+        return base * (1 + 0.02 * ((i * 7) % 11 - 5) / 5)
+
+    def runs(self, fleet, n, first, base, branch="pr"):
+        return [self.timed(first + i, fleet, self.wall(base, i), branch) for i in range(n)]
+
+    def without_the_rule(self, runs, **kw):
+        """run_gate as the gate was before the rule: every Blacksmith run in its half."""
+        had = G.__dict__.get("like_for_like")
+        G.like_for_like = lambda S_jobs, B_jobs, listed: (S_jobs, B_jobs, (set(), set()))
+        try:
+            return self.run_gate(runs, **kw)
+        finally:
+            if had is None:
+                del G.like_for_like
+            else:
+                G.like_for_like = had
+
+    def padded(self, queue_on_superci=False):
+        """superci 20% slower than Blacksmith's PR runs (a rollback on its own), against Blacksmith's PR runs padded with as many queue runs 3x as slow."""
+        runs = self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60)
+        runs += self.runs("blacksmith", 30, 300, 180, branch=self.QUEUE)
+        if queue_on_superci:
+            runs += self.runs("superci", 30, 400, 216, branch=self.QUEUE)
+        return runs
+
+    def test_blacksmiths_slower_queue_runs_no_longer_flatter_a_superci_without_any(self):
+        code, out = self.without_the_rule(self.padded())
+        self.assertEqual(code, G.KEEP, "the pad (a median of 118 s against superci's 72 s) hides a superci 20% slower than Blacksmith's PR runs")
+        self.assertRegex(out, r"queue \+ wall \(per shard\)\s+geometric mean 0\.\d+x")
+        code, out = self.run_gate(self.padded())
+        self.assertEqual(code, G.ROLLBACK, out)
+        self.assertIn("ROLL BACK", self.line(out, "canary "))
+        self.assertRegex(out, r"queue \+ wall \(per shard\)\s+geometric mean 1\.19\d*x")
+        self.assertIn("queue runs left out: superci 0, Blacksmith 30 (trunk-merge/*: like with like", out)
+        self.assertRegex(out, r"n \(superci runs\)\s+30\b")
+        self.assertRegex(out, r"blacksmith  wall  n=30 ")
+        self.assertRegex(out, r"split ratio.*30 of 90 runs", "the routing rows still see every run: a queue run on both fleets would be a fault")
+
+    def test_the_verdict_after_the_rule_is_the_one_of_a_window_that_never_had_the_pad(self):
+        clean = self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60)
+        code, out = self.run_gate(self.padded())
+        code_clean, out_clean = self.run_gate(clean)
+        self.assertEqual(code, code_clean)
+        self.assertNotIn("queue runs left out", out_clean)
+        rows = lambda o: [l for l in o.splitlines() if re.match(r"\s+(PASS|FAIL|NOISE)\s", l) and "routing faults" not in l and "split ratio" not in l]
+        self.assertEqual(rows(out), rows(out_clean), "every row but the routing ones: the same")
+
+    def test_queue_runs_on_both_halves_are_left_out_of_both(self):
+        runs = self.padded(queue_on_superci=True)
+        code, out = self.run_gate(runs)
+        self.assertIn("queue runs left out: superci 30, Blacksmith 30 (trunk-merge/*", out)
+        self.assertRegex(out, r"n \(superci runs\)\s+30\b", "the 30 queue runs of superci are out of its half too")
+        self.assertEqual(code, G.ROLLBACK, "judged on PR runs alone: superci 72 s against Blacksmith's 60 s")
+        self.assertEqual(code, self.run_gate(self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60))[0])
+
+    def test_a_transition_window_with_a_few_old_superci_queue_runs_leaves_all_of_them_out(self):
+        runs = self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60) + self.runs("blacksmith", 30, 300, 180, branch=self.QUEUE)
+        runs += self.runs("superci", 2, 400, 216, branch=self.QUEUE)
+        code, out = self.run_gate(runs)
+        self.assertIn("queue runs left out: superci 2, Blacksmith 30 (trunk-merge/*", out)
+        self.assertRegex(out, r"n \(superci runs\)\s+30\b")
+        self.assertEqual(code, G.ROLLBACK, out)
+        self.assertEqual(self.without_the_rule(runs)[0], G.KEEP, "before: the two old queue runs switched the rule off while Blacksmith's half filled with queue copies")
+
+    def test_no_queue_run_anywhere_is_unchanged(self):
+        runs = self.runs("superci", 30, 100, 60) + self.runs("blacksmith", 30, 200, 60)
+        code, out = self.run_gate(runs)
+        self.assertNotIn("queue runs left out", out)
+        self.assertEqual(code, G.KEEP, out)
+        self.assertEqual((code, out), self.without_the_rule(runs))
+
+    def test_a_branch_that_only_mentions_the_queue_prefix_is_not_a_queue_run(self):
+        runs = self.runs("superci", 30, 100, 60, branch="feature/trunk-merge/x") + self.runs("blacksmith", 30, 200, 60)
+        code, out = self.run_gate(runs)
+        self.assertNotIn("queue runs left out", out)
+        self.assertEqual((code, out), self.without_the_rule(runs))
+
+    def test_the_prefix_is_matched_in_any_case_as_githubs_startswith_is(self):
+        runs = self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60) + self.runs("blacksmith", 5, 300, 180, branch="Trunk-Merge/pr-1")
+        self.assertIn("queue runs left out: superci 0, Blacksmith 5", self.run_gate(runs)[1])
+
+    def test_it_costs_no_github_read_beyond_the_ones_the_split_makes(self):
+        self.run_gate(self.padded())
+        read, extra = list(SplitGitHub.read), list(LogGitHub.extra_calls)
+        SplitGitHub.read = []
+        self.without_the_rule(self.padded())
+        self.assertEqual(sorted(read), sorted(SplitGitHub.read), "the same runs' jobs are read as before the rule: a queue run's too, for the routing rows")
+        self.assertEqual(sorted(read), sorted(set(read)), "once each")
+        self.assertEqual(extra, [], "and no other GitHub call is made for the branch")
+
+    def test_the_rule_reads_superci_s_records_too_by_the_run_each_names(self):
+        # the record of a pull request's job names its merge ref, not the head branch: the run id is what joins it to the listing's branch
+        recs = [dict(record(f"g{i}", 2, self.wall(72, i), run=100 + i, name=f"{self.job} (1)", queued_at=NOW - 6000 + 30 * i, branch="pull/9/merge"), t=NOW) for i in range(30)]
+        runs = self.runs("superci", 30, 100, 72) + self.runs("blacksmith", 30, 200, 60) + self.runs("blacksmith", 30, 300, 180, branch=self.QUEUE)
+        code, out = self.run_gate(runs, records=recs)
+        self.assertIn("queue runs left out: superci 0, Blacksmith 30", out)
+        self.assertIn("listener's job records", out)
+        recs += [dict(record(f"q{i}", 2, self.wall(180, i), run=400 + i, name=f"{self.job} (1)", queued_at=NOW - 6000 + 30 * i, branch="pull/9/merge"), t=NOW) for i in range(30)]
+        code, out = self.run_gate(runs + self.runs("superci", 30, 400, 180, branch=self.QUEUE), records=recs)
+        self.assertIn("queue runs left out: superci 30, Blacksmith 30", out, "a record of a queue run on superci's half is left out too, by its run")
+
+    def test_the_rule_is_pure_over_the_two_halves_and_the_listing(self):
+        self.assertTrue(hasattr(G, "like_for_like"))
+        listed = [{"id": 1, "head_branch": "main"}, {"id": 2, "head_branch": "trunk-merge/a"}, {"id": 3, "head_branch": None}, {"id": 4, "head_branch": "Trunk-Merge/b"}]
+        j = lambda run: {"run_id": run}
+        self.assertEqual(G.like_for_like([j(1)], [j(1), j(2), j(2), j(3), j(9)], listed), ([j(1)], [j(1), j(3), j(9)], (set(), {2})), "a run the listing lacks (9) or gives no branch (3) is not a queue run")
+        self.assertEqual(G.like_for_like([j(1), j(2), j(4)], [j(1), j(2)], listed), ([j(1)], [j(1)], ({2, 4}, {2})), "a queue run on both halves leaves both, in any case")
+        self.assertEqual(G.like_for_like([], [j(1), j(2)], listed), ([], [j(1)], (set(), {2})))
+        S, B = [j(1)], [j(1)]
+        self.assertEqual(G.like_for_like(S, B, [{"id": 1, "head_branch": "main"}]), (S, B, (set(), set())), "no queue run in the window: unchanged")
+
+
 class SplitCanary(CanaryTree):
     """canary.sh over a split key: the gate is called with the key and --split, SUPERCI_JOBS is matched by key, and `set` takes only a real split."""
 
