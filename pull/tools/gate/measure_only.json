@@ -1,0 +1,6 @@
+{
+ "keys": [
+  "ltb-bundles-shadow"
+ ],
+ "why": "megpt's ltb-bundles-shadow is a non-gating shadow workflow routed at @50 so both fleets' walls and RAM compare like for like: canaryd checks it and rolls it back on a ROLL BACK verdict, and never promotes it to the whole job."
+}

@@ -112,6 +112,7 @@ REPO = "Authentic-Intelligence/megpt-mono"
 NAMESPACE = "superci-pull"
 REGION = "us-east-1"
 PROFILE = "ci-runners"  # on the listener, AWS_CONFIG_FILE gives this profile no keys, so the CLI takes the instance role's
+MEASURE_ONLY = os.environ.get("CANARY_MEASURE_ONLY", os.path.join(HERE, "measure_only.json"))  # the keys that are checked and rolled back but never promoted
 STATE_DIR = os.environ.get("CANARY_STATE", "/var/lib/superci-canary")
 STATE_S3 = os.environ.get("CANARY_STATE_S3", "")
 CANARY_SH = os.environ.get("CANARY_SH", os.path.join(HERE, "canary.sh"))
@@ -462,6 +463,44 @@ def coroute_refuse(refused):
             if old.get(key) != why:
                 note(state, key=key, outcome="coroute-refused", text=f"not promoted: {why}"[:900])
         state["coroute_refused"] = refused or None
+
+
+def measure_only_load(file=None):
+    """The keys of measure_only.json: the bare keys that are checked and rolled back but never promoted (measurement-only routings, such as a non-gating shadow
+    workflow routed at @50 so both fleets compare like for like). Raises ValueError, or OSError when there is no file, for a file that is not
+    {"keys": ["bare-key", ...]}: a key with an @ would never match, and the caller holds every promotion rather than guess."""
+    where = file or MEASURE_ONLY
+    with open(where) as fh:
+        data = json.load(fh)
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not isinstance(keys, list) or not all(isinstance(k, str) and k and "@" not in k for k in keys):
+        raise ValueError(f"{where}: `keys` must be a list of bare SUPERCI_JOBS keys (no @)")
+    return set(keys)
+
+
+def measure_only_keys():
+    """(keys, why not): measure_only.json's keys, or none and why when the file is missing or malformed."""
+    try:
+        return measure_only_load(), None
+    except (OSError, ValueError) as e:
+        return set(), f"cannot read the measure-only keys ({MEASURE_ONLY}): {e}"
+
+
+def measure_only_drop(held, unreadable):
+    """Keeps in state["measure_only"] what promote has said, so each is said once: {"unreadable": why, "keys": [measure-only keys with a due promotion]}. For each of
+    `held` (the due promotions of measure-only keys) the due promotion is dropped without a promote-cancelled note and one `measure-only` note is made, the first time only for the key,
+    and `measure-only-unreadable` once for each reason the list could not be read (it is said again after the list was readable)."""
+    with transaction() as state:
+        old = state.get("measure_only") or {}
+        said = set(old.get("keys") or []) & set(held)
+        for key, p in sorted(held.items()):
+            if (state.get("promote") or {}).get(key) == p:
+                del state["promote"][key]
+            if key not in said:
+                note(state, key=key, outcome="measure-only", entry=p["entry"], text=f"not promoted: {key} is in measure_only.json, a measurement-only routing that stays at its share; still checked and rolled back")
+        if unreadable and old.get("unreadable") != unreadable:
+            note(state, outcome="measure-only-unreadable", text=f"no promotion is written: {unreadable}"[:900])
+        state["measure_only"] = {"unreadable": unreadable, "keys": sorted(said | set(held))} if (unreadable or said or held) else None
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -1180,6 +1219,10 @@ def promote():
       is not promoted, and its due promotion is dropped and said; a read or write that fails leaves them due for the next call.
     - A promotion that would leave a co-routed group (coroute.json) split, or at different shares, is not written and stays due (coroute_free): its group is
       promoted together, once each member is due, ready and fresh.
+    - A key in measure_only.json is never promoted: its due promotion is dropped (a key that can never be promoted has no promotion due, and one left would show in
+      status as waiting, and would be written on a verdict then old if the key left the list) and said once (`measure-only`). Its check and its rollback go on. A
+      list that cannot be read holds every promotion (`measure-only-unreadable`, once) and never a check or a rollback. A coroute group with a measure-only
+      member is never promoted: the member that may be is refused by coroute_free, as the group would be left at different shares.
     - A promotion whose verdict is over PROMOTE_MAX_AGE old is not written: its key is made due (make_due) and the next tick checks it first.
     - The record is made under the lock against the state as it is then: a promotion observe dropped meanwhile (apply_jobs: the key was
       routed anew) is not recorded."""
@@ -1187,6 +1230,13 @@ def promote():
     due_now = dict(s.get("promote") or {})
     if not due_now:
         return
+    measure, unreadable_mo = measure_only_keys()  # a measurement-only key is never promoted: its due promotion is dropped and said once; an unreadable list holds all
+    held_mo = {key: p for key, p in due_now.items() if key in measure}
+    if held_mo or unreadable_mo or (s.get("measure_only") or {}).get("unreadable"):
+        measure_only_drop(held_mo, unreadable_mo)
+        due_now = {key: p for key, p in due_now.items() if key not in held_mo}
+        if not due_now:
+            return
     stale = {key: p for key, p in due_now.items() if stale_verdict(p)}
     if stale:  # a verdict too old to promote on: its key is checked again first on the next tick, and only that check's verdict can promote it
         with transaction() as state:
@@ -1206,6 +1256,9 @@ def promote():
         return
     entries = entries or []
     listed = keys_of(entries)
+    if unreadable_mo:  # a promotion widens routing: with no list of the keys that must never be promoted to hold it to, it waits
+        print(f"{len(due_now)} promotions wait: {unreadable_mo}", file=sys.stderr)
+        return
     groups, unreadable = coroute_groups()
     if unreadable:  # a promotion widens routing: with no groups to hold it to, it waits
         print(f"{len(due_now)} promotions wait: {unreadable}", file=sys.stderr)
@@ -1220,7 +1273,7 @@ def promote():
         if held(s):
             print(f"{len(due_now)} promotions wait: {held(s)}", file=sys.stderr)
             return
-        due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p and not stale_verdict(p)}  # the read took time: age is judged again
+        due_now = {key: p for key, p in due_now.items() if (s.get("promote") or {}).get(key) == p and not stale_verdict(p) and key not in measure}  # the read took time: age is judged again
         free, refused = coroute_free(entries, set(due_now) & listed, groups)
         due_now = {key: p for key, p in due_now.items() if key not in refused}
         after = promoted(entries, free)
@@ -1613,13 +1666,17 @@ def status(state, as_json=False, local=True):
         print(f"  cost (report-only): {rd['cost'][:300]}")
     cp = state.get("cap_proof")
     print(f"capped rollback dry run: {'passed' if cp['ok'] else 'FAILED'} {cp['at']}: {cp['text'][:300]}" if cp else "capped rollback dry run: never run (canaryd.py ready)")
+    measure, unreadable_mo = measure_only_keys() if local else (set(), None)  # the copy in S3 is read where the file is not: no key is marked there
+    if unreadable_mo:
+        print(f"promotions HELD: {unreadable_mo}")
     for key, k in sorted(state["keys"].items()):
         last, check = k.get("last") or {}, k.get("last_check") or {}
         nxt = "now" if k["listed"] and (not last or k.get("due_now")) else (iso(epoch(last["at"]) + e) if k["listed"] else "-")
         ff = k.get("failfast")
         if k["listed"] and ff and not ff["checked"]:
             nxt = f"now, first (the fast rule's trigger at {ff['at']}: {ff['failed']} of {ff['runs']} runs on {ff['set']} failed, from {', '.join(ff['sources'][:3])})"
-        print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})" + (f", UNTIL {k['until']}" if k.get("until") and not k["listed"] else ""))
+        print(f"{key}: {k['entry']} {'listed' if k['listed'] else 'not listed'}, SINCE {k['since']} ({k['since_by']})" + (f", UNTIL {k['until']}" if k.get("until") and not k["listed"] else "")
+              + (", measure only" if key in measure else ""))
         print(f"  last: {last.get('outcome', 'none')} {last.get('at', '')} {last.get('text', '')[:300]}")
         print(f"  last verdict: {check.get('at', 'none')} {check.get('verdict', '')[:300]}")
         if k.get("due_now"):

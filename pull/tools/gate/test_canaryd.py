@@ -95,7 +95,7 @@ class Listener(unittest.TestCase):
             os.makedirs(d)
         for name, body in {"gh": GH, "crash": CRASH, "aws": AWS, "sleep": "#!/bin/sh\nexec /bin/sleep 0.1\n"}.items():
             self.write(os.path.join(self.bin, name), body, 0o755)
-        for f in ("canary.sh", "canaryd.py", "keymap.py", "readmodel.py", "keys.json", "coroute.py", "coroute.json"):
+        for f in ("canary.sh", "canaryd.py", "keymap.py", "readmodel.py", "keys.json", "coroute.py", "coroute.json", "measure_only.json"):
             if os.path.exists(os.path.join(HERE, f)):  # (a tree from before the key map has the first two)
                 shutil.copy(os.path.join(HERE, f), os.path.join(self.root, "gate", f))
         shutil.copy(os.path.join(HERE, "..", "timeline", "apptoken.py"), os.path.join(self.root, "timeline", "apptoken.py"))
@@ -2244,6 +2244,144 @@ class CoRouteRollback(Listener):
         self.assertEqual(len(notes), 1, self.state()["recent"])
         self.assertIn("unit-tests rolled back alone", notes[0]["text"])
         self.assertEqual(self.notes("coroute-rollback"), [])
+
+
+class MeasureOnly(Listener):
+    """A key in measure_only.json is checked and rolled back as any other but never promoted: megpt's ltb-bundles-shadow is a non-gating shadow workflow routed at @50
+    so both fleets' walls and RAM compare like for like, and the whole job would end the comparison."""
+
+    KEY = "ltb-bundles-shadow"
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(HERE, "keys.json")) as fh:
+            keys = json.load(fh)
+        keys["keys"][self.KEY] = dict(keys["keys"]["unit-tests"], job=self.KEY, name=self.KEY)  # the key map (keymap.py build) is rebuilt from megpt-mono's workflows, not by this change
+        self.env["CANARY_KEYS"] = os.path.join(self.tmp, "keys.json")
+        self.write(self.env["CANARY_KEYS"], json.dumps(keys))
+
+    def jobs(self):
+        with open(self.env["JOBS"]) as fh:
+            return json.load(fh)
+
+    def notes(self, outcome):
+        return [r for r in self.state()["recent"] if r["outcome"] == outcome]
+
+    def test_the_list_in_force_names_ltb_bundles_shadow(self):
+        self.assertEqual(D.measure_only_load(os.path.join(HERE, "measure_only.json")), {self.KEY})
+
+    def test_a_fresh_ramp_ready_keep_writes_nothing_keeps_the_split_and_is_noted_once(self):
+        self.route(f'["test-go","{self.KEY}@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        o = self.canaryd("tick")
+        self.assertEqual(o.returncode, 0, o.stderr)
+        self.assertEqual((self.jobs(), self.writes()), (["test-go", f"{self.KEY}@50"], []))
+        self.assertIn(self.KEY, self.gate_calls(), "it is checked as ever")
+        self.assertEqual(len(self.notes("measure-only")), 1, [r["outcome"] for r in self.state()["recent"]])
+        self.assertEqual(self.notes("measure-only")[0]["key"], self.KEY)
+        self.assertEqual(self.state().get("promote") or {}, {}, "no promotion is left due: status would say one is waiting")
+        self.assertEqual(self.notes("promote-cancelled"), [])
+        for _ in range(2):  # every later ready KEEP, at any tick
+            self.age(self.KEY, 600)
+            self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes(), len(self.notes("measure-only"))), (["test-go", f"{self.KEY}@50"], [], 1), "said once per key, not every tick")
+        self.assertEqual(self.gate_calls().count(self.KEY), 3)
+        self.assertEqual(self.metrics("CanaryPromote"), [])
+        self.assertEqual(self.state()["keys"][self.KEY].get("promotions", []), [])
+
+    def test_every_split_form_of_the_key_counts(self):
+        self.route(f'["{self.KEY}@10"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), ([f"{self.KEY}@10"], []))
+
+    def test_a_rollback_verdict_still_removes_it_from_superci_jobs(self):
+        self.route(f'["test-go","{self.KEY}@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual(self.writes(), [], "held at @50 by the list")
+        self.gate(HARM)
+        self.age(self.KEY, 600)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go"])
+        k = self.state()["keys"][self.KEY]
+        self.assertEqual((k["listed"], len(k["rollbacks"])), (False, 1))
+        self.assertEqual(len(self.writes()), 1, "the one write is canary.sh remove's")
+
+    def test_a_list_that_cannot_be_read_holds_every_promotion_and_never_a_check_or_a_rollback(self):
+        bad = os.path.join(self.tmp, "bad-measure-only.json")
+        self.write(bad, "{not json")
+        self.env["CANARY_MEASURE_ONLY"] = bad
+        self.route(f'["test-go@50","{self.KEY}@50","unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate("print('canary @JOB@: KEEP' + ('   [ramp: ready]' if job != 'test-go' else ''))\n")
+        o = self.canaryd("tick")
+        self.assertEqual(o.returncode, 0, o.stderr)
+        self.assertEqual((self.jobs(), self.writes()), (["test-go@50", f"{self.KEY}@50", "unit-tests@50"], []), "no key is promoted, measure-only or not")
+        self.assertEqual(sorted(self.gate_calls()), sorted(["test-go", "unit-tests", self.KEY]), "every key is still checked")
+        self.assertEqual(len(self.notes("measure-only-unreadable")), 1, [r["outcome"] for r in self.state()["recent"]])
+        self.assertEqual(sorted(self.state()["promote"]), sorted(["unit-tests", self.KEY]), "the ready keys stay due")
+        for k in ("test-go", "unit-tests", self.KEY):
+            self.age(k, 600)
+        self.gate("print('canary ' + job + (': FAIL wall p90 1.9x' if job == 'unit-tests' else ': KEEP'))\nraise SystemExit(3 if job == 'unit-tests' else 0)\n")
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), ["test-go@50", f"{self.KEY}@50"], "a rollback goes through")
+        self.assertEqual(len(self.notes("measure-only-unreadable")), 1, "said once, not every tick")
+
+    def test_a_missing_list_is_unreadable_too(self):
+        self.env["CANARY_MEASURE_ONLY"] = os.path.join(self.tmp, "nowhere.json")
+        self.route('["unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), (["unit-tests@50"], []))
+        self.assertEqual(len(self.notes("measure-only-unreadable")), 1)
+
+    def test_a_key_outside_the_list_is_still_promoted_in_the_same_tick_in_one_write(self):
+        self.route(f'["{self.KEY}@50","unit-tests@50","test-go"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual(self.jobs(), [f"{self.KEY}@50", "unit-tests", "test-go"])
+        self.assertEqual(len(self.writes()), 1, self.writes())
+        self.assertEqual(len(self.notes("measure-only")), 1)
+        self.assertEqual([d["Dimensions"][0]["Value"] for d in self.metrics("CanaryPromote")], ["unit-tests"])
+
+    def test_a_coroute_group_with_a_measure_only_member_is_never_promoted(self):
+        self.env["CANARY_COROUTE"] = os.path.join(self.tmp, "groups.json")
+        self.write(self.env["CANARY_COROUTE"], json.dumps({"groups": [{"keys": [self.KEY, "unit-tests"], "why": "a cache handoff"}]}))
+        self.route(f'["{self.KEY}@50","unit-tests@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        self.assertEqual((self.jobs(), self.writes()), ([f"{self.KEY}@50", "unit-tests@50"], []), "the member that may be promoted would leave the group at different shares")
+        refused = self.notes("coroute-refused")
+        self.assertEqual([r["key"] for r in refused], ["unit-tests"])
+        self.assertIn("different shares", refused[0]["text"])
+        self.assertEqual(len(self.notes("measure-only")), 1)
+
+    def test_status_prints_measure_only_on_its_line_and_no_promotion_due(self):
+        self.route(f'["test-go@50","{self.KEY}@50"]')
+        self.canaryd("observe")
+        self.gate(READY)
+        self.canaryd("tick")
+        out = self.canaryd("status").stdout
+        line = next(l for l in out.splitlines() if l.startswith(f"{self.KEY}: "))
+        self.assertIn("measure only", line)
+        self.assertNotIn("measure only", next(l for l in out.splitlines() if l.startswith("test-go: ")))
+        self.assertNotIn(f"-> {self.KEY} ", out, "no promotion is due for it")
+
+    def test_the_loader_refuses_what_is_not_a_list_of_bare_keys(self):
+        for body in ("[]", '{"keys": "x"}', '{"keys": [""]}', f'{{"keys": ["{self.KEY}@50"]}}', '{"keys": [1]}', "{"):
+            f = os.path.join(self.tmp, "m.json")
+            self.write(f, body)
+            with self.assertRaises((ValueError, OSError), msg=body):
+                D.measure_only_load(f)
+        self.write(f, '{"keys": ["a", "b"], "why": "x"}')
+        self.assertEqual(D.measure_only_load(f), {"a", "b"})
 
 
 class Budget(Listener):
