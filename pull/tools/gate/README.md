@@ -328,6 +328,7 @@ wait p90 and nobody noticed for 59 minutes). Two switches make it reach a person
 - An unset SUPERCI_JOBS (after a rollback, or `canary.sh unset`) is not a failure to check: each tick logs `SUPERCI_JOBS unset, nothing to
   check` and the no-check streak starts over, as it does for a job that is off the list. Only an unreadable variable (GitHub did not answer,
   no token), a gate that refused or crashed, a missing App token or the read floor count toward the 3 ticks.
+- **Measurement-only keys: `measure_only.json`** (`ltb-bundles-shadow`, a non-gating shadow workflow routed at `@50` so both fleets' walls and RAM compare like for like) are checked and rolled back as any key but never promoted (`measure-only`, said once; the key stays at its share, `canaryd.py status` prints `measure only`); an unreadable list holds every promotion (`measure-only-unreadable`) and never a check or a rollback.
 
 ### Keys that must be routed together: `coroute.json`
 

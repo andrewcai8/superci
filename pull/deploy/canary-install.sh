@@ -12,7 +12,7 @@ ROOT=${CANARY_ROOT:-}                    # tests: a directory standing in for /
 PY=${CANARY_PYTHON:-/usr/bin/python3.12} # the machines' python3, as build.sh's tests run under (the host's own is 3.9)
 O=$ROOT/opt/superci-canary
 UNITS="superci-canary.service superci-canary.timer superci-canary-observe.service superci-canary-observe.timer superci-canary-probe.service superci-canary-ready.service superci-canary-ready.timer"
-TOOLS="tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/coroute.json tools/gate/coroute.py tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py"
+TOOLS="tools/gate/canary.sh tools/gate/canaryd.py tools/gate/gate.py tools/gate/keymap.py tools/gate/readmodel.py tools/gate/keys.json tools/gate/coroute.json tools/gate/measure_only.json tools/gate/coroute.py tools/gate/ready.py tools/gate/stallrep.py tools/cost/costline.py tools/timeline/timeline.py tools/timeline/apptoken.py"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 aws s3 cp --quiet "s3://$B/bin/RELEASE.json" "$tmp/RELEASE.json"
 fetch() { # key: s3://$B/<key> into $tmp/<key>, refused unless its sha256 is RELEASE.json's
